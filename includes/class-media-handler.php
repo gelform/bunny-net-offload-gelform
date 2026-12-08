@@ -228,18 +228,40 @@ class BNOG_Media_Handler {
             return;
         }
 
-        // Delete main file from CDN.
-        $remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $main_file );
-        bunny_net_offload_gelform()->storage->delete( $remote_path );
+        $storage    = bunny_net_offload_gelform()->storage;
+        $upload_dir = dirname( $main_file );
+        $was_synced = (bool) get_post_meta( $attachment_id, '_bnog_synced', true );
 
-        // Delete thumbnails from CDN.
+        // Main file, thumbnails, and the pre-scaling original (uploaded by sync).
+        $files = array( $main_file );
+
         if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
-            $upload_dir = dirname( $main_file );
-
             foreach ( $metadata['sizes'] as $size_data ) {
-                $thumb_file        = $upload_dir . '/' . $size_data['file'];
-                $thumb_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $thumb_file );
-                bunny_net_offload_gelform()->storage->delete( $thumb_remote_path );
+                $files[] = $upload_dir . '/' . $size_data['file'];
+            }
+        }
+
+        if ( ! empty( $metadata['original_image'] ) ) {
+            $files[] = $upload_dir . '/' . $metadata['original_image'];
+        }
+
+        foreach ( array_unique( $files ) as $file ) {
+            $remote_path = $storage->path_to_remote_path( $file );
+            $storage->delete( $remote_path );
+
+            // Deleting from storage doesn't clear the pull zone's edge cache.
+            // Without a purge, a new upload with the same filename (common after
+            // delete + re-upload) is served as the old cached file until TTL expiry.
+            if ( $was_synced ) {
+                $cdn_url = $storage->get_cdn_url( $remote_path );
+
+                if ( $cdn_url ) {
+                    $purged = bunny_net_offload_gelform()->api->purge_url( $cdn_url, true );
+
+                    if ( is_wp_error( $purged ) ) {
+                        bunny_net_offload_gelform()->log( sprintf( 'Failed to purge %s: %s', $cdn_url, $purged->get_error_message() ), 'error' );
+                    }
+                }
             }
         }
 

@@ -297,11 +297,14 @@ class BNOG_Bunny_API {
      * a JSON body is rejected with "must contain at least one and no more
      * than 50 URLs".
      *
-     * @param string $url The URL to purge.
+     * @param string $url   The URL to purge.
+     * @param bool   $async Return immediately and let Bunny purge in the background.
      * @return array|WP_Error
      */
-    public function purge_url( $url ) {
-        return $this->request( '/purge?url=' . rawurlencode( $url ), 'POST' );
+    public function purge_url( $url, $async = false ) {
+        $endpoint = '/purge?url=' . rawurlencode( $url ) . '&async=' . ( $async ? 'true' : 'false' );
+
+        return $this->request( $endpoint, 'POST' );
     }
 
     /**
