@@ -422,6 +422,28 @@ class BNOG_Admin {
 
                     <h3><?php esc_html_e( 'Sync', 'bunny-net-offload-gelform' ); ?></h3>
 
+                    <?php if ( ! $sync_running && ! empty( $sync_status['paused_reason'] ) ) : ?>
+                        <div class="notice notice-error inline"><p><?php echo esc_html( $sync_status['paused_reason'] ); ?></p></div>
+                    <?php endif; ?>
+                    <?php if ( ! $sync_running && ! empty( $sync_status['gave_up'] ) ) : ?>
+                        <div class="notice notice-warning inline"><p>
+                            <?php
+                            echo esc_html(
+                                sprintf(
+                                    /* translators: %s: number of files */
+                                    _n(
+                                        'The last sync gave up on %s file after repeated upload errors. Start a new sync to try again.',
+                                        'The last sync gave up on %s files after repeated upload errors. Start a new sync to try again.',
+                                        (int) $sync_status['gave_up'],
+                                        'bunny-net-offload-gelform'
+                                    ),
+                                    number_format_i18n( (int) $sync_status['gave_up'] )
+                                )
+                            );
+                            ?>
+                        </p></div>
+                    <?php endif; ?>
+
                     <div class="bnog-sync-section">
                         <?php if ( $sync_running ) : ?>
                             <!-- Sync in progress -->
@@ -456,6 +478,9 @@ class BNOG_Admin {
                                         <span class="dashicons dashicons-update"></span>
                                         <?php esc_html_e( 'Refresh', 'bunny-net-offload-gelform' ); ?>
                                     </a>
+                                    <button type="button" class="button button-small bnog-stop-bulk-btn">
+                                        <?php esc_html_e( 'Stop', 'bunny-net-offload-gelform' ); ?>
+                                    </button>
                                 </div>
                                 <p class="bnog-sync-notice">
                                     <?php echo $is_bulk_processing ? esc_html__( 'Bulk image processing is running in the background. You can leave this page and come back later.', 'bunny-net-offload-gelform' ) : esc_html__( 'Syncing is running in the background. You can leave this page and come back later.', 'bunny-net-offload-gelform' ); ?>
@@ -638,10 +663,10 @@ class BNOG_Admin {
                                     <label>
                                         <input type="checkbox" name="keep_local_files" id="bnog-keep-local" value="1"
                                             <?php checked( ! empty( $config['keep_local_files'] ) ); ?>>
-                                        <?php esc_html_e( 'Keep original files on your server after uploading to CDN', 'bunny-net-offload-gelform' ); ?>
+                                        <?php esc_html_e( 'Keep local copies of files on your server after uploading them to the CDN', 'bunny-net-offload-gelform' ); ?>
                                     </label>
                                     <p class="description">
-                                        <?php esc_html_e( 'Disable to save local disk space. Warning: If disabled, files cannot be recovered if removed from CDN.', 'bunny-net-offload-gelform' ); ?>
+                                        <?php esc_html_e( 'Disable to delete local copies once they are on the CDN and save disk space. Full-size originals of images that WordPress scaled down are not uploaded and always stay on your server. Warning: If disabled, deleted local copies cannot be recovered if removed from the CDN.', 'bunny-net-offload-gelform' ); ?>
                                     </p>
                                     <?php if ( empty( $config['keep_local_files'] ) ) : ?>
                                         <?php
@@ -675,7 +700,7 @@ class BNOG_Admin {
                                                 <span class="spinner" style="float: none;"></span>
                                                 <span class="bnog-delete-local-status"></span>
                                                 <p class="description" style="margin-top: 5px;">
-                                                    <?php esc_html_e( 'Delete local copies of files that are already on the CDN. Files will be verified on CDN before deletion.', 'bunny-net-offload-gelform' ); ?>
+                                                    <?php esc_html_e( 'Delete local copies of files that are already on the CDN. Files will be verified on CDN before deletion. Full-size originals of images that WordPress scaled down are not uploaded and always stay on your server.', 'bunny-net-offload-gelform' ); ?>
                                                 </p>
                                             <?php endif; ?>
                                         </div>

@@ -40,11 +40,7 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 	}
 
 	public function tear_down() {
-		foreach ( self::ALL_FILES as $file ) {
-			if ( file_exists( $this->dir . '/' . $file ) ) {
-				unlink( $this->dir . '/' . $file );
-			}
-		}
+		array_map( 'unlink', glob( $this->dir . '/safety*' ) );
 		parent::tear_down();
 	}
 
@@ -78,6 +74,104 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 		wp_update_attachment_metadata( $attachment_id, $this->metadata() );
 
 		return $attachment_id;
+	}
+
+	/**
+	 * Create an attachment record without metadata.
+	 *
+	 * @param string $file File name.
+	 * @param int    $age  Age in seconds. By default the queue no longer waits for its sizes.
+	 * @return int Attachment ID.
+	 */
+	private function create_bare_attachment( $file, $age = HOUR_IN_SECONDS ) {
+		$date = gmdate( 'Y-m-d H:i:s', time() - $age );
+
+		return self::factory()->attachment->create_object(
+			'2026/12/' . $file,
+			0,
+			array(
+				'post_mime_type' => 'image/jpeg',
+				'post_date'      => get_date_from_gmt( $date ),
+				'post_date_gmt'  => $date,
+			)
+		);
+	}
+
+	/**
+	 * Create a synced PNG attachment with one size, and turn PNG conversion on.
+	 *
+	 * @return int Attachment ID.
+	 */
+	private function create_png_attachment() {
+		$this->configure_plugin(
+			array(
+				'keep_local_files'   => true,
+				'convert_png_to_jpg' => true,
+			)
+		);
+
+		imagepng( imagecreatetruecolor( 200, 200 ), $this->dir . '/safety-png.png' );
+		imagepng( imagecreatetruecolor( 150, 150 ), $this->dir . '/safety-png-150x150.png' );
+
+		$attachment_id = self::factory()->attachment->create_object( '2026/12/safety-png.png', 0, array( 'post_mime_type' => 'image/png' ) );
+		wp_update_attachment_metadata(
+			$attachment_id,
+			array(
+				'file'   => '2026/12/safety-png.png',
+				'width'  => 200,
+				'height' => 200,
+				'sizes'  => array( 'thumbnail' => array( 'file' => 'safety-png-150x150.png' ) ),
+			)
+		);
+		update_post_meta( $attachment_id, '_bnog_synced', true );
+		update_post_meta( $attachment_id, '_bnog_cdn_url', self::CDN . 'safety-png.png' );
+
+		return $attachment_id;
+	}
+
+	/**
+	 * Change an option's row as another request would: this request's cache doesn't notice.
+	 *
+	 * @param string $option Option name.
+	 * @param mixed  $value  New value.
+	 */
+	private function write_option_row( $option, $value ) {
+		global $wpdb;
+		$wpdb->update( $wpdb->options, array( 'option_value' => maybe_serialize( $value ) ), array( 'option_name' => $option ) );
+	}
+
+	/**
+	 * Read an option's row from the database.
+	 *
+	 * @param string $option Option name.
+	 * @return mixed
+	 */
+	private function read_option_row( $option ) {
+		global $wpdb;
+		return maybe_unserialize( $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $option ) ) );
+	}
+
+	/**
+	 * Render the settings page of a connected site.
+	 *
+	 * @param array $status     Sync status.
+	 * @param array $queue      Sync queue.
+	 * @param bool  $keep_local Value of keep_local_files.
+	 * @return string HTML.
+	 */
+	private function render_settings( $status, $queue = array(), $keep_local = true ) {
+		$this->configure_plugin(
+			array(
+				'keep_local_files' => $keep_local,
+				'storage_region'   => 'DE',
+			)
+		);
+		update_option( 'bnog_sync_status', $status );
+		update_option( BNOG_Media_Handler::QUEUE_OPTION, $queue );
+
+		ob_start();
+		$this->invoke_private( bunny_net_offload_gelform()->admin, 'render_configured_screen', bunny_net_offload_gelform()->get_config() );
+		return ob_get_clean();
 	}
 
 	/**
@@ -287,7 +381,7 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 		for ( $i = 0; $i < 10; $i++ ) {
 			$failing[] = $this->create_attachment();
 		}
-		$missing = self::factory()->attachment->create_object( '2026/12/safety-missing.jpg', 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		$missing = $this->create_bare_attachment( 'safety-missing.jpg' );
 		$this->fail_requests_for( self::MAIN );
 
 		$this->run_queue( array_merge( $failing, array( $missing ) ) );
@@ -301,7 +395,7 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 	 */
 	public function test_queue_success_resets_error_count() {
 		$succeeding = $this->create_attachment();
-		$failing    = self::factory()->attachment->create_object( '2026/12/' . self::ORIGINAL, 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		$failing    = $this->create_bare_attachment( self::ORIGINAL );
 		$this->fail_requests_for( self::ORIGINAL );
 
 		$this->run_queue( array( $succeeding, $failing ), 49 );
@@ -326,5 +420,258 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 		$this->http_response_code = 200;
 		$this->assertTrue( $this->invoke_private( $this->handler(), 'delete_local_attachment_files', $attachment_id ) );
 		$this->assertSame( array( self::ORIGINAL ), $this->local_files() );
+	}
+
+	/**
+	 * Without a limit per file, each new upload reset the error count and the failing
+	 * file kept the sync running forever.
+	 */
+	public function test_sync_ends_despite_a_permanent_failure_and_new_uploads() {
+		$failing = $this->create_attachment();
+		$this->fail_requests_for( self::MAIN );
+
+		$this->run_queue( array( $failing ) );
+		for ( $run = 2; $run <= BNOG_Media_Handler::MAX_ATTEMPTS; $run++ ) {
+			$this->assertTrue( get_option( 'bnog_sync_status' )['running'] );
+
+			copy( DIR_TESTDATA . '/images/canola.jpg', $this->dir . '/' . self::ORIGINAL );
+			$this->handler()->add_to_queue( $this->create_bare_attachment( self::ORIGINAL ) );
+			$this->handler()->process_queue();
+		}
+
+		$status = get_option( 'bnog_sync_status' );
+		$this->assertFalse( $status['running'] );
+		$this->assertSame( 1, $status['gave_up'] );
+		$this->assertArrayNotHasKey( 'paused_reason', $status );
+		$this->assertSame( array(), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertCount( BNOG_Media_Handler::MAX_ATTEMPTS, $this->requested_urls( 'PUT', self::MAIN ) );
+		$this->assertSame( '', get_post_meta( $failing, '_bnog_synced', true ) );
+
+		// A new sync starts counting again.
+		$this->run_queue( array( $failing ) );
+		$this->assertTrue( get_option( 'bnog_sync_status' )['running'] );
+		$this->assertContains( $failing, get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+	}
+
+	/**
+	 * A file that is missing locally never contacts Bunny, so it says nothing about an outage.
+	 */
+	public function test_skipped_file_does_not_reset_error_count() {
+		$missing = $this->create_bare_attachment( 'safety-missing.jpg' );
+		$failing = $this->create_attachment();
+		$this->fail_requests_for( self::MAIN );
+
+		$this->run_queue( array( $missing, $failing ), 49 );
+
+		$status = get_option( 'bnog_sync_status' );
+		$this->assertFalse( $status['running'] );
+		$this->assertNotEmpty( $status['paused_reason'] );
+	}
+
+	public function data_unfinished_metadata() {
+		return array(
+			'no metadata yet' => array( null ),
+			'no sizes yet'    => array(
+				array(
+					'file'   => '2026/12/' . self::ORIGINAL,
+					'width'  => 640,
+					'height' => 480,
+					'sizes'  => array(),
+				),
+			),
+		);
+	}
+
+	/**
+	 * Uploading and deleting the main file before WordPress made the sizes from it
+	 * would leave the image without any.
+	 *
+	 * @dataProvider data_unfinished_metadata
+	 *
+	 * @param array|null $metadata Metadata saved so far.
+	 */
+	public function test_queue_waits_for_sizes_of_a_new_image( $metadata ) {
+		$new = $this->create_bare_attachment( self::ORIGINAL, 5 );
+		if ( $metadata ) {
+			wp_update_attachment_metadata( $new, $metadata );
+		}
+
+		$this->run_queue( array( $new ) );
+
+		$this->assertEmpty( $this->http_requests );
+		$this->assertContains( self::ORIGINAL, $this->local_files() );
+		$this->assertContains( $new, get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertSame(
+			array(
+				'running' => true,
+				'errors'  => 0,
+			),
+			get_option( 'bnog_sync_status' )
+		);
+
+		// The sizes are done: the next run syncs it and ends the sync.
+		wp_update_attachment_metadata(
+			$new,
+			array(
+				'file'   => '2026/12/' . self::ORIGINAL,
+				'width'  => 640,
+				'height' => 480,
+				'sizes'  => array(
+					'thumbnail' => array( 'file' => self::THUMB ),
+					'medium'    => array( 'file' => self::MEDIUM ),
+				),
+			)
+		);
+		$this->handler()->process_queue();
+
+		$this->assertCount( 3, $this->requested_urls( 'PUT' ) );
+		$this->assertFalse( get_option( 'bnog_sync_status' )['running'] );
+	}
+
+	public function test_queue_syncs_image_without_metadata_once_no_longer_new() {
+		$old = $this->create_bare_attachment( self::ORIGINAL, BNOG_Media_Handler::NEW_IMAGE_WAIT + 5 );
+
+		$this->run_queue( array( $old ) );
+
+		$this->assertSame( array( self::STORAGE . self::ORIGINAL ), $this->requested_urls( 'PUT' ) );
+		$this->assertFalse( get_option( 'bnog_sync_status' )['running'] );
+	}
+
+	public function data_converted_files() {
+		return array(
+			'main file' => array( '/safety-png\.jpg$/' ),
+			'thumbnail' => array( '/safety-png-150x150.*\.jpg$/' ), // WordPress may add a suffix.
+		);
+	}
+
+	/**
+	 * After PNG-to-JPEG conversion content points at a .jpg. If that isn't on the CDN,
+	 * the attachment must not count as synced, even with local files kept and even
+	 * when the retry, which no longer converts anything, fails too.
+	 *
+	 * @dataProvider data_converted_files
+	 *
+	 * @param string $pattern Matches the URL whose upload fails.
+	 */
+	public function test_failed_upload_of_converted_file_leaves_attachment_unsynced( $pattern ) {
+		$attachment_id = $this->create_png_attachment();
+
+		$this->http_response_code = function ( $url ) use ( $pattern ) {
+			return preg_match( $pattern, $url ) ? 403 : 200;
+		};
+
+		foreach ( array( 'conversion', 'retry' ) as $attempt ) {
+			$this->assertWPError( $this->handler()->sync_attachment( $attachment_id, true ), $attempt );
+			$this->assertSame( '', get_post_meta( $attachment_id, '_bnog_synced', true ), $attempt );
+		}
+
+		$this->http_response_code = 200;
+
+		$this->assertTrue( $this->handler()->sync_attachment( $attachment_id, true ) );
+		$this->assertNotEmpty( get_post_meta( $attachment_id, '_bnog_synced', true ) );
+	}
+
+	public function data_upload_results() {
+		return array(
+			'upload succeeds' => array( 200 ),
+			'upload fails'    => array( 403 ),
+		);
+	}
+
+	/**
+	 * get_option() is cached per request, so the queue could undo a Stop made meanwhile.
+	 *
+	 * @dataProvider data_upload_results
+	 *
+	 * @param int $code HTTP status of the upload.
+	 */
+	public function test_stop_from_another_request_during_an_upload_is_kept( $code ) {
+		$first  = $this->create_attachment();
+		$second = $this->create_bare_attachment( self::ORIGINAL );
+
+		$this->http_response_code = function () use ( $code ) {
+			$this->write_option_row( BNOG_Media_Handler::QUEUE_OPTION, array() );
+			$this->write_option_row(
+				'bnog_sync_status',
+				array(
+					'running' => false,
+					'errors'  => 7,
+				)
+			);
+			return $code;
+		};
+
+		$this->run_queue( array( $first, $second ), 7 );
+
+		$this->assertSame(
+			array(
+				'running' => false,
+				'errors'  => 7,
+			),
+			$this->read_option_row( 'bnog_sync_status' )
+		);
+		$this->assertSame( array(), $this->read_option_row( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertEmpty( $this->requested_urls( 'PUT', self::ORIGINAL ) );
+	}
+
+	/**
+	 * An upload queued by another request must not be lost when the queue is written back.
+	 */
+	public function test_item_queued_by_another_request_during_an_upload_is_kept() {
+		$first  = $this->create_attachment();
+		$second = $this->create_bare_attachment( self::ORIGINAL );
+
+		$this->http_response_code = function ( $url ) use ( $first, $second ) {
+			if ( basename( $url ) === self::MAIN ) {
+				$this->write_option_row( BNOG_Media_Handler::QUEUE_OPTION, array( $first, $second ) );
+			}
+			return 200;
+		};
+
+		$this->run_queue( array( $first ) );
+
+		$this->assertCount( 1, $this->requested_urls( 'PUT', '/' . self::ORIGINAL ) );
+		$this->assertSame( array(), $this->read_option_row( BNOG_Media_Handler::QUEUE_OPTION ) );
+	}
+
+	public function test_status_tab_shows_paused_reason_and_files_given_up_on() {
+		$html = $this->render_settings(
+			array(
+				'running'       => false,
+				'paused_reason' => 'Paused <b>now</b>',
+				'gave_up'       => 2,
+			)
+		);
+
+		$this->assertStringContainsString( 'Paused &lt;b&gt;now&lt;/b&gt;', $html );
+		$this->assertStringContainsString( 'gave up on 2 files', $html );
+		$this->assertStringNotContainsString( 'gave up on', $this->render_settings( array( 'running' => false ) ) );
+	}
+
+	/**
+	 * Every running sync can be stopped, from each place that shows it.
+	 */
+	public function test_running_sync_has_stop_buttons_with_unique_ids() {
+		$status = array( 'running' => true );
+		$button = '<button type="button" class="button button-small bnog-stop-bulk-btn"';
+
+		$this->assertSame( 0, substr_count( $this->render_settings( array( 'running' => false ) ), $button ) );
+		$this->assertSame( 1, substr_count( $this->render_settings( $status, array( 1 ), false ), $button ) );
+
+		$html = $this->render_settings( $status + array( 'resize_before_sync' => true ), array( 1 ) );
+		$this->assertSame( 2, substr_count( $html, $button ) );
+
+		preg_match_all( '/\sid="([^"]+)"/', $html, $ids );
+		$this->assertSame( array_unique( $ids[1] ), $ids[1] );
+	}
+
+	/**
+	 * The settings must not promise that full-size originals are offloaded or deleted.
+	 */
+	public function test_settings_say_that_originals_stay() {
+		$html = $this->render_settings( array(), array(), false );
+
+		$this->assertStringNotContainsString( 'Keep original files', $html );
+		$this->assertSame( 2, substr_count( $html, 'are not uploaded and always stay on your server' ) );
 	}
 }
