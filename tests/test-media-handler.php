@@ -5,7 +5,7 @@
  * @package BunnyNetOffloadGelform
  */
 
-class BNOG_Test_Media_Handler extends WP_UnitTestCase {
+class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 
 	/**
 	 * Media handler instance.
@@ -79,10 +79,10 @@ class BNOG_Test_Media_Handler extends WP_UnitTestCase {
 			'post_content' => '<img src="https://example.com/uploads/photo.png" />',
 		) );
 
-		// Use reflection to call private method.
-		$method = new ReflectionMethod( $this->handler, 'update_content_references' );
-		$method->setAccessible( true );
-		$method->invoke( $this->handler, 'photo.png', 'photo.jpg' );
+		// Prime the post cache, as a real page load would, so a stale cache shows up.
+		get_post( $post_id );
+
+		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
 
 		$post = get_post( $post_id );
 		$this->assertStringContainsString( 'photo.jpg', $post->post_content );
@@ -96,12 +96,25 @@ class BNOG_Test_Media_Handler extends WP_UnitTestCase {
 		$post_id = self::factory()->post->create();
 		update_post_meta( $post_id, 'custom_image_url', 'https://example.com/uploads/photo.png' );
 
-		$method = new ReflectionMethod( $this->handler, 'update_content_references' );
-		$method->setAccessible( true );
-		$method->invoke( $this->handler, 'photo.png', 'photo.jpg' );
+		// Prime the meta cache, as a real page load would, so a stale cache shows up.
+		get_post_meta( $post_id, 'custom_image_url', true );
+
+		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
 
 		$meta = get_post_meta( $post_id, 'custom_image_url', true );
 		$this->assertStringContainsString( 'photo.jpg', $meta );
+	}
+
+	/**
+	 * Backslashes in a meta value survive the rewrite (the metadata API unslashes).
+	 */
+	public function test_update_content_references_preserves_backslashes_in_meta() {
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, 'custom_path', wp_slash( 'C:\\uploads\\photo.png' ) );
+
+		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
+
+		$this->assertSame( 'C:\\uploads\\photo.jpg', get_post_meta( $post_id, 'custom_path', true ) );
 	}
 
 	/**
@@ -118,9 +131,7 @@ class BNOG_Test_Media_Handler extends WP_UnitTestCase {
 		);
 		update_post_meta( $post_id, 'builder_settings', $data );
 
-		$method = new ReflectionMethod( $this->handler, 'update_content_references' );
-		$method->setAccessible( true );
-		$method->invoke( $this->handler, 'photo.png', 'photo.jpg' );
+		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
 
 		// The serialized meta should be untouched (skipped by the safe update).
 		$meta = get_post_meta( $post_id, 'builder_settings', true );
@@ -137,9 +148,7 @@ class BNOG_Test_Media_Handler extends WP_UnitTestCase {
 		$post_id = self::factory()->post->create();
 		update_post_meta( $post_id, '_bnog_cdn_url', 'https://cdn.example.com/photo.png' );
 
-		$method = new ReflectionMethod( $this->handler, 'update_content_references' );
-		$method->setAccessible( true );
-		$method->invoke( $this->handler, 'photo.png', 'photo.jpg' );
+		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
 
 		// Plugin's own meta should not be modified.
 		$meta = get_post_meta( $post_id, '_bnog_cdn_url', true );
@@ -154,9 +163,7 @@ class BNOG_Test_Media_Handler extends WP_UnitTestCase {
 			'post_content' => '<img src="photo.png" />',
 		) );
 
-		$method = new ReflectionMethod( $this->handler, 'update_content_references' );
-		$method->setAccessible( true );
-		$method->invoke( $this->handler, 'photo.png', 'photo.png' );
+		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.png' );
 
 		$post = get_post( $post_id );
 		$this->assertStringContainsString( 'photo.png', $post->post_content );
@@ -186,9 +193,7 @@ class BNOG_Test_Media_Handler extends WP_UnitTestCase {
 		$original = ini_get( 'max_execution_time' );
 		ini_set( 'max_execution_time', (string) $max ); // phpcs:ignore WordPress.PHP.IniSet.Risky
 		try {
-			$method = new ReflectionMethod( $this->handler, 'get_time_budget' );
-			$method->setAccessible( true );
-			return $method->invoke( $this->handler );
+			return $this->invoke_private( $this->handler, 'get_time_budget' );
 		} finally {
 			ini_set( 'max_execution_time', (string) $original ); // phpcs:ignore WordPress.PHP.IniSet.Risky
 		}

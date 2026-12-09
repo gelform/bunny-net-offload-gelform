@@ -1,0 +1,68 @@
+<?php
+/**
+ * Tests for BNOG_Bunny_API.
+ *
+ * @package BunnyNetOffloadGelform
+ */
+
+class BNOG_Test_Bunny_API extends BNOG_Unit_Test_Case {
+
+	/**
+	 * API instance.
+	 *
+	 * @var BNOG_Bunny_API
+	 */
+	private $api;
+
+	public function set_up() {
+		parent::set_up();
+		$this->configure_plugin();
+		$this->api = bunny_net_offload_gelform()->api;
+	}
+
+	/**
+	 * Bunny rejects a JSON body for /purge; the URL must be a query parameter.
+	 */
+	public function test_purge_url_sends_url_as_query_parameter() {
+		$url = 'https://test-zone.b-cdn.net/wp-content/uploads/2026/12/my photo.jpg';
+
+		$result = $this->api->purge_url( $url );
+
+		$this->assertNotWPError( $result );
+		$this->assertCount( 1, $this->http_requests );
+
+		$request = $this->http_requests[0];
+		$this->assertSame( 'POST', $request['method'] );
+		$this->assertSame( BNOG_Bunny_API::API_BASE . '/purge?url=' . rawurlencode( $url ) . '&async=false', $request['url'] );
+		$this->assertEmpty( $request['body'] );
+		$this->assertSame( 'test-api-key', $request['headers']['AccessKey'] );
+	}
+
+	public function test_purge_url_async_flag() {
+		$this->api->purge_url( 'https://test-zone.b-cdn.net/a.jpg', true );
+
+		$this->assertStringEndsWith( '&async=true', $this->http_requests[0]['url'] );
+	}
+
+	/**
+	 * API errors come back as WP_Error carrying Bunny's message and status.
+	 */
+	public function test_request_returns_wp_error_on_4xx() {
+		$this->http_response_code = 400;
+
+		$result = $this->api->purge_url( 'https://test-zone.b-cdn.net/a.jpg' );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 400, $result->get_error_data()['status'] );
+	}
+
+	public function test_request_without_api_key_makes_no_call() {
+		bunny_net_offload_gelform()->auth->delete_api_key();
+
+		$result = $this->api->purge_url( 'https://test-zone.b-cdn.net/a.jpg' );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'no_api_key', $result->get_error_code() );
+		$this->assertEmpty( $this->http_requests );
+	}
+}

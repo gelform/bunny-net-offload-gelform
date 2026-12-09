@@ -211,6 +211,10 @@ class BNOG_Image_Processor {
      * @return bool True if the image has transparent pixels.
      */
     public function png_has_transparency( $file_path ) {
+        if ( ! is_readable( $file_path ) ) {
+            return true; // Assume transparency if we can't read the file (safe default).
+        }
+
         // Quick check: if the PNG doesn't have an alpha channel in its header, it's not transparent.
         // PNG color type is at byte offset 25. Type 4 = greyscale+alpha, type 6 = RGBA.
         $header = file_get_contents( $file_path, false, null, 0, 26 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
@@ -286,13 +290,13 @@ class BNOG_Image_Processor {
                 $alpha = ( $rgba >> 24 ) & 0x7F;
 
                 if ( $alpha > 0 ) {
-                    imagedestroy( $image );
+                    if ( PHP_VERSION_ID < 80000 ) { imagedestroy( $image ); } // No-op (and deprecated) since PHP 8.0.
                     return true;
                 }
             }
         }
 
-        imagedestroy( $image );
+        if ( PHP_VERSION_ID < 80000 ) { imagedestroy( $image ); } // No-op (and deprecated) since PHP 8.0.
         return false;
     }
 
@@ -475,6 +479,10 @@ class BNOG_Image_Processor {
      * @return int|false Estimated size in bytes or false on failure.
      */
     public function estimate_compressed_size( $file_path, $quality = 85 ) {
+        if ( ! is_readable( $file_path ) ) {
+            return false;
+        }
+
         $original_size = filesize( $file_path );
 
         if ( false === $original_size ) {

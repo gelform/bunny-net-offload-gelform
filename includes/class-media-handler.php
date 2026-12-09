@@ -848,25 +848,46 @@ class BNOG_Media_Handler {
 
         global $wpdb;
 
-        // Update post_content in posts that contain the old filename.
-        // Use a targeted LIKE query to only touch posts that reference this file.
+        $like = '%' . $wpdb->esc_like( $old_basename ) . '%';
+
+        // Find the affected posts once, update exactly those, and clear their
+        // object cache: the raw UPDATE bypasses WordPress, and a persistent object
+        // cache would otherwise keep serving the old content. (A leading-wildcard
+        // LIKE can't use an index, so it runs only once.)
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $updated = $wpdb->query(
-            $wpdb->prepare(
-                "UPDATE {$wpdb->posts} SET post_content = REPLACE(post_content, %s, %s) WHERE post_content LIKE %s",
-                $old_basename,
-                $new_basename,
-                '%' . $wpdb->esc_like( $old_basename ) . '%'
+        $post_ids = array_map(
+            'intval',
+            $wpdb->get_col(
+                $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE post_content LIKE %s", $like )
             )
         );
+        $updated  = 0;
+
+        if ( ! empty( $post_ids ) ) {
+            $ids_sql = implode( ',', $post_ids );
+
+            // $ids_sql is integers only, cast above.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+            $updated = $wpdb->query(
+                $wpdb->prepare(
+                    "UPDATE {$wpdb->posts} SET post_content = REPLACE(post_content, %s, %s) WHERE ID IN ({$ids_sql})",
+                    $old_basename,
+                    $new_basename
+                )
+            );
+
+            foreach ( $post_ids as $post_id ) {
+                clean_post_cache( $post_id );
+            }
+        }
 
         // Update postmeta values safely — avoid SQL REPLACE() on serialized data
         // which would corrupt serialization string lengths.
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
         $meta_rows = $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT meta_id, meta_value FROM {$wpdb->postmeta} WHERE meta_value LIKE %s AND meta_key NOT LIKE %s",
-                '%' . $wpdb->esc_like( $old_basename ) . '%',
+                "SELECT meta_id, post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_value LIKE %s AND meta_key NOT LIKE %s",
+                $like,
                 '_bnog_%'
             ),
             ARRAY_A
@@ -890,16 +911,10 @@ class BNOG_Media_Handler {
                     continue;
                 }
 
-                $final_value = maybe_serialize( $updated_string );
-
-                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-                $wpdb->update(
-                    $wpdb->postmeta,
-                    array( 'meta_value' => $final_value ),
-                    array( 'meta_id' => $meta_id ),
-                    array( '%s' ),
-                    array( '%d' )
-                );
+                // Goes through the metadata API: serializes, clears the meta cache,
+                // and fires updated_post_meta. Unlike update_post_meta(), it does
+                // not unslash, so the value is passed as-is.
+                update_metadata_by_mid( 'post', $meta_id, $updated_string );
             }
         }
 
