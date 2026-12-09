@@ -165,19 +165,19 @@ class BNOG_Media_Handler {
             return $metadata;
         }
 
+        $keep_local_files = ! empty( $config['keep_local_files'] );
+        $uploaded_files   = array();
+        $upload_failed    = false;
+
         // Upload main file.
         $remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $main_file );
         $cdn_url     = bunny_net_offload_gelform()->storage->upload( $main_file, $remote_path );
 
         if ( ! is_wp_error( $cdn_url ) ) {
             update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
-            update_post_meta( $attachment_id, '_bnog_synced', true );
-
-            // Optionally delete local file.
-            if ( empty( $config['keep_local_files'] ) ) {
-                wp_delete_file( $main_file );
-            }
+            $uploaded_files[] = $main_file;
         } else {
+            $upload_failed = true;
             bunny_net_offload_gelform()->log( 'Failed to upload main file: ' . $cdn_url->get_error_message(), 'error' );
         }
 
@@ -197,12 +197,29 @@ class BNOG_Media_Handler {
 
                 if ( ! is_wp_error( $thumb_cdn_url ) ) {
                     update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
-
-                    // Optionally delete local thumbnail.
-                    if ( empty( $config['keep_local_files'] ) ) {
-                        wp_delete_file( $thumb_file );
-                    }
+                    $uploaded_files[] = $thumb_file;
+                } else {
+                    $upload_failed = true;
                 }
+            }
+        }
+
+        // Local files are going to be deleted, but not all of them are on the CDN:
+        // keep them all and let the queue retry. sync_attachment() needs the main
+        // file to do that.
+        if ( $upload_failed && ! $keep_local_files ) {
+            $this->add_to_queue( $attachment_id );
+            return $metadata;
+        }
+
+        if ( ! is_wp_error( $cdn_url ) ) {
+            update_post_meta( $attachment_id, '_bnog_synced', true );
+        }
+
+        // Optionally delete local files.
+        if ( ! $keep_local_files ) {
+            foreach ( $uploaded_files as $uploaded_file ) {
+                wp_delete_file( $uploaded_file );
             }
         }
 
@@ -241,6 +258,13 @@ class BNOG_Media_Handler {
                 $thumb_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $thumb_file );
                 bunny_net_offload_gelform()->storage->delete( $thumb_remote_path );
             }
+        }
+
+        // Delete the full-size original, uploaded when local files aren't kept.
+        if ( ! empty( $metadata['original_image'] ) ) {
+            $original_file        = dirname( $main_file ) . '/' . $metadata['original_image'];
+            $original_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $original_file );
+            bunny_net_offload_gelform()->storage->delete( $original_remote_path );
         }
 
         // Deleting from storage doesn't clear the pull zone's edge cache. Without
@@ -686,7 +710,6 @@ class BNOG_Media_Handler {
         }
 
         update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
-        update_post_meta( $attachment_id, '_bnog_synced', true );
 
         // Get config for keep_local_files option.
         $config           = bunny_net_offload_gelform()->get_config();
@@ -696,6 +719,7 @@ class BNOG_Media_Handler {
         $metadata         = wp_get_attachment_metadata( $attachment_id );
         $metadata_updated = false;
         $thumb_files      = array();
+        $upload_error     = null;
 
         if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
             $upload_dir = dirname( $main_file );
@@ -740,6 +764,25 @@ class BNOG_Media_Handler {
 
                 if ( ! is_wp_error( $thumb_cdn_url ) ) {
                     update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
+                } else {
+                    $upload_error = $thumb_cdn_url;
+                }
+            }
+        }
+
+        // Upload the full-size original WordPress keeps next to a -scaled version.
+        // Nothing links to it, so it only needs to be on the CDN if the local copy
+        // is about to be deleted.
+        $original_file = '';
+        if ( ! $keep_local_files && ! empty( $metadata['original_image'] ) ) {
+            $original_file = dirname( $main_file ) . '/' . $metadata['original_image'];
+
+            if ( file_exists( $original_file ) ) {
+                $original_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $original_file );
+                $original_cdn_url     = bunny_net_offload_gelform()->storage->upload( $original_file, $original_remote_path );
+
+                if ( is_wp_error( $original_cdn_url ) ) {
+                    $upload_error = $original_cdn_url;
                 }
             }
         }
@@ -753,6 +796,15 @@ class BNOG_Media_Handler {
             $this->purge_attachment_cache( $main_file, $metadata );
         }
 
+        // Never delete local files unless all of them are on the CDN. Keeping the
+        // whole set lets the queue retry: without the main file, the next attempt
+        // would stop at "file_not_found" and strand whatever failed here.
+        if ( $upload_error && ! $keep_local_files ) {
+            return $upload_error;
+        }
+
+        update_post_meta( $attachment_id, '_bnog_synced', true );
+
         // Delete local files if keep_local_files is disabled.
         if ( ! $keep_local_files ) {
             // Delete main file (may be -scaled version).
@@ -762,12 +814,8 @@ class BNOG_Media_Handler {
 
             // Delete original file if WordPress created a scaled version.
             // WordPress stores original filename in metadata when it creates a -scaled version.
-            if ( ! empty( $metadata['original_image'] ) ) {
-                $upload_dir    = dirname( $main_file );
-                $original_file = $upload_dir . '/' . $metadata['original_image'];
-                if ( file_exists( $original_file ) ) {
-                    wp_delete_file( $original_file );
-                }
+            if ( $original_file && file_exists( $original_file ) ) {
+                wp_delete_file( $original_file );
             }
 
             // Delete thumbnail files.
