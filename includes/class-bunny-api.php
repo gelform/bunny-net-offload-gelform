@@ -127,6 +127,7 @@ class BNOG_Bunny_API {
                 return $this->request( $endpoint, $method, $body, $retry + 1 );
             }
 
+            bunny_net_offload_gelform()->log( sprintf( 'API error (%d): rate limit exceeded, giving up on %s %s', $code, $method, $endpoint ), 'error' );
             return new WP_Error( 'rate_limited', __( 'API rate limit exceeded. Please try again later.', 'bunny-net-offload-gelform' ) );
         }
 
