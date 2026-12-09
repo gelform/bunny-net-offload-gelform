@@ -653,9 +653,10 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 			$script,
 			'<?php
 			define( "ABSPATH", __DIR__ );
+			register_shutdown_function( function () { echo "[shutdown started]"; } );
 			function wp_get_image_mime() { return "image/jpeg"; }
 			function wp_getimagesize( $file ) { return getimagesize( $file ); }
-			function wp_delete_file( $file ) { unlink( $file ); }
+			function wp_delete_file( $file ) { echo "[deleting]"; var_dump( unlink( $file ) ); }
 			function add_filter() {}
 			class Dying_Editor {
 				public function save( $file ) {
@@ -671,15 +672,18 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 			echo "survived";'
 		);
 
-		$output = shell_exec(
+		exec(
 			implode(
 				' ',
 				array_map(
 					'escapeshellarg',
 					array( PHP_BINARY, '-d', 'display_errors=1', '-d', 'log_errors=0', '-d', 'memory_limit=64M', $script, dirname( __DIR__ ) . '/includes/class-image-processor.php', $file )
 				)
-			) . ' 2>&1'
+			) . ' 2>&1',
+			$lines,
+			$status
 		);
+		$output = implode( "\n", $lines ) . "\nExit status: $status";
 		unlink( $script );
 
 		$this->assertStringContainsString( 'written', $output );
