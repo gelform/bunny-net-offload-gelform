@@ -138,14 +138,97 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * Two attachment records can share one file (e.g. translated media).
+	 * Metadata with two sizes: one that gets converted, and one whose file is another's.
+	 *
+	 * @return array
 	 */
-	public function test_attached_file_of_another_attachment_sharing_the_path_is_untouched() {
-		$other = $this->create_attachment( '2026/12/photo.png' );
+	private function metadata_with_sizes() {
+		$size = array(
+			'file'      => 'photo-10x10.png',
+			'width'     => 10,
+			'height'    => 10,
+			'mime-type' => 'image/png',
+		);
 
-		$this->convert( '2026/12/photo.png', '2026/12/photo.jpg' );
+		return array(
+			'width'  => 20,
+			'height' => 20,
+			'sizes'  => array(
+				'thumbnail' => $size,
+				'other'     => array_merge( $size, array( 'file' => 'other-10x10.png' ) ),
+			),
+		);
+	}
 
-		$this->assertSame( '2026/12/photo.png', get_post_meta( $other, '_wp_attached_file', true ) );
+	/**
+	 * Media translation plugins create one attachment per language for the same file.
+	 * Converting one deletes the PNGs, so the others must follow.
+	 */
+	public function test_attachment_sharing_the_file_follows_the_conversion() {
+		$other = $this->create_attachment( '2026/12/photo.png', $this->metadata_with_sizes() );
+		// Equal to the old or new name for the database collation, but another file.
+		$uppercase = $this->create_attachment( '2026/12/PHOTO.png', $this->metadata_with_sizes() );
+		$upper_jpg = $this->create_attachment( '2026/12/PHOTO.jpg', $this->metadata_with_sizes() );
+		$unrelated = $this->create_attachment( '2026/12/my-photo.png', $this->metadata_with_sizes() );
+		$this->create_png( '2026/12/photo-10x10.png' );
+		get_post( $other );
+
+		$converted = $this->convert( '2026/12/photo.png', '2026/12/photo.jpg', $this->metadata_with_sizes() );
+
+		$metadata              = wp_get_attachment_metadata( $other );
+		$thumb                 = wp_get_attachment_metadata( $converted )['sizes']['thumbnail']['file'];
+		$dir                   = wp_upload_dir()['basedir'] . '/2026/12/';
+		$this->created_files[] = $dir . $thumb;
+
+		$this->assertSame( '2026/12/photo.jpg', get_post_meta( $other, '_wp_attached_file', true ) );
+		$this->assertSame( 'image/jpeg', get_post_mime_type( $other ) );
+		$this->assertSame( '2026/12/photo.jpg', $metadata['file'] );
+		$this->assertFileExists( get_attached_file( $other ) );
+		$this->assertStringEndsWith( '.jpg', $thumb );
+		$this->assertSame( $thumb, $metadata['sizes']['thumbnail']['file'] );
+		$this->assertSame( 'image/jpeg', $metadata['sizes']['thumbnail']['mime-type'] );
+		$this->assertFileExists( $dir . $metadata['sizes']['thumbnail']['file'] );
+		$this->assertSame( 'other-10x10.png', $metadata['sizes']['other']['file'] );
+
+		foreach ( array( $uppercase => '2026/12/PHOTO.png', $upper_jpg => '2026/12/PHOTO.jpg', $unrelated => '2026/12/my-photo.png' ) as $id => $file ) {
+			$this->assertSame( $file, get_post_meta( $id, '_wp_attached_file', true ) );
+			$this->assertSame( array_merge( array( 'file' => $file ), $this->metadata_with_sizes() ), wp_get_attachment_metadata( $id ) );
+			$this->assertSame( 'image/png', get_post_mime_type( $id ) );
+		}
+
+		// Syncing the second attachment afterwards uploads the same files.
+		$this->http_requests = array();
+		$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $other, true ) );
+		$this->assertSame( '', get_post_meta( $other, '_bnog_sync_skipped', true ) );
+		$this->assertSame( array( 'photo.jpg', $thumb ), array_map( 'basename', $this->requested_urls( 'PUT' ) ) );
+		foreach ( array( '_bnog_cdn_url', '_bnog_cdn_url_thumbnail' ) as $key ) {
+			$this->assertStringEndsWith( '.jpg', get_post_meta( $other, $key, true ) );
+			$this->assertSame( get_post_meta( $converted, $key, true ), get_post_meta( $other, $key, true ) );
+		}
+	}
+
+	/**
+	 * The URL rewriter sends img tags with a synced attachment's wp-image-ID class to
+	 * the CDN whatever their host, so an old domain must be accepted there.
+	 */
+	public function test_other_hosts_are_accepted_only_in_the_attachments_own_img_tags() {
+		$shared   = $this->create_attachment( '2026/12/photo.png' );
+		$own      = $this->create_attachment( '2026/12/photo.png' );
+		$old      = 'https://old.example.net/wp-content/uploads/2026/12/';
+		$img      = '<img class="size-full wp-image-%1$d" src="' . $old . '%2$s" srcset="' . $old . '%2$s 20w, ' . $old . 'my-photo.png 10w" data-link="' . $old . 'photo.png">';
+		$json     = '<img src=\"https:\/\/old.example.net\/blog\/wp-content\/uploads\/2026\/12\/%2$s\" class=\"wp-image-%1$d\">';
+		$outside  = '<a href="' . $old . 'photo.png">x</a><img src="' . $old . 'photo.png"> ' . $old . 'photo.png ';
+		$outside .= sprintf( $img, $own . '0', 'photo.png' ) . '<img class="wp-image-' . $own . '" src="https://old.example.net/wp-content/uploads/2020/01/photo.png">';
+		$build    = function ( $file ) use ( $img, $json, $outside, $own, $shared ) {
+			return sprintf( $img, $own, $file ) . sprintf( $img, $shared, $file ) . sprintf( $json, $own, $file ) . $outside;
+		};
+		$post_id  = $this->create_post( $build( 'photo.png' ) );
+
+		$this->create_png( '2026/12/photo.png' );
+		$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $own, true ) );
+		$this->created_files[] = get_attached_file( $own );
+
+		$this->assertSame( $build( 'photo.jpg' ), get_post( $post_id )->post_content );
 	}
 
 	/**
@@ -171,6 +254,10 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 			'query string'         => array( 'http://example.org/wp-content/uploads/2026/12/photo.png?ver=2' ),
 			'CSS url'              => array( 'background:url(/wp-content/uploads/2026/12/photo.png)' ),
 			'srcset, repeated'     => array( 'srcset="/wp-content/uploads/2026/12/photo.png 1x,/wp-content/uploads/2026/12/photo.png 2x"' ),
+			'URL-encoded'          => array( 'link="url:http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png|title:a"' ),
+			'URL-encoded, lower'   => array( 'url:https%3a%2f%2fwww.example.org%2fwp-content%2fuploads%2f2026%2f12%2fphoto.png%7ctitle:a' ),
+			'URL-encoded JSON'     => array( '%5B%7B%22image%22%3A%22http%3A%5C%2F%5C%2Fexample.org%5C%2Fwp-content%5C%2Fuploads%5C%2F2026%5C%2F12%5C%2Fphoto.png%22%7D%5D' ),
+			'URL-encoded path'     => array( '%22%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png%26a%3D1' ),
 			'end of a sentence'    => array( 'See http://example.org/wp-content/uploads/2026/12/photo.png.' ),
 		);
 	}
@@ -192,6 +279,12 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 			'other install'      => array( 'http://example.org/blog/wp-content/uploads/2026/12/photo.png' ),
 			'other site'         => array( 'https://example.net/wp-content/uploads/2026/12/photo.png' ),
 			'other site, suffix' => array( 'https://notexample.org/wp-content/uploads/2026/12/photo.png' ),
+			'encoded, longer'    => array( 'url:http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fmy-photo.png|' ),
+			'encoded, month'     => array( 'url:http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2020%2F01%2Fphoto.png|' ),
+			'encoded, site'      => array( 'url:http%3A%2F%2Fexample.net%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png|' ),
+			'encoded, subdomain' => array( 'url:http%3A%2F%2Fa.example.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png|' ),
+			'encoded, suffix'    => array( 'http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png%2Dold' ),
+			'encoded, folder'    => array( 'http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png%2Fa' ),
 			'plain text'         => array( 'Save it as photo.png first.' ),
 		);
 	}
@@ -265,6 +358,126 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 			self::UPLOADS . '2026/12/my_photo.png ' . self::UPLOADS . '2026/12/my-photo.png',
 			self::UPLOADS . '2026/12/my_photo.jpg ' . self::UPLOADS . '2026/12/my-photo.png'
 		);
+	}
+
+	/**
+	 * serialize_block() stores "--" as \u002d\u002d, as in punycode domains.
+	 */
+	public function test_escaped_hyphens_in_block_attributes() {
+		$base = 'https://xn--e1afmkfd.example/wp-content/uploads';
+		add_filter(
+			'upload_dir',
+			function ( $dirs ) use ( $base ) {
+				$dirs['baseurl'] = $base;
+				return $dirs;
+			}
+		);
+		$block = function ( $url ) {
+			return array(
+				'blockName'    => 'acme/hero',
+				'attrs'        => array( 'url' => $url ),
+				'innerContent' => array(),
+			);
+		};
+
+		$plain  = $this->create_post( serialize_block( $block( $base . '/2026/12/photo.png' ) ) );
+		$hyphen = $this->create_post( serialize_block( $block( $base . '/2026/12/my--photo.png' ) ) );
+		$this->assertStringContainsString( 'xn\u002d\u002d', get_post( $plain )->post_content );
+
+		$this->convert( '2026/12/photo.png', '2026/12/photo.jpg' );
+		$this->convert( '2026/12/my--photo.png', '2026/12/my-photo.jpg' ); // WordPress collapses the hyphens.
+
+		$this->assertSame( serialize_block( $block( $base . '/2026/12/photo.jpg' ) ), get_post( $plain )->post_content );
+		$this->assertStringContainsString( '/my\u002dphoto.jpg"', get_post( $hyphen )->post_content );
+		$this->assertSame( $base . '/2026/12/my-photo.jpg', parse_blocks( get_post( $hyphen )->post_content )[0]['attrs']['url'] );
+	}
+
+	/**
+	 * Change a row right before a matching query runs, as a concurrent save would.
+	 *
+	 * @param string   $start Start of the query to intercept.
+	 * @param callable $save  Performs the save. Receives the number of earlier saves.
+	 */
+	private function save_before_query( $start, $save ) {
+		$count  = 0;
+		$saving = false;
+		add_filter(
+			'query',
+			function ( $query ) use ( $start, $save, &$count, &$saving ) {
+				if ( ! $saving && 0 === strpos( $query, $start ) ) {
+					$saving = true;
+					$save( $count++ );
+					$saving = false;
+				}
+				return $query;
+			}
+		);
+	}
+
+	public function test_concurrent_content_save_is_kept() {
+		global $wpdb;
+
+		$template = '%s <img src="' . self::UPLOADS . '2026/12/%s">';
+		$post_id  = $this->create_post( sprintf( $template, 'Title', 'photo.png' ) );
+
+		// Differs only in case, which the database collation ignores.
+		$this->save_before_query(
+			"UPDATE {$wpdb->posts} SET post_content",
+			function ( $count ) use ( $wpdb, $template, $post_id ) {
+				if ( 0 === $count ) {
+					$wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->posts} SET post_content = %s WHERE ID = %d", sprintf( $template, 'TITLE', 'photo.png' ), $post_id ) );
+				}
+			}
+		);
+
+		$this->convert( '2026/12/photo.png', '2026/12/photo.jpg' );
+
+		$this->assertSame( sprintf( $template, 'TITLE', 'photo.jpg' ), get_post( $post_id )->post_content );
+	}
+
+	public function test_content_that_keeps_changing_is_left_alone() {
+		global $wpdb;
+
+		$template = 'Save %d <img src="' . self::UPLOADS . '2026/12/photo.png">';
+		$post_id  = $this->create_post( sprintf( $template, 0 ) );
+		$saves    = 0;
+
+		$this->save_before_query(
+			"UPDATE {$wpdb->posts} SET post_content",
+			function ( $count ) use ( $wpdb, $template, $post_id, &$saves ) {
+				$saves = $count + 1;
+				$wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->posts} SET post_content = %s WHERE ID = %d", sprintf( $template, $saves ), $post_id ) );
+			}
+		);
+
+		$this->convert( '2026/12/photo.png', '2026/12/photo.jpg' );
+		clean_post_cache( $post_id );
+
+		$this->assertSame( 3, $saves );
+		$this->assertSame( sprintf( $template, 3 ), get_post( $post_id )->post_content );
+	}
+
+	/**
+	 * Meta is read again right before it is written, not when the candidates are listed.
+	 */
+	public function test_meta_saved_after_the_search_is_kept() {
+		global $wpdb;
+
+		$post_id = self::factory()->post->create();
+		$meta_id = add_post_meta( $post_id, 'html', 'old ' . self::UPLOADS . '2026/12/photo.png' );
+
+		$this->save_before_query(
+			"SELECT * FROM {$wpdb->postmeta} WHERE meta_id = {$meta_id}",
+			function ( $count ) use ( $wpdb, $meta_id ) {
+				if ( 0 === $count ) {
+					$wpdb->update( $wpdb->postmeta, array( 'meta_value' => 'new ' . self::UPLOADS . '2026/12/photo.png' ), array( 'meta_id' => $meta_id ) );
+				}
+			}
+		);
+
+		$this->convert( '2026/12/photo.png', '2026/12/photo.jpg' );
+
+		$this->assertSame( 'new ' . self::UPLOADS . '2026/12/photo.jpg', get_post_meta( $post_id, 'html', true ) );
 	}
 
 	public function test_thumbnail_references() {

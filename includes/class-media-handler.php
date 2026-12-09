@@ -28,6 +28,20 @@ class BNOG_Media_Handler {
     const QUEUE_OPTION = 'bnog_upload_queue';
 
     /**
+     * Regex: a path separator in a stored reference, also JSON-escaped (\/) or URL-encoded (%2F).
+     *
+     * @var string
+     */
+    const REFERENCE_SLASH = '(?:[\\\\/]|%5[Cc]|%2[Ff])+';
+
+    /**
+     * Regex: a hyphen in a stored reference. Block attributes store "--" as \u002d\u002d.
+     *
+     * @var string
+     */
+    const REFERENCE_HYPHEN = '(?:-|\\\\u002[Dd])';
+
+    /**
      * Constructor.
      */
     public function __construct() {
@@ -668,7 +682,7 @@ class BNOG_Media_Handler {
                     }
 
                     // Update references in post content across the database.
-                    $this->update_content_references( $main_file, $processed );
+                    $this->update_content_references( $main_file, $processed, $attachment_id );
 
                     $main_file = $processed;
                 }
@@ -718,7 +732,7 @@ class BNOG_Media_Handler {
                     if ( ! is_wp_error( $processed ) ) {
                         // If path changed (PNG to JPEG), update metadata filename and tracking.
                         if ( $processed !== $thumb_file ) {
-                            $this->update_content_references( $thumb_file, $processed );
+                            $this->update_content_references( $thumb_file, $processed, $attachment_id );
                             $metadata['sizes'][ $size_name ]['file']      = basename( $processed );
                             $metadata['sizes'][ $size_name ]['mime-type'] = 'image/jpeg';
                             $thumb_files   = array_diff( $thumb_files, array( $thumb_file ) );
@@ -833,15 +847,16 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Update references to a file in post content and post meta when it is renamed
-     * (e.g. PNG to JPEG).
+     * Update references to a file when it is renamed (e.g. PNG to JPEG): in post content,
+     * in post meta, and in the records of other attachments that share the file.
      *
      * Only references to this exact file change: see get_reference_replacements().
      *
-     * @param string $old_file Old file path, inside the uploads directory.
-     * @param string $new_file New file path, in the same directory.
+     * @param string $old_file      Old file path, inside the uploads directory.
+     * @param string $new_file      New file path, in the same directory.
+     * @param int    $attachment_id Attachment the file belongs to. The caller updates its records.
      */
-    private function update_content_references( $old_file, $new_file ) {
+    private function update_content_references( $old_file, $new_file, $attachment_id ) {
         if ( $old_file === $new_file ) {
             return;
         }
@@ -856,22 +871,21 @@ class BNOG_Media_Handler {
 
         global $wpdb;
 
-        $old_relative = substr( $old_file, strlen( $base_dir ) );
-        $old_basename = wp_basename( $old_relative );
-        $new_basename = wp_basename( $new_file );
-        $new_relative = substr( $old_relative, 0, -strlen( $old_basename ) ) . $new_basename;
-        $replacements = $this->get_reference_replacements( $old_relative, $new_basename );
+        $old_relative   = substr( $old_file, strlen( $base_dir ) );
+        $old_basename   = wp_basename( $old_relative );
+        $new_basename   = wp_basename( $new_file );
+        $new_relative   = substr( $old_relative, 0, -strlen( $old_basename ) ) . $new_basename;
+        $attachment_ids = $this->update_shared_attachments( $attachment_id, $old_relative, $new_file );
+        $replacements   = $this->get_reference_replacements( $old_relative, $new_basename, $attachment_ids );
 
-        // The LIKEs only narrow down the candidates; the patterns decide.
+        // The LIKEs only narrow down the candidates; the patterns decide. Hyphens
+        // become wildcards because they may be stored escaped.
         $likes = array();
         foreach ( $replacements as $replacement ) {
-            $likes[] = '%' . $wpdb->esc_like( $replacement['search'] ) . '%';
+            $likes[] = '%' . str_replace( '-', '%', $wpdb->esc_like( $replacement['search'] ) ) . '%';
         }
 
-        // Find the affected posts once, update exactly those, and clear their
-        // object cache: the raw UPDATE bypasses WordPress, and a persistent object
-        // cache would otherwise keep serving the old content. (A leading-wildcard
-        // LIKE can't use an index, so it runs only once.)
+        // A leading-wildcard LIKE can't use an index, so it runs only once.
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
         $post_ids = array_map(
             'intval',
@@ -885,61 +899,48 @@ class BNOG_Media_Handler {
         $updated  = 0;
 
         foreach ( $post_ids as $post_id ) {
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-            $content     = (string) $wpdb->get_var( $wpdb->prepare( "SELECT post_content FROM {$wpdb->posts} WHERE ID = %d", $post_id ) );
-            $new_content = $this->replace_references( $content, $replacements );
-
-            if ( $new_content === $content ) {
-                continue;
-            }
-
-            // Not wp_update_post(): no revision, kses filtering or new modified date.
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-            if ( $wpdb->update( $wpdb->posts, array( 'post_content' => $new_content ), array( 'ID' => $post_id ), '%s', '%d' ) ) {
+            if ( $this->update_post_content_references( $post_id, $replacements ) ) {
                 ++$updated;
-                clean_post_cache( $post_id );
             }
         }
 
         // Update postmeta values safely — avoid SQL REPLACE() on serialized data
         // which would corrupt serialization string lengths. Attachments' own file
-        // records are never references: sync_attachment() updates the converted one.
+        // records are handled by update_shared_attachments().
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $meta_rows = $wpdb->get_results(
+        $meta_ids = $wpdb->get_col(
             $wpdb->prepare(
-                "SELECT meta_id, post_id, meta_value FROM {$wpdb->postmeta} WHERE (" . implode( ' OR ', array_fill( 0, count( $likes ), 'meta_value LIKE %s' ) ) . ") AND meta_key NOT LIKE %s AND meta_key NOT IN ('_wp_attached_file', '_wp_attachment_metadata')",
+                "SELECT meta_id FROM {$wpdb->postmeta} WHERE (" . implode( ' OR ', array_fill( 0, count( $likes ), 'meta_value LIKE %s' ) ) . ") AND meta_key NOT LIKE %s AND meta_key NOT IN ('_wp_attached_file', '_wp_attachment_metadata')",
                 array_merge( $likes, array( '_bnog_%' ) )
-            ),
-            ARRAY_A
+            )
         );
 
-        if ( ! empty( $meta_rows ) ) {
-            foreach ( $meta_rows as $meta_row ) {
-                $meta_id      = isset( $meta_row['meta_id'] ) ? (int) $meta_row['meta_id'] : 0;
-                $raw_value    = isset( $meta_row['meta_value'] ) ? $meta_row['meta_value'] : '';
-                $unserialized = maybe_unserialize( $raw_value );
+        foreach ( $meta_ids as $meta_id ) {
+            // Read each value (unserialized) right before writing it. The metadata API
+            // has no conditional update by meta ID, so a tiny window remains in which
+            // a concurrent save could be overwritten.
+            $meta = get_metadata_by_mid( 'post', (int) $meta_id );
 
-                // Skip complex structures (arrays/objects) to avoid corrupting serialized data.
-                if ( is_array( $unserialized ) || is_object( $unserialized ) ) {
-                    continue;
-                }
-
-                $original_string = (string) $unserialized;
-
-                // A value that is nothing but the uploads-relative path is a reference too.
-                $updated_string = $original_string === $old_relative
-                    ? $new_relative
-                    : $this->replace_references( $original_string, $replacements );
-
-                if ( $updated_string === $original_string ) {
-                    continue;
-                }
-
-                // Goes through the metadata API: serializes, clears the meta cache,
-                // and fires updated_post_meta. Unlike update_post_meta(), it does
-                // not unslash, so the value is passed as-is.
-                update_metadata_by_mid( 'post', $meta_id, $updated_string );
+            // Skip complex structures (arrays/objects) to avoid corrupting serialized data.
+            if ( ! $meta || is_array( $meta->meta_value ) || is_object( $meta->meta_value ) ) {
+                continue;
             }
+
+            $original_string = (string) $meta->meta_value;
+
+            // A value that is nothing but the uploads-relative path is a reference too.
+            $updated_string = $original_string === $old_relative
+                ? $new_relative
+                : $this->replace_references( $original_string, $replacements );
+
+            if ( $updated_string === $original_string ) {
+                continue;
+            }
+
+            // Goes through the metadata API: serializes, clears the meta cache,
+            // and fires updated_post_meta. Unlike update_post_meta(), it does
+            // not unslash, so the value is passed as-is.
+            update_metadata_by_mid( 'post', (int) $meta_id, $updated_string );
         }
 
         if ( $updated && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
@@ -949,58 +950,157 @@ class BNOG_Media_Handler {
     }
 
     /**
+     * Update the records of other attachments that share a renamed file.
+     *
+     * Media translation plugins create one attachment per language, all pointing at
+     * the same main file and sizes. The old file is gone, so they must follow.
+     *
+     * @param int    $attachment_id Attachment being converted. Its own records are left to the caller.
+     * @param string $old_relative  Old path of the main file or a size, relative to uploads.
+     * @param string $new_file      New file path.
+     * @return int[] IDs of all attachments using the file, including $attachment_id.
+     */
+    private function update_shared_attachments( $attachment_id, $old_relative, $new_file ) {
+        global $wpdb;
+
+        // Attachments with the renamed file as main file, or (when a size was renamed)
+        // with the same main file as this attachment.
+        $main_files = array_filter( array( $old_relative, (string) get_post_meta( $attachment_id, '_wp_attached_file', true ) ) );
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value IN (" . implode( ', ', array_fill( 0, count( $main_files ), '%s' ) ) . ')',
+                array_values( $main_files )
+            )
+        );
+
+        $old_basename   = wp_basename( $old_relative );
+        $new_basename   = wp_basename( $new_file );
+        $attachment_ids = array( (int) $attachment_id );
+
+        foreach ( $rows as $row ) {
+            $shared_id = (int) $row->post_id;
+
+            // Compare again in PHP: the database collation ignores case and accents.
+            if ( $shared_id === (int) $attachment_id || ! in_array( $row->meta_value, $main_files, true ) || 'attachment' !== get_post_type( $shared_id ) ) {
+                continue;
+            }
+
+            $attachment_ids[] = $shared_id;
+
+            if ( $row->meta_value === $old_relative ) {
+                update_attached_file( $shared_id, $new_file );
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+                $wpdb->update( $wpdb->posts, array( 'post_mime_type' => 'image/jpeg' ), array( 'ID' => $shared_id ), '%s', '%d' );
+                clean_post_cache( $shared_id );
+            }
+
+            $metadata = wp_get_attachment_metadata( $shared_id, true );
+            if ( ! is_array( $metadata ) ) {
+                continue;
+            }
+
+            $new_metadata = $metadata;
+            if ( isset( $metadata['file'] ) && $metadata['file'] === $old_relative ) {
+                $new_metadata['file'] = get_post_meta( $shared_id, '_wp_attached_file', true );
+            }
+            if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
+                foreach ( $metadata['sizes'] as $size_name => $size_data ) {
+                    if ( isset( $size_data['file'] ) && $size_data['file'] === $old_basename ) {
+                        $new_metadata['sizes'][ $size_name ]['file']      = $new_basename;
+                        $new_metadata['sizes'][ $size_name ]['mime-type'] = 'image/jpeg';
+                    }
+                }
+            }
+            if ( $new_metadata !== $metadata ) {
+                wp_update_attachment_metadata( $shared_id, $new_metadata );
+            }
+        }
+
+        return $attachment_ids;
+    }
+
+    /**
+     * Apply replacements to one post's content.
+     *
+     * Not wp_update_post(): no revision, kses filtering or new modified date. The
+     * UPDATE only applies if the content is still what was read, so a save made in
+     * between is never overwritten; the replacement is then retried on the new content.
+     *
+     * @param int     $post_id      Post ID.
+     * @param array[] $replacements Replacements from get_reference_replacements().
+     * @return bool Whether the content was changed.
+     */
+    private function update_post_content_references( $post_id, $replacements ) {
+        global $wpdb;
+
+        for ( $attempt = 0; $attempt < 3; $attempt++ ) {
+            // The hash makes the comparison byte-exact, whatever the column's charset and collation.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            $post = $wpdb->get_row( $wpdb->prepare( "SELECT post_content, SHA2(post_content, 256) AS content_hash FROM {$wpdb->posts} WHERE ID = %d", $post_id ) );
+
+            if ( ! $post ) {
+                return false;
+            }
+
+            $new_content = $this->replace_references( $post->post_content, $replacements );
+
+            if ( $new_content === $post->post_content ) {
+                return false;
+            }
+
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            $result = $wpdb->query(
+                $wpdb->prepare(
+                    "UPDATE {$wpdb->posts} SET post_content = %s WHERE ID = %d AND SHA2(post_content, 256) = %s",
+                    $new_content,
+                    $post_id,
+                    $post->content_hash
+                )
+            );
+
+            if ( $result ) {
+                // The raw UPDATE bypasses WordPress, and a persistent object cache
+                // would otherwise keep serving the old content.
+                clean_post_cache( $post_id );
+                return true;
+            }
+
+            // A database error won't go away by retrying.
+            if ( false === $result ) {
+                break;
+            }
+        }
+
+        bunny_net_offload_gelform()->log( sprintf( 'Could not update image references in post %d after converting a file.', $post_id ), 'error' );
+
+        return false;
+    }
+
+    /**
      * Build the replacements that turn references to an uploaded file into its new name.
      *
-     * A reference is the uploads-relative path directly after this site's uploads
-     * location: its URL (any scheme, with or without www), its CDN URLs, its
-     * root-relative path or its server path. Matching the filename alone would also
-     * hit my-photo.png, or photo.png in another folder or on another site.
+     * A reference is the uploads-relative path directly after a known uploads location
+     * (see get_uploads_location_pattern()). Matching the filename alone would also hit
+     * my-photo.png, or photo.png in another folder or on another site.
      *
-     * @param string $old_relative Old path relative to uploads (e.g. "2026/12/image.png").
-     * @param string $new_basename New filename (e.g. "image.jpg").
-     * @return array[] Each array( 'search' => filename, 'pattern' => regex, 'replace' => filename ).
+     * @param string $old_relative   Old path relative to uploads (e.g. "2026/12/image.png").
+     * @param string $new_basename   New filename (e.g. "image.jpg").
+     * @param int[]  $attachment_ids Attachments using the file.
+     * @return array[] Each array with 'search' and 'replace' (filenames), 'pattern' (regex for any
+     *                 text), 'img_pattern' (regex for the attachments' img tags) and
+     *                 'url_pattern' (regex for the URLs in those tags).
      */
-    private function get_reference_replacements( $old_relative, $new_basename ) {
-        // Slashes may be JSON-escaped ("\/").
-        $slash = '[\\\\/]+';
-        $quote = function ( $path ) use ( $slash ) {
-            $segments = array();
-            foreach ( explode( '/', trim( $path, '/' ) ) as $segment ) {
-                $segments[] = preg_quote( $segment, '#' );
-            }
-            return implode( $slash, $segments );
-        };
-
-        $upload_dir = wp_get_upload_dir();
-        $config     = bunny_net_offload_gelform()->get_config();
-        $urls       = array( $upload_dir['baseurl'] );
-
-        if ( ! empty( $config['cdn_url'] ) ) {
-            $urls[] = trailingslashit( $config['cdn_url'] ) . 'wp-content/uploads';
-        }
-        if ( ! empty( $config['custom_cdn_domain'] ) ) {
-            $urls[] = 'https://' . $config['custom_cdn_domain'] . '/wp-content/uploads';
-        }
-
-        $locations = array();
-        foreach ( $urls as $url ) {
-            $host_and_path = explode( '/', preg_replace( '#^(?:https?:)?//(?:www\.)?#i', '', untrailingslashit( $url ) ), 2 );
-            $location      = '(?<![\w.-])(?i:(?:www\.)?' . preg_quote( $host_and_path[0], '#' ) . ')';
-            $locations[]   = isset( $host_and_path[1] ) ? $location . $slash . $quote( $host_and_path[1] ) : $location;
-        }
-
-        // Paths without a host must not be the tail of a longer path or URL. They can
-        // follow a JSON-escaped quote or bracket (\u0022, \u003e).
-        $paths = array( (string) wp_parse_url( $upload_dir['baseurl'], PHP_URL_PATH ), wp_normalize_path( $upload_dir['basedir'] ) );
-        foreach ( $paths as $path ) {
-            if ( '' !== trim( $path, '/' ) ) {
-                $locations[] = '(?:(?<![\w./\\\\%~@+\x80-\xff-])|(?<=\\\\u00[0-9a-fA-F]{2}))[./\\\\]*' . $quote( $path );
-            }
-        }
+    private function get_reference_replacements( $old_relative, $new_basename, $attachment_ids ) {
+        $location     = $this->get_uploads_location_pattern();
+        $any_location = $this->get_any_host_location_pattern();
+        $img_pattern  = '#<img\s[^>]*(?<![\w-])wp-image-(?:' . implode( '|', array_map( 'intval', $attachment_ids ) ) . ')(?![\w-])[^>]*>#i';
 
         // The filename must end here: not photo.png.webp, photo.png-old or photo.png/.
-        $before = '#(?:' . implode( '|', $locations ) . ')' . $slash;
-        $after  = '(?![\w%~@+-]|\.\w|\\\\*/)#';
+        // URL-encoded text may only go on with a delimiter: space " # & ' ) , ; < > ? \ ] | }.
+        $encoded_delimiter = '(?:2[023679Cc]|3[BbCcEeFf]|5[CcDd]|7[CcDd])';
+        $end               = '(?![\w~@+]|' . self::REFERENCE_HYPHEN . '|\.\w|%(?!' . $encoded_delimiter . ')|(?:\\\\|%5[Cc])*(?:/|%2[Ff]))';
 
         // Names with non-ASCII characters can be stored raw, URL-encoded or JSON-escaped.
         $encoders = array(
@@ -1022,25 +1122,116 @@ class BNOG_Media_Handler {
 
         $replacements = array();
         foreach ( $encoders as $encoder ) {
-            $segments = array_map( $encoder, explode( '/', $old_relative ) );
-            $search   = array_pop( $segments );
+            $path   = implode( '/', array_map( $encoder, explode( '/', $old_relative ) ) );
+            $search = $encoder( wp_basename( $old_relative ) );
 
             // Encoding failed (invalid UTF-8): an empty search would match everything.
             if ( '' === $search ) {
                 continue;
             }
 
-            $folder = $segments ? $quote( implode( '/', $segments ) ) . $slash : '';
+            // \K keeps everything before the filename out of the match.
+            $folder = substr( $path, 0, -strlen( $search ) );
+            $file   = self::REFERENCE_SLASH
+                . ( '' === $folder ? '' : $this->get_path_pattern( $folder ) . self::REFERENCE_SLASH )
+                . '\K' . $this->get_path_pattern( $search ) . $end;
 
             // Keyed by path, since the encodings of a plain ASCII name are all the same.
-            $replacements[ $folder . $search ] = array(
-                'search'  => $search,
-                'pattern' => $before . $folder . '\K' . preg_quote( $search, '#' ) . $after,
-                'replace' => $encoder( $new_basename ),
+            $replacements[ $path ] = array(
+                'search'      => $search,
+                'replace'     => $encoder( $new_basename ),
+                'pattern'     => '#' . $location . $file . '#',
+                'img_pattern' => $img_pattern,
+                'url_pattern' => '#' . $any_location . $file . '#',
             );
         }
 
         return $replacements;
+    }
+
+    /**
+     * Regex for a literal path, host or filename in any of the ways it can be stored.
+     *
+     * @param string $path Path, with forward slashes. Leading and trailing slashes are ignored.
+     * @return string Regex, without delimiters (# is escaped).
+     */
+    private function get_path_pattern( $path ) {
+        $segments = array();
+
+        foreach ( explode( '/', trim( $path, '/' ) ) as $segment ) {
+            $segments[] = strtr(
+                preg_quote( $segment, '#' ),
+                array(
+                    '\-' => self::REFERENCE_HYPHEN,
+                    '\:' => '(?::|%3[Aa])',
+                )
+            );
+        }
+
+        return implode( self::REFERENCE_SLASH, $segments );
+    }
+
+    /**
+     * Regex for this site's uploads location: its URL (any scheme, with or without www),
+     * its CDN URLs, its root-relative path or its server path.
+     *
+     * @return string Regex, without delimiters.
+     */
+    private function get_uploads_location_pattern() {
+        $upload_dir = wp_get_upload_dir();
+        $config     = bunny_net_offload_gelform()->get_config();
+        $urls       = array( $upload_dir['baseurl'] );
+        $locations  = array();
+
+        if ( ! empty( $config['cdn_url'] ) ) {
+            $urls[] = trailingslashit( $config['cdn_url'] ) . 'wp-content/uploads';
+        }
+        if ( ! empty( $config['custom_cdn_domain'] ) ) {
+            $urls[] = 'https://' . $config['custom_cdn_domain'] . '/wp-content/uploads';
+        }
+
+        // The host must not be the tail of a longer one. It can follow an encoded slash.
+        $host_start = '(?:(?<![\w.-])|(?<=%2[Ff]))(?i:www\.)?';
+        foreach ( $urls as $url ) {
+            $host_and_path = explode( '/', preg_replace( '#^(?:https?:)?//(?:www\.)?#i', '', untrailingslashit( $url ) ), 2 );
+            $location      = $host_start . '(?i:' . $this->get_path_pattern( $host_and_path[0] ) . ')';
+            $locations[]   = isset( $host_and_path[1] ) ? $location . self::REFERENCE_SLASH . $this->get_path_pattern( $host_and_path[1] ) : $location;
+        }
+
+        // Paths without a host must not be the tail of a longer path or URL. They can
+        // follow a delimiter that is JSON-escaped (\u0022, \u003e) or URL-encoded:
+        // space " & ' ( , : ; = > [ |.
+        $path_start = '(?:(?<![\w./\\\\%~@+\x80-\xff-])|(?<=\\\\u002[0267])|(?<=\\\\u003[CcDdEe])'
+            . '|(?<=%2[02678Cc])|(?<=%3[AaBbDdEe])|(?<=%5[Bb])|(?<=%7[Cc]))(?:[./\\\\]|%5[Cc]|%2[Ff])*';
+        $paths      = array( (string) wp_parse_url( $upload_dir['baseurl'], PHP_URL_PATH ), wp_normalize_path( $upload_dir['basedir'] ) );
+        foreach ( $paths as $path ) {
+            if ( '' !== trim( $path, '/' ) ) {
+                $locations[] = $path_start . $this->get_path_pattern( $path );
+            }
+        }
+
+        return '(?:' . implode( '|', $locations ) . ')';
+    }
+
+    /**
+     * Regex for an uploads location on any host, such as the site's old domain.
+     *
+     * Only for URLs in img tags with the attachment's wp-image-ID class: the URL
+     * rewriter sends those to the CDN whatever their host.
+     *
+     * @return string Regex, without delimiters.
+     */
+    private function get_any_host_location_pattern() {
+        $upload_dir = wp_get_upload_dir();
+        $paths      = array( $this->get_path_pattern( 'wp-content/uploads' ) );
+        $own_path   = (string) wp_parse_url( $upload_dir['baseurl'], PHP_URL_PATH );
+
+        if ( '' !== trim( $own_path, '/' ) ) {
+            $paths[] = $this->get_path_pattern( $own_path );
+        }
+
+        // Starts at the beginning of the value, or after a space or comma in a srcset.
+        return '(?<![^\s,])(?i:https?:)?' . self::REFERENCE_SLASH . '[^\s,?\#]*?(?<=/)(?:' . implode( '|', $paths ) . ')';
     }
 
     /**
@@ -1052,21 +1243,46 @@ class BNOG_Media_Handler {
      */
     private function replace_references( $text, $replacements ) {
         foreach ( $replacements as $replacement ) {
-            $result = preg_replace_callback(
-                $replacement['pattern'],
-                function () use ( $replacement ) {
-                    return $replacement['replace'];
+            $rename = function ( $matches ) use ( $replacement ) {
+                // Keep hyphens escaped where they were: "--" must not appear in a block comment.
+                return false === stripos( $matches[0], '\u002d' )
+                    ? $replacement['replace']
+                    : str_replace( '-', '\u002d', $replacement['replace'] );
+            };
+
+            $text = $this->replace_matches( $replacement['pattern'], $rename, $text );
+
+            // In the attachments' own img tags, accept any host in src and srcset.
+            $text = $this->replace_matches(
+                $replacement['img_pattern'],
+                function ( $img ) use ( $replacement, $rename ) {
+                    return $this->replace_matches(
+                        '#\ssrc(?:set)?\s*=\s*(\\\\*["\'])\K.*?(?=\1)#is',
+                        function ( $value ) use ( $replacement, $rename ) {
+                            return $this->replace_matches( $replacement['url_pattern'], $rename, $value[0] );
+                        },
+                        $img[0]
+                    );
                 },
                 $text
             );
-
-            // Null on a regex error: leave the text alone.
-            if ( null !== $result ) {
-                $text = $result;
-            }
         }
 
         return $text;
+    }
+
+    /**
+     * Run preg_replace_callback(), leaving the text alone on a regex error.
+     *
+     * @param string   $pattern  Regex.
+     * @param callable $callback Callback.
+     * @param string   $text     Text to search.
+     * @return string Updated text.
+     */
+    private function replace_matches( $pattern, $callback, $text ) {
+        $result = preg_replace_callback( $pattern, $callback, $text );
+
+        return null === $result ? $text : $result;
     }
 
     /**
