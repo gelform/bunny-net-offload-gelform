@@ -759,7 +759,7 @@ class BNOG_Admin {
                                         <?php esc_html_e( 'Resize and Compress Files', 'bunny-net-offload-gelform' ); ?>
                                     </button>
                                     <span class="spinner"></span>
-                                    <span class="bnog-status-message"></span>
+                                    <span class="bnog-status-message" role="status"></span>
                                 <?php endif; ?>
                                 <p class="description">
                                     <?php esc_html_e( 'Resize and compress existing image files on the server using the above settings. Files will also be re-synced to CDN.', 'bunny-net-offload-gelform' ); ?>
@@ -1061,7 +1061,7 @@ class BNOG_Admin {
             wp_send_json_error( array( 'message' => __( 'A sync operation is already in progress. Please wait for it to complete.', 'bunny-net-offload-gelform' ) ) );
         }
 
-        // Get all image attachments (both synced and unsynced) that have local files.
+        // Get all image attachments (both synced and unsynced).
         global $wpdb;
 
         $attachments = $wpdb->get_col(
@@ -1083,9 +1083,37 @@ class BNOG_Admin {
             );
         }
 
-        // Clear the synced flag for attachments in batches to avoid query size limits.
-        // The sync processor will clear the flag as it processes each item.
-        // Note: We don't delete _bnog_synced here anymore - the queue processor handles re-syncing.
+        // Images that exist only on the CDN can't be resized, so leave them out.
+        $image_count     = count( $attachments );
+        $attachments     = $this->filter_attachments_with_local_file( $attachments );
+        $skipped         = $image_count - count( $attachments );
+        $skipped_message = '';
+
+        if ( $skipped > 0 ) {
+            $skipped_message = ' ' . sprintf(
+                /* translators: %d: number of images */
+                _n(
+                    '%d image was skipped because it has no local copy.',
+                    '%d images were skipped because they have no local copy.',
+                    $skipped,
+                    'bunny-net-offload-gelform'
+                ),
+                $skipped
+            );
+        }
+
+        if ( empty( $attachments ) ) {
+            wp_send_json_success(
+                array(
+                    'message' => __( 'There is nothing to process.', 'bunny-net-offload-gelform' ) . $skipped_message,
+                    'total'   => 0,
+                    'skipped' => $skipped,
+                )
+            );
+        }
+
+        // _bnog_synced is deliberately kept: sync_attachment() uses it to decide whether
+        // to purge the CDN, and to recognise images that exist only on the CDN.
 
         // Store sync status with resize option enabled.
         update_option(
@@ -1111,12 +1139,51 @@ class BNOG_Admin {
         wp_send_json_success(
             array(
                 'message' => sprintf(
-                    /* translators: %d: number of files */
-                    __( 'Processing %d images. Files will be resized, compressed, and re-synced to CDN.', 'bunny-net-offload-gelform' ),
+                    /* translators: %d: number of images */
+                    _n(
+                        'Processing %d image. Files will be resized, compressed, and re-synced to CDN.',
+                        'Processing %d images. Files will be resized, compressed, and re-synced to CDN.',
+                        count( $attachments ),
+                        'bunny-net-offload-gelform'
+                    ),
                     count( $attachments )
-                ),
+                ) . $skipped_message . ' ' . __( 'The page will refresh.', 'bunny-net-offload-gelform' ),
                 'total'   => count( $attachments ),
+                'skipped' => $skipped,
             )
         );
+    }
+
+    /**
+     * Keep only the attachments whose main file exists on this server.
+     *
+     * Loads post meta in chunks to avoid one query per attachment, and drops
+     * each chunk from memory again so large libraries don't exhaust it. A persistent
+     * object cache is left alone: deleting there would evict entries the site is using.
+     *
+     * @param int[] $attachment_ids Attachment IDs.
+     * @return int[] IDs of attachments with a local main file.
+     */
+    private function filter_attachments_with_local_file( $attachment_ids ) {
+        $with_local_file = array();
+        $free_memory     = ! wp_using_ext_object_cache();
+
+        foreach ( array_chunk( $attachment_ids, 500 ) as $chunk ) {
+            update_meta_cache( 'post', $chunk );
+
+            foreach ( $chunk as $attachment_id ) {
+                $file = get_attached_file( $attachment_id );
+
+                if ( $file && file_exists( $file ) ) {
+                    $with_local_file[] = $attachment_id;
+                }
+
+                if ( $free_memory ) {
+                    wp_cache_delete( $attachment_id, 'post_meta' );
+                }
+            }
+        }
+
+        return $with_local_file;
     }
 }
