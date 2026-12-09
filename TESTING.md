@@ -53,6 +53,7 @@ Extend `BNOG_Unit_Test_Case` (`tests/includes/class-bnog-unit-test-case.php`), n
 | File | Class | What It Tests |
 |---|---|---|
 | `tests/test-bunny-api.php` | `BNOG_Test_Bunny_API` | `purge_url()` request format, API error handling, missing API key |
+| `tests/test-cdn-folder-safety.php` | `BNOG_Test_CDN_Folder_Safety` | No DELETE can ever target a folder on the CDN |
 | `tests/test-cdn-purge.php` | `BNOG_Test_CDN_Purge` | Delete and re-sync purge the edge cache (v1.0.22 regression) |
 | `tests/test-conversion-references.php` | `BNOG_Test_Conversion_References` | PNG-to-JPEG updates references to exactly the converted file, in every stored encoding |
 | `tests/test-filename-collision.php` | `BNOG_Test_Filename_Collision` | New uploads avoid filenames that exist only on the CDN |

@@ -38,6 +38,7 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 ## Recent Changes (v1.0.12 - v1.0.23)
 
 ### v1.0.23 - Data loss, sync queue and PNG-to-JPEG fixes
+- **CDN folder deletion (#33):** deleting an attachment with an image size without a filename sent a DELETE for its whole month's folder, which Bunny deletes recursively. Such sizes are skipped, and `BNOG_Bunny_Storage::delete()` refuses any path that could be a folder. Keep that check when changing delete code.
 - **Local file safety (#26):** uploads are all-or-nothing before local files are deleted, and a failed upload leaves the attachment unsynced so it can be retried. `original_image` stays on disk.
 - **Sync queue (#26):** 3 attempts per attachment per sync (`MAX_ATTEMPTS`), then it is dropped and stays unsynced. Still pauses after 50 consecutive errors; only a real upload resets that count, so `sync_attachment()` returns `'skipped'` (not `true`) when there is no local file. New images wait up to 10 minutes (`NEW_IMAGE_WAIT`) for WordPress to finish their sizes. The Status tab shows the pause reason, the files given up on and a Stop button.
 - **Filename collisions (#27):** `avoid_offloaded_filename()` on `wp_unique_filename` reserves names that exist only on the CDN, including sizes, originals and edited versions. PDF preview names are deliberately not reserved.
@@ -49,6 +50,10 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **Known issues, not fixed yet:**
   - With `keep_local_files` off: WP 7.1+ browser-processed uploads never get their thumbnails onto the CDN, and a large image's original can be uploaded and deleted; new AVIF and PDF uploads miss their sizes; media imported with old dates can lose its sizes if a sync is running; a second attachment sharing a file can't sync after the first.
   - An attachment that kills PHP (memory, timeout) stays first in the queue and blocks it, because attempts are recorded only after `sync_attachment()` returns.
+  - With `keep_local_files` on, a thumbnail that fails to upload on an image's first sync is not retried: the image is marked synced.
+  - If PHP is killed while a PNG-to-JPEG conversion updates references, the remaining ones keep pointing at the deleted PNG.
+  - Deleting one of several attachments that share a file (WPML, Polylang) deletes the CDN files the others use.
+  - Resizing writes over the original in place, so a kill during the write can leave a damaged file that is then uploaded.
   - Resizing with GD still drops metadata and colour profiles.
 
 ### v1.0.22 - Purge edge cache when an attachment is deleted
