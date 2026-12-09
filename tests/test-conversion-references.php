@@ -182,16 +182,17 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 		$this->create_png( '2026/12/photo-10x10.png' );
 		get_post( $other );
 
-		$converted = $this->convert( '2026/12/photo.png', '2026/12/photo.jpg', $this->metadata_with_sizes() );
+		// Not photo.jpg: PHOTO.jpg reserves that name.
+		$converted = $this->convert( '2026/12/photo.png', '2026/12/photo-1.jpg', $this->metadata_with_sizes() );
 
 		$metadata              = wp_get_attachment_metadata( $other );
 		$thumb                 = wp_get_attachment_metadata( $converted )['sizes']['thumbnail']['file'];
 		$dir                   = wp_upload_dir()['basedir'] . '/2026/12/';
 		$this->created_files[] = $dir . $thumb;
 
-		$this->assertSame( '2026/12/photo.jpg', get_post_meta( $other, '_wp_attached_file', true ) );
+		$this->assertSame( '2026/12/photo-1.jpg', get_post_meta( $other, '_wp_attached_file', true ) );
 		$this->assertSame( 'image/jpeg', get_post_mime_type( $other ) );
-		$this->assertSame( '2026/12/photo.jpg', $metadata['file'] );
+		$this->assertSame( '2026/12/photo-1.jpg', $metadata['file'] );
 		$this->assertFileExists( get_attached_file( $other ) );
 		$this->assertStringEndsWith( '.jpg', $thumb );
 		$this->assertSame( $thumb, $metadata['sizes']['thumbnail']['file'] );
@@ -211,7 +212,7 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 		$this->http_requests = array();
 		$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $other, true ) );
 		$this->assertSame( '', get_post_meta( $other, '_bnog_sync_skipped', true ) );
-		$this->assertSame( array( 'photo.jpg', $thumb ), array_map( 'basename', $this->requested_urls( 'PUT' ) ) );
+		$this->assertSame( array( 'photo-1.jpg', $thumb ), array_map( 'basename', $this->requested_urls( 'PUT' ) ) );
 		foreach ( array( '_bnog_cdn_url', '_bnog_cdn_url_thumbnail' ) as $key ) {
 			$this->assertStringEndsWith( '.jpg', get_post_meta( $other, $key, true ) );
 			$this->assertSame( get_post_meta( $converted, $key, true ), get_post_meta( $other, $key, true ) );
