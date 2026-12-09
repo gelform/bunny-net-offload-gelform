@@ -936,7 +936,7 @@ class BNOG_Admin {
         $custom_cdn_domain = preg_replace( '#^https?://#', '', $custom_cdn_domain );
 
         // Remove any path, query string, or fragment.
-        $custom_cdn_domain = preg_replace( '#[/?#].*$#', '', $custom_cdn_domain );
+        $custom_cdn_domain = preg_replace( '~[/?#].*$~', '', $custom_cdn_domain );
 
         // Remove trailing slashes and whitespace.
         $custom_cdn_domain = trim( rtrim( $custom_cdn_domain, '/' ) );
