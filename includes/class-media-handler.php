@@ -81,6 +81,13 @@ class BNOG_Media_Handler {
     const FAILED_FILE_META = '_bnog_failed_file';
 
     /**
+     * Error code added to a failed sync that did upload some files.
+     *
+     * @var string
+     */
+    const PARTLY_UPLOADED = 'bnog_partly_uploaded';
+
+    /**
      * Metadata keys naming the video an animated GIF was converted to in the browser, and
      * its poster image (WP 7.1+). Their URLs are built from the folder of the GIF's URL.
      *
@@ -640,8 +647,8 @@ class BNOG_Media_Handler {
 
         $result = $this->upload_attachment_files( $attachment_id, $metadata, 'update' !== $context && ! empty( $cdn_meta ) );
 
-        // The browser is done and kept the main file.
-        if ( true === $result && wp_basename( $main_file ) === get_post_meta( $attachment_id, self::EARLY_UPLOAD_META, true ) ) {
+        // The browser is done and kept the main file. A failed size doesn't change that.
+        if ( 'skipped' !== $result && wp_basename( $main_file ) === get_post_meta( $attachment_id, self::EARLY_UPLOAD_META, true ) ) {
             delete_post_meta( $attachment_id, self::EARLY_UPLOAD_META );
         }
 
@@ -753,7 +760,11 @@ class BNOG_Media_Handler {
             }
         }
 
-        $this->set_failed_files( $attachment_id, $failed_files );
+        // Not if the main file failed too: in an outage, regenerating all thumbnails would
+        // record every size of the library.
+        if ( ! is_wp_error( $cdn_url ) ) {
+            $this->set_failed_files( $attachment_id, $failed_files );
+        }
 
         // Purge even if some uploads failed: the others were still overwritten.
         if ( $purge && $uploaded_files ) {
@@ -764,6 +775,9 @@ class BNOG_Media_Handler {
         // unsynced, so the next sync uploads it again.
         if ( $upload_error ) {
             delete_post_meta( $attachment_id, '_bnog_synced' );
+            if ( $uploaded_files ) {
+                $upload_error->add( self::PARTLY_UPLOADED, 'Other files were uploaded.' );
+            }
             return $upload_error;
         }
 
@@ -1338,6 +1352,11 @@ class BNOG_Media_Handler {
                 $current = isset( $status['in_flight'] ) ? $status['in_flight'] : null;
 
                 if ( is_wp_error( $result ) ) {
+                    // Bunny works, so this doesn't continue a series of errors.
+                    if ( in_array( self::PARTLY_UPLOADED, $result->get_error_codes(), true ) ) {
+                        $status['errors'] = 0;
+                    }
+
                     if ( $current !== $in_flight || ! $this->record_failure( $status, $attachment_id ) ) {
                         return;
                     }
@@ -1637,6 +1656,13 @@ class BNOG_Media_Handler {
             return 'skipped';
         }
 
+        // An attachment sharing the files may have newer versions that failed to upload.
+        foreach ( $this->get_attachments_sharing_file( $attachment_id ) as $shared_id ) {
+            if ( ! $this->is_still_synced( $shared_id ) && get_post_meta( $shared_id, '_bnog_cdn_url', true ) ) {
+                return 'skipped';
+            }
+        }
+
         // Delete main file.
         wp_delete_file( $main_file );
 
@@ -1897,6 +1923,7 @@ class BNOG_Media_Handler {
         // next sync would stop at "file_not_found" and strand whatever failed here.
         if ( $upload_error ) {
             delete_post_meta( $attachment_id, '_bnog_synced' );
+            $upload_error->add( self::PARTLY_UPLOADED, 'The main file was uploaded.' );
             return $upload_error;
         }
 

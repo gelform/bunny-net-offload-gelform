@@ -306,6 +306,21 @@ class BNOG_Test_Offload_Only_Uploads extends BNOG_Unit_Test_Case {
 		$this->assertFalse( metadata_exists( 'post', $id, BNOG_Media_Handler::EARLY_UPLOAD_META ) );
 	}
 
+	/**
+	 * The browser is done, so a later sync must not take the main file for one to remove.
+	 */
+	public function test_finalizing_with_failed_size_forgets_early_upload() {
+		$id                       = $this->start_browser_upload();
+		$size                     = $this->rest( "/$id/sideload", array( 'image_size' => 'thumbnail' ), 'offload-150x150.jpg', 150 );
+		$this->http_response_code = function ( $url ) {
+			return 'offload-150x150.jpg' === basename( $url ) ? 403 : 200;
+		};
+		$this->rest( "/$id/finalize", array( 'sub_sizes' => array( $size ) ) );
+
+		$this->assertSame( 1, $this->handler()->get_unsynced_count() );
+		$this->assertFalse( metadata_exists( 'post', $id, BNOG_Media_Handler::EARLY_UPLOAD_META ) );
+	}
+
 	public function data_reasons_to_keep_early_upload() {
 		return array(
 			'another attachment uses it' => array( 'shared' ),

@@ -51,11 +51,18 @@ class BNOG_URL_Rewriter {
     private $effective_cdn_url = null;
 
     /**
-     * Sizes that failed to upload, as paths in the uploads folder (keys). Null until loaded.
+     * Sizes that failed to upload, as paths in the uploads folder (keys), per blog ID.
      *
-     * @var array|null
+     * @var array
      */
-    private $failed_files = null;
+    private $failed_files = array();
+
+    /**
+     * How many failed sizes to look at. Every page loads them, so their number must be limited.
+     *
+     * @var int
+     */
+    const MAX_FAILED_FILES = 1000;
 
     /**
      * Constructor.
@@ -148,6 +155,13 @@ class BNOG_URL_Rewriter {
             return $image;
         }
 
+        // A stored CDN URL may be that of an older version.
+        $failed_file_url = $this->get_failed_file_url( $image[0] );
+        if ( $failed_file_url ) {
+            $image[0] = $failed_file_url;
+            return $image;
+        }
+
         // Check for size-specific CDN URL.
         $size_name = is_array( $size ) ? implode( 'x', $size ) : $size;
         $cdn_url   = get_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, true );
@@ -167,11 +181,6 @@ class BNOG_URL_Rewriter {
             } else {
                 // Construct size-specific URL from main URL.
                 $image[0] = $this->construct_size_url( $cdn_url, $attachment_id, $size );
-            }
-
-            $failed_file_url = $this->get_failed_file_url( $image[0] );
-            if ( $failed_file_url ) {
-                $image[0] = $failed_file_url;
             }
         }
 
@@ -204,6 +213,12 @@ class BNOG_URL_Rewriter {
         $base_url   = $upload_dir['baseurl'];
 
         foreach ( $sources as $width => $source ) {
+            $failed_file_url = $this->get_failed_file_url( $source['url'] );
+            if ( $failed_file_url ) {
+                $sources[ $width ]['url'] = $failed_file_url;
+                continue;
+            }
+
             // Check if this is already a CDN URL.
             if ( strpos( $source['url'], $cdn_base_url ) !== false ) {
                 continue;
@@ -241,6 +256,8 @@ class BNOG_URL_Rewriter {
         if ( empty( $cdn_base_url ) ) {
             return $content;
         }
+
+        $content = $this->replace_cdn_urls_of_failed_files( $content );
 
         // First, process img tags with wp-image-X class (like WP Offload Media).
         // This allows us to get the attachment ID directly.
@@ -506,16 +523,9 @@ class BNOG_URL_Rewriter {
      * @return string|false Local URL, or false if the file isn't one of those.
      */
     private function get_failed_file_url( $url ) {
-        global $wpdb;
+        $failed_files = $this->get_failed_files();
 
-        // Content has only URLs, not attachment IDs, so load the whole list. It is normally empty.
-        if ( null === $this->failed_files ) {
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-            $files              = $wpdb->get_col( $wpdb->prepare( "SELECT meta_value FROM {$wpdb->postmeta} WHERE meta_key = %s", BNOG_Media_Handler::FAILED_FILE_META ) );
-            $this->failed_files = array_fill_keys( $files, true );
-        }
-
-        if ( ! $this->failed_files ) {
+        if ( ! $failed_files ) {
             return false;
         }
 
@@ -531,7 +541,7 @@ class BNOG_URL_Rewriter {
         $file = rawurldecode( substr( $url, $position + strlen( $base_url ) ) );
 
         // Without a local copy, the CDN is the only place that may have the file.
-        if ( ! isset( $this->failed_files[ $file ] ) || ! file_exists( $upload_dir['basedir'] . '/' . $file ) ) {
+        if ( ! isset( $failed_files[ $file ] ) || ! file_exists( $upload_dir['basedir'] . '/' . $file ) ) {
             return false;
         }
 
@@ -543,7 +553,62 @@ class BNOG_URL_Rewriter {
      * Forget the list of sizes that failed to upload, after it changed.
      */
     public function clear_failed_files_cache() {
-        $this->failed_files = null;
+        $this->failed_files = array();
+    }
+
+    /**
+     * Get the sizes that failed to upload.
+     *
+     * Content has only URLs, not attachment IDs, so this is one list. It is normally empty.
+     *
+     * @return array Paths in the uploads folder as keys.
+     */
+    private function get_failed_files() {
+        global $wpdb;
+
+        $blog_id = get_current_blog_id();
+
+        if ( ! isset( $this->failed_files[ $blog_id ] ) ) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            $files = $wpdb->get_col( $wpdb->prepare( "SELECT meta_value FROM {$wpdb->postmeta} WHERE meta_key = %s LIMIT %d", BNOG_Media_Handler::FAILED_FILE_META, self::MAX_FAILED_FILES ) );
+
+            $this->failed_files[ $blog_id ] = array_fill_keys( $files, true );
+        }
+
+        return $this->failed_files[ $blog_id ];
+    }
+
+    /**
+     * Replace CDN URLs in content by local ones if the file failed to upload.
+     *
+     * Posts can contain CDN URLs, which PNG-to-JPEG conversion also renames. Covers every
+     * file type: a GIF's video is uploaded even if only images are synced.
+     *
+     * @param string $content Content.
+     * @return string Modified content.
+     */
+    private function replace_cdn_urls_of_failed_files( $content ) {
+        if ( ! $this->get_failed_files() ) {
+            return $content;
+        }
+
+        $cdn_urls = array( $this->get_effective_cdn_url(), bunny_net_offload_gelform()->get_config( 'cdn_url' ) );
+
+        foreach ( array_unique( array_filter( $cdn_urls ) ) as $cdn_url ) {
+            $cdn_url = untrailingslashit( $cdn_url );
+            $pattern = '/(?:https?:)?' . preg_quote( preg_replace( '/^https?:/', '', $cdn_url ), '/' ) . '(\/[^\s"\'<>()?#&,\\\\]+)/i';
+
+            $content = preg_replace_callback(
+                $pattern,
+                function ( $matches ) use ( $cdn_url ) {
+                    $failed_file_url = $this->get_failed_file_url( $cdn_url . $matches[1] );
+                    return $failed_file_url ? $failed_file_url : $matches[0];
+                },
+                $content
+            );
+        }
+
+        return $content;
     }
 
     /**
@@ -785,9 +850,12 @@ class BNOG_URL_Rewriter {
         if ( ! empty( $response['sizes'] ) && is_array( $response['sizes'] ) ) {
             foreach ( $response['sizes'] as $size_name => &$size_data ) {
                 // Try to get size-specific CDN URL.
-                $size_cdn_url = get_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, true );
+                $size_cdn_url    = get_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, true );
+                $failed_file_url = $this->get_failed_file_url( $size_data['url'] );
 
-                if ( ! empty( $size_cdn_url ) ) {
+                if ( $failed_file_url ) {
+                    $size_data['url'] = $failed_file_url;
+                } elseif ( ! empty( $size_cdn_url ) ) {
                     $size_data['url'] = $this->rewrite_cdn_url_with_effective_base( $size_cdn_url );
                 } elseif ( ! empty( $cdn_url ) ) {
                     // Construct size URL from main CDN URL.
@@ -878,9 +946,12 @@ class BNOG_URL_Rewriter {
                 }
 
                 // Try size-specific CDN URL.
-                $size_cdn_url = get_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, true );
+                $size_cdn_url    = get_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, true );
+                $failed_file_url = $this->get_failed_file_url( $size_obj->url );
 
-                if ( ! empty( $size_cdn_url ) ) {
+                if ( $failed_file_url ) {
+                    $size_obj->url = $failed_file_url;
+                } elseif ( ! empty( $size_cdn_url ) ) {
                     $size_obj->url = $this->rewrite_cdn_url_with_effective_base( $size_cdn_url );
                 } elseif ( ! empty( $cdn_url ) ) {
                     $size_obj->url = $this->local_url_to_cdn( $size_obj->url );
