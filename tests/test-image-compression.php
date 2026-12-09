@@ -37,6 +37,16 @@ class BNOG_Truncating_Image_Editor extends WP_Image_Editor_GD {
 	}
 }
 
+// Saves fixed bytes, to stand in for what another editor would write.
+class BNOG_Fixed_Output_Image_Editor extends WP_Image_Editor_GD {
+	public static $output;
+
+	public function save( $destfilename = null, $mime_type = null ) {
+		file_put_contents( $destfilename, self::$output );
+		return array( 'path' => $destfilename );
+	}
+}
+
 class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 
 	/**
@@ -546,20 +556,223 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 		// Anything but a marker between segments (here, padding).
 		$this->assert_untouched( $this->fixture_with( 'canola.jpg', $this->segment( "\xFE", 'comment' ) . "\xFF" ), $options );
 
-		// These fixtures are tiny: a long comment, which GD drops, makes sure there are bytes to save.
-		$comment = $this->segment( "\xFE", str_repeat( 'x', 60000 ) );
+		// Application data that editors drop, such as Content Credentials or thermal images.
+		$this->assert_untouched( $this->fixture_with( 'canola.jpg', $this->segment( "\xEB", 'data' ) ), $options );
+		$this->assert_untouched( $this->fixture_with( 'canola.jpg', $this->segment( "\xE3", 'data' ) ), $options );
+
+		// These fixtures are tiny: a long "Ducky" segment, which GD drops, makes sure there are bytes to save.
+		$filler = $this->segment( "\xEC", 'Ducky' . str_repeat( 'x', 60000 ) );
 
 		// GD would convert CMYK to RGB.
-		$this->assert_untouched( $this->fixture_with( 'test-image-cmyk.jpg', $comment ), $options );
+		$this->assert_untouched( $this->fixture_with( 'test-image-cmyk.jpg', $filler ), $options );
 
 		// GD saves greyscale as RGB, which the profile wouldn't fit.
 		$icc = $this->segment( "\xE2", "ICC_PROFILE\0\x01\x01grey" );
-		$this->assert_untouched( $this->fixture_with( 'test-image-grayscale.jpg', $icc . $comment ), $options );
+		$this->assert_untouched( $this->fixture_with( 'test-image-grayscale.jpg', $icc . $filler ), $options );
 
 		// Data after the image, such as the video of a motion photo.
 		$file = $this->fixture( 'canola.jpg', 'image.jpg' );
 		file_put_contents( $file, 'video', FILE_APPEND );
 		$this->assert_untouched( $file, $options );
+
+		// A second image.
+		$file = $this->fixture( 'canola.jpg', 'image.jpg' );
+		file_put_contents( $file, file_get_contents( DIR_TESTDATA . '/images/waffles.jpg' ), FILE_APPEND );
+		$this->assert_untouched( $file, $options );
+	}
+
+	public function test_webp_with_trailing_data_is_left_alone() {
+		$this->use_editor( 'WP_Image_Editor_GD', 'image/webp' );
+		$file = $this->fixture( 'webp-lossy.webp' );
+		file_put_contents( $file, 'more', FILE_APPEND );
+		$this->assert_untouched( $file, array( 'webp_quality' => 20 ) );
+	}
+
+	/**
+	 * Harmless segments don't prevent compression, and comments are kept.
+	 */
+	public function test_comment_is_kept() {
+		$this->use_editor( 'WP_Image_Editor_GD' );
+		$comment = $this->segment( "\xFE", 'Photo by the school' );
+		$file    = $this->fixture_with( 'canola.jpg', $comment . $this->segment( "\xEC", 'Ducky' ) );
+
+		$this->process( $file, array( 'jpeg_quality' => 20 ) );
+
+		$this->assertLessThan( 203156 / 2, filesize( $file ) );
+		$this->assertSame( 1, substr_count( file_get_contents( $file ), $comment ) );
+		$this->assert_untouched( $file, array( 'jpeg_quality' => 20 ) );
+	}
+
+	/**
+	 * Progressive images have several scans, each followed by more segments.
+	 */
+	public function test_progressive_jpeg_is_compressed() {
+		$this->use_editor( 'WP_Image_Editor_GD' );
+		$image = imagecreatefromjpeg( DIR_TESTDATA . '/images/canola.jpg' );
+		imageinterlace( $image, true );
+		$file = $this->dir . '/progressive.jpg';
+		imagejpeg( $image, $file, 95 );
+		$this->assertGreaterThan( 2, preg_match_all( '/\xFF\xDA/', file_get_contents( $file ) ) );
+		$before = filesize( $file );
+
+		$this->process( $file, array( 'jpeg_quality' => 20 ) );
+		$this->assertLessThan( $before / 2, filesize( $file ) );
+	}
+
+	/**
+	 * The end of the image is found past literal 0xFF bytes, restart markers and padding,
+	 * wherever they fall in the chunks being read.
+	 */
+	public function test_finds_end_of_jpeg_image_data() {
+		$file  = $this->dir . '/data.jpg';
+		$start = "\xFF\xD8" . $this->segment( "\xDA", 'scan' );
+
+		foreach ( array_merge( array( 0, 1 ), range( 65520, 65540 ) ) as $length ) {
+			$data = $start . str_repeat( 'x', $length ) . "\xFF\x00\xFF\xD0\xFF\xD7\xFF\xFF\xD9";
+
+			file_put_contents( $file, $data );
+			$this->assertSame( array(), $this->invoke_private( $this->processor, 'get_jpeg_metadata', $file ), "Length $length" );
+
+			file_put_contents( $file, $data . "\xFF\xD9" );
+			$this->assertFalse( $this->invoke_private( $this->processor, 'get_jpeg_metadata', $file ), "Trailing data, length $length" );
+
+			file_put_contents( $file, substr( $data, 0, -1 ) );
+			$this->assertFalse( $this->invoke_private( $this->processor, 'get_jpeg_metadata', $file ), "Truncated, length $length" );
+		}
+	}
+
+	/**
+	 * An RGB photo of grey pixels, with the colour profile of a fixture.
+	 *
+	 * @return string Path to the file.
+	 */
+	private function grey_photo_with_rgb_profile() {
+		$image = imagecreatefromjpeg( DIR_TESTDATA . '/images/canola.jpg' );
+		imagefilter( $image, IMG_FILTER_GRAYSCALE );
+		$file = $this->dir . '/image.jpg';
+		imagejpeg( $image, $file, 95 );
+		$icc = implode( '', $this->icc_segments( DIR_TESTDATA . '/images/waffles.jpg' ) );
+		file_put_contents( $file, substr_replace( file_get_contents( $file ), $icc, 2, 0 ) );
+		$this->assertSame( 3, getimagesize( $file )['channels'] );
+		return $file;
+	}
+
+	/**
+	 * Save a file with the current editor, without the plugin, to see what the editor does to it.
+	 *
+	 * @param string $file Image path.
+	 * @return string Path to the saved file, outside the test directory.
+	 */
+	private function save_with_editor_only( $file ) {
+		$editor = wp_get_image_editor( $file );
+		$editor->set_quality( 20 );
+		$saved = $editor->save( get_temp_dir() . uniqid( 'bnog_editor_' ) . '.jpg', 'image/jpeg' );
+		$this->assertNotWPError( $saved );
+		return $saved['path'];
+	}
+
+	/**
+	 * A greyscale image can't use an RGB colour profile.
+	 */
+	public function test_result_with_other_channels_than_profile_is_discarded() {
+		$this->use_editor( 'BNOG_Fixed_Output_Image_Editor' );
+		$file = $this->grey_photo_with_rgb_profile();
+		$icc  = implode( '', $this->icc_segments( $file ) );
+
+		BNOG_Fixed_Output_Image_Editor::$output = substr_replace( file_get_contents( DIR_TESTDATA . '/images/test-square-150.jpg' ), $icc, 2, 0 );
+		$this->assert_untouched( $file );
+	}
+
+	/**
+	 * ImageMagick writes grey pixels as greyscale but keeps the RGB profile.
+	 */
+	public function test_imagick_grey_photo_with_rgb_profile_is_left_alone() {
+		$this->use_editor( 'WP_Image_Editor_Imagick' );
+		$file  = $this->grey_photo_with_rgb_profile();
+		$saved = $this->save_with_editor_only( $file );
+		$info  = getimagesize( $saved );
+		$size  = filesize( $saved );
+		unlink( $saved );
+		$this->assertSame( 1, $info['channels'], 'Imagick is expected to write greyscale here.' );
+		$this->assertLessThan( filesize( $file ) * 0.75, $size );
+
+		$this->assert_untouched( $file, array( 'jpeg_quality' => 20 ) );
+	}
+
+	/**
+	 * ImageMagick doesn't keep every segment of extended XMP.
+	 */
+	public function test_imagick_extended_xmp_is_left_alone() {
+		$this->use_editor( 'WP_Image_Editor_Imagick' );
+		$type  = "http://ns.adobe.com/xmp/extension/\0";
+		$xmp   = $this->segment( "\xE1", $type . str_repeat( 'A', 32 ) . pack( 'NN', 2000, 0 ) . str_repeat( 'a', 1000 ) )
+			. $this->segment( "\xE1", $type . str_repeat( 'A', 32 ) . pack( 'NN', 2000, 1000 ) . str_repeat( 'b', 1000 ) );
+		$file  = $this->fixture_with( 'canola.jpg', $xmp );
+		$saved = $this->save_with_editor_only( $file );
+		$kept  = implode( '', $this->metadata_segments( $saved ) );
+		$size  = filesize( $saved );
+		unlink( $saved );
+		$this->assertLessThan( strlen( $xmp ), strlen( $kept ), 'Imagick is expected to lose a segment here.' );
+		$this->assertLessThan( filesize( $file ) * 0.75, $size );
+
+		$this->assert_untouched( $file, array( 'jpeg_quality' => 20 ) );
+	}
+
+	public function test_extended_xmp_is_left_alone() {
+		$this->use_editor( 'WP_Image_Editor_GD' );
+		$xmp = $this->segment( "\xE1", "http://ns.adobe.com/xmp/extension/\0data" );
+		$this->assert_untouched( $this->fixture_with( 'canola.jpg', $xmp ), array( 'jpeg_quality' => 20 ) );
+	}
+
+	/**
+	 * An editor may split metadata differently, but not lose any.
+	 */
+	public function test_result_with_partial_metadata_is_discarded() {
+		$this->use_editor( 'BNOG_Fixed_Output_Image_Editor' );
+		$small = file_get_contents( DIR_TESTDATA . '/images/a2-small.jpg' );
+		$small = str_replace( $this->metadata_segments( DIR_TESTDATA . '/images/a2-small.jpg' ), '', $small );
+		$iptc  = "Photoshop 3.0\0";
+		$parts = $this->segment( "\xED", $iptc . str_repeat( 'a', 1000 ) ) . $this->segment( "\xED", $iptc . str_repeat( 'b', 1000 ) );
+		$file  = $this->fixture_with( 'canola.jpg', $parts );
+
+		BNOG_Fixed_Output_Image_Editor::$output = substr_replace( $small, $this->segment( "\xED", $iptc . str_repeat( 'a', 1000 ) ), 2, 0 );
+		$this->assert_untouched( $file );
+
+		// The same data in one segment is fine.
+		BNOG_Fixed_Output_Image_Editor::$output = substr_replace( $small, $this->segment( "\xED", $iptc . str_repeat( 'a', 1000 ) . str_repeat( 'b', 1000 ) ), 2, 0 );
+		$this->process( $file );
+		$this->assertSame( md5( BNOG_Fixed_Output_Image_Editor::$output ), md5_file( $file ) );
+	}
+
+	public function test_file_permissions_are_kept() {
+		$this->use_editor( 'WP_Image_Editor_GD' );
+		$file = $this->fixture( 'canola.jpg' );
+		chmod( $file, 0640 );
+
+		$this->process( $file, array( 'jpeg_quality' => 20 ) );
+
+		$this->assertLessThan( 203156 / 2, filesize( $file ) );
+		$this->assertSame( 0640, fileperms( $file ) & 0777 );
+	}
+
+	public function test_read_only_file_is_left_alone() {
+		$file = $this->fixture( 'canola.jpg' );
+		chmod( $file, 0444 );
+		if ( is_writable( $file ) ) {
+			$this->markTestSkipped( 'This user can write to read-only files.' );
+		}
+		$this->assert_untouched( $file, array( 'jpeg_quality' => 20 ) );
+	}
+
+	public function test_symlink_is_left_alone() {
+		$target = get_temp_dir() . uniqid( 'bnog_target_' ) . '.jpg';
+		copy( DIR_TESTDATA . '/images/canola.jpg', $target );
+		$link = $this->dir . '/link.jpg';
+		symlink( $target, $link );
+
+		$this->assert_untouched( $link, array( 'jpeg_quality' => 20 ) );
+		$this->assertTrue( is_link( $link ) );
+		unlink( $target );
 	}
 
 	public function data_webp_metadata() {
@@ -658,6 +871,7 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 			define( "ABSPATH", __DIR__ );
 			function wp_get_image_mime() { return "image/jpeg"; }
 			function wp_getimagesize( $file ) { return getimagesize( $file ); }
+			function wp_is_writable( $file ) { return is_writable( $file ); }
 			function wp_delete_file( $file ) { unlink( $file ); }
 			function add_filter() {}
 			class Dying_Editor {

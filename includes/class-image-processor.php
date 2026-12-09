@@ -264,8 +264,8 @@ class BNOG_Image_Processor {
     /**
      * Re-encode a JPEG or WebP at the editor's quality, keeping the result only if it is meaningfully smaller.
      *
-     * Nothing but bytes may be lost: files whose metadata, colours or extra content
-     * might not survive are left alone, as is the original on any failure.
+     * The original is replaced only if its metadata (EXIF, XMP, IPTC, comments), colour
+     * profile, permissions and owner carry over. When in doubt, it is left alone.
      *
      * @param WP_Image_Editor $editor    Editor with the image loaded and its quality set.
      * @param string          $file_path Path to the image file.
@@ -277,6 +277,16 @@ class BNOG_Image_Processor {
             return;
         }
 
+        // Replacing the file would turn a link into a copy, and ignore that a file is read-only.
+        if ( is_link( $file_path ) || ! wp_is_writable( $file_path ) ) {
+            return;
+        }
+
+        // Leave alone damaged files, and files with data after the image (e.g. motion photos).
+        if ( ! $this->is_complete_image( $file_path, $mime_type ) ) {
+            return;
+        }
+
         // Leave alone lossless WebP, and WebP with a colour profile or metadata.
         if ( $this->webp_has_chunk( $file_path, array( 'VP8L', 'ICCP', 'EXIF', 'XMP ' ) ) ) {
             return;
@@ -285,17 +295,11 @@ class BNOG_Image_Processor {
         $metadata = array();
 
         if ( 'image/jpeg' === $mime_type ) {
-            $image_info = wp_getimagesize( $file_path );
-            $channels   = isset( $image_info['channels'] ) ? $image_info['channels'] : 0;
-            $metadata   = $this->get_jpeg_metadata( $file_path );
+            $metadata = $this->get_jpeg_metadata( $file_path );
+            $channels = $this->get_channels( $file_path );
 
-            // Leave alone CMYK, malformed files, and files with data after the image (e.g. motion photos).
-            if ( ! in_array( $channels, array( 1, 3 ), true ) || false === $metadata || ! $this->is_complete_image( $file_path, $mime_type ) ) {
-                return;
-            }
-
-            // GD saves greyscale as RGB, which a greyscale colour profile doesn't fit.
-            if ( 1 === $channels && isset( $metadata["\xE2ICC_PROFILE"] ) ) {
+            // Leave alone CMYK.
+            if ( false === $metadata || ! in_array( $channels, array( 1, 3 ), true ) ) {
                 return;
             }
         }
@@ -322,6 +326,11 @@ class BNOG_Image_Processor {
                 return;
             }
 
+            // Editors may switch between greyscale and RGB, which the colour profile then doesn't fit.
+            if ( isset( $metadata["\xE2ICC_PROFILE"] ) && $this->get_channels( $temp_file ) !== $channels ) {
+                return;
+            }
+
             if ( ! empty( $metadata ) && ! $this->keep_jpeg_metadata( $temp_file, $metadata ) ) {
                 bunny_net_offload_gelform()->log( sprintf( 'Image not compressed: could not keep the metadata of %s', $file_path ), 'warning' );
                 return;
@@ -333,6 +342,11 @@ class BNOG_Image_Processor {
             $new_size = filesize( $temp_file );
 
             if ( $new_size > $old_size * ( 1 - self::MIN_SAVING[ $mime_type ] ) ) {
+                return;
+            }
+
+            // The new file must have the same owner and permissions as the original.
+            if ( fileowner( $temp_file ) !== fileowner( $file_path ) || ! chmod( $temp_file, fileperms( $file_path ) & 0777 ) ) {
                 return;
             }
 
@@ -378,11 +392,25 @@ class BNOG_Image_Processor {
     }
 
     /**
-     * Read the EXIF, XMP, colour profile and IPTC segments of a JPEG.
+     * Get the number of colour channels of a JPEG.
+     *
+     * @param string $file_path Path to the JPEG file.
+     * @return int 1 for greyscale, 3 for RGB, 4 for CMYK, or 0 if unknown.
+     */
+    private function get_channels( $file_path ) {
+        $image_info = wp_getimagesize( $file_path );
+
+        return isset( $image_info['channels'] ) ? $image_info['channels'] : 0;
+    }
+
+    /**
+     * Read the EXIF, XMP, colour profile, IPTC and comment segments of a JPEG.
+     *
+     * Reads the file to its end to make sure that it holds a single, complete image.
      *
      * @param string $file_path Path to the JPEG file.
      * @return array|false Raw segments grouped by marker and identifier (e.g. "\xE1Exif"), or false
-     *                     if the file is malformed or holds several images.
+     *                     if the file is malformed or has content that re-encoding would lose.
      */
     private function get_jpeg_metadata( $file_path ) {
         $handle = fopen( $file_path, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
@@ -395,38 +423,54 @@ class BNOG_Image_Processor {
         $valid    = false;
 
         if ( "\xFF\xD8" === fread( $handle, 2 ) ) {
-            // Each segment has a 2-byte marker, and a 2-byte length that counts itself.
-            while ( 4 === strlen( $header = (string) fread( $handle, 4 ) ) ) {
+            while ( 2 === strlen( $header = (string) fread( $handle, 2 ) ) ) {
                 $marker = ord( $header[1] );
-                $length = unpack( 'n', substr( $header, 2 ) )[1] - 2;
 
-                // Only markers from 0xC0 up have a length, apart from 0xD0-0xD9.
-                if ( "\xFF" !== $header[0] || $marker < 0xC0 || 0xFF === $marker || ( $marker >= 0xD0 && $marker <= 0xD9 ) || $length < 0 ) {
+                // End of image: nothing may follow, such as a second image or a video.
+                if ( "\xFF\xD9" === $header ) {
+                    $valid = '' === (string) fread( $handle, 1 );
                     break;
                 }
 
-                // Start of scan: the image data follows.
-                if ( 0xDA === $marker ) {
-                    $valid = true;
+                // Other markers start a segment, apart from 0xFF and those below 0xC0 or from 0xD0 to 0xD8.
+                if ( "\xFF" !== $header[0] || $marker < 0xC0 || 0xFF === $marker || ( $marker >= 0xD0 && $marker <= 0xD8 ) ) {
                     break;
                 }
 
-                $data = $length > 0 ? (string) fread( $handle, $length ) : '';
+                // A segment starts with a 2-byte length that counts itself.
+                $size   = (string) fread( $handle, 2 );
+                $length = 2 === strlen( $size ) ? unpack( 'n', $size )[1] - 2 : -1;
+                $data   = $length > 0 ? (string) fread( $handle, $length ) : '';
 
                 if ( strlen( $data ) !== $length ) {
                     break;
                 }
 
-                // APP1 (EXIF, XMP), APP2 (colour profile) and APP13 (IPTC).
-                if ( in_array( $marker, array( 0xE1, 0xE2, 0xED ), true ) ) {
-                    $identifier = strstr( $data, "\0", true );
+                // Start of scan: skip the image data. Progressive images have several scans.
+                if ( 0xDA === $marker ) {
+                    if ( ! $this->seek_jpeg_marker( $handle ) ) {
+                        break;
+                    }
+                    continue;
+                }
 
-                    // Multi-picture format: re-encoding would lose the other images (e.g. an HDR gain map).
-                    if ( 'MPF' === $identifier ) {
+                // APP1 (EXIF, XMP), APP2 (colour profile), APP13 (IPTC) and comments, except the one GD adds.
+                if ( in_array( $marker, array( 0xE1, 0xE2, 0xED, 0xFE ), true ) ) {
+                    $identifier = 0xFE === $marker ? '' : (string) strstr( $data, "\0", true );
+
+                    // Leave alone files with several images (e.g. an HDR gain map), and XMP split
+                    // over several segments, which ImageMagick doesn't keep.
+                    if ( 'MPF' === $identifier || 'http://ns.adobe.com/xmp/extension/' === $identifier ) {
                         break;
                     }
 
-                    $segments[ $header[1] . $identifier ][] = $header . $data;
+                    if ( 0xFE !== $marker || 0 !== strpos( $data, 'CREATOR: gd-jpeg' ) ) {
+                        $segments[ $header[1] . $identifier ][] = $header . $size . $data;
+                    }
+                } elseif ( $marker >= 0xE0 && $marker <= 0xEF && ! in_array( $marker, array( 0xE0, 0xEE ), true ) && 0 !== strpos( $data, 'Ducky' ) ) {
+                    // Other application data would be lost (e.g. thermal data, Content Credentials), except for
+                    // encoder settings: APP0 (JFIF), APP14 (Adobe) and APP12 "Ducky" (Photoshop).
+                    break;
                 }
             }
         }
@@ -434,6 +478,28 @@ class BNOG_Image_Processor {
         fclose( $handle );
 
         return $valid ? $segments : false;
+    }
+
+    /**
+     * Move from the start of JPEG image data to the marker that ends it.
+     *
+     * @param resource $handle File handle.
+     * @return bool False if there is no marker.
+     */
+    private function seek_jpeg_marker( $handle ) {
+        while ( '' !== ( $chunk = (string) fread( $handle, 65536 ) ) ) {
+            // In image data, 0xFF is followed by 0x00 (a literal 0xFF), a restart marker or padding.
+            if ( preg_match( '/\xFF[^\x00\xFF\xD0-\xD7]/', $chunk, $match, PREG_OFFSET_CAPTURE ) ) {
+                return 0 === fseek( $handle, $match[0][1] - strlen( $chunk ), SEEK_CUR );
+            }
+
+            // A marker may be split between two chunks.
+            if ( strlen( $chunk ) > 1 && "\xFF" === substr( $chunk, -1 ) ) {
+                fseek( $handle, -1, SEEK_CUR );
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -448,8 +514,19 @@ class BNOG_Image_Processor {
     private function keep_jpeg_metadata( $file_path, $metadata ) {
         $saved = $this->get_jpeg_metadata( $file_path );
 
-        if ( ! empty( $saved ) || false === $saved ) {
-            return false !== $saved && ! array_diff_key( $metadata, $saved );
+        if ( false === $saved ) {
+            return false;
+        }
+
+        // The editor kept metadata itself: check that it kept all of it.
+        if ( ! empty( $saved ) ) {
+            foreach ( $metadata as $key => $segments ) {
+                if ( ! isset( $saved[ $key ] ) || $this->get_payload_size( $key, $saved[ $key ] ) < $this->get_payload_size( $key, $segments ) ) {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         $image = file_get_contents( $file_path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
@@ -463,9 +540,23 @@ class BNOG_Image_Processor {
     }
 
     /**
-     * Check that an encoded JPEG or WebP was written to the end.
+     * Get the size of the data in JPEG segments of one type, however it is split between them.
      *
-     * GD can report success for a truncated file (e.g. when the disk is full),
+     * @param string $key      Marker and identifier, as in get_jpeg_metadata().
+     * @param array  $segments Raw segments.
+     * @return int
+     */
+    private function get_payload_size( $key, $segments ) {
+        // Each segment repeats the marker, length and identifier. Colour profiles also number them.
+        $overhead = strlen( $key ) + ( "\xE2ICC_PROFILE" === $key ? 6 : 4 );
+
+        return strlen( implode( '', $segments ) ) - count( $segments ) * $overhead;
+    }
+
+    /**
+     * Check that a JPEG or WebP is complete, with nothing after the image.
+     *
+     * Also needed for new files: GD can report success for a truncated file (e.g. when the disk is full),
      * which would then look like a good saving.
      *
      * @param string $file_path Path to the image file.
@@ -486,9 +577,9 @@ class BNOG_Image_Processor {
             return 'RIFF' === $header['riff'] && $header['length'] + 8 === $size;
         }
 
-        // A JPEG ends with an end-of-image marker.
-        return "\xFF\xD9" === file_get_contents( $file_path, false, null, $size - 2 );
         // phpcs:enable
+
+        return false !== $this->get_jpeg_metadata( $file_path );
     }
 
     /**
