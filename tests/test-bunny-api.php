@@ -56,6 +56,25 @@ class BNOG_Test_Bunny_API extends BNOG_Unit_Test_Case {
 		$this->assertSame( 400, $result->get_error_data()['status'] );
 	}
 
+	/**
+	 * Starts at the last retry, so the test doesn't sleep through the backoff.
+	 */
+	public function test_request_logs_when_rate_limit_retries_run_out() {
+		$this->http_response_code = 429;
+
+		$log_file = wp_tempnam( 'bnog-log' );
+		$old_log  = ini_set( 'error_log', $log_file );
+		$result   = $this->api->request( '/purge', 'POST', array(), 3 );
+		ini_set( 'error_log', (string) $old_log );
+		$log = file_get_contents( $log_file );
+		unlink( $log_file );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'rate_limited', $result->get_error_code() );
+		$this->assertCount( 1, $this->http_requests );
+		$this->assertStringContainsString( '[Bunny.net Offload][ERROR] API error (429)', $log );
+	}
+
 	public function test_request_without_api_key_makes_no_call() {
 		bunny_net_offload_gelform()->auth->delete_api_key();
 
