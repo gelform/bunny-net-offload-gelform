@@ -23,7 +23,7 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 
 ### Key Settings
 - `sync_all_files` - When enabled, syncs all file types; when disabled, only images (`image/*`)
-- `keep_local_files` - Whether to keep files locally after CDN upload
+- `keep_local_files` - Whether to keep files locally after CDN upload. When off, local files are deleted only once the main file and every thumbnail are on the CDN; `original_image` (the full-size original of a `-scaled` image) is never uploaded or deleted. Known gaps with this off are listed under v1.0.23
 - `auto_updates` - Custom auto-update toggle (WordPress native doesn't work for GitHub plugins)
 
 ## Testing
@@ -35,7 +35,21 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **UIlicious E2E tests**: `tests/uilicious/*.test.js` — run via UIlicious dashboard
 - **Testing guide**: See `TESTING.md` for setup, manual checklists, and CI info
 
-## Recent Changes (v1.0.12 - v1.0.22)
+## Recent Changes (v1.0.12 - v1.0.23)
+
+### v1.0.23 - Data loss, sync queue and PNG-to-JPEG fixes
+- **Local file safety (#26):** uploads are all-or-nothing before local files are deleted, and a failed upload leaves the attachment unsynced so it can be retried. `original_image` stays on disk.
+- **Sync queue (#26):** 3 attempts per attachment per sync (`MAX_ATTEMPTS`), then it is dropped and stays unsynced. Still pauses after 50 consecutive errors; only a real upload resets that count, so `sync_attachment()` returns `'skipped'` (not `true`) when there is no local file. New images wait up to 10 minutes (`NEW_IMAGE_WAIT`) for WordPress to finish their sizes. The Status tab shows the pause reason, the files given up on and a Stop button.
+- **Filename collisions (#27):** `avoid_offloaded_filename()` on `wp_unique_filename` reserves names that exist only on the CDN, including sizes, originals and edited versions. PDF preview names are deliberately not reserved.
+- **PNG-to-JPEG references (#29):** `update_content_references()` takes full paths and matches the uploads path plus the exact relative path, on any host. It used to match the bare filename, which broke `my-photo.png` and same-named files in other months. Attachments sharing the file (WPML, Polylang) follow the conversion. Serialized strings are skipped.
+- **Shared sizes (#23):** image sizes that share one file all follow a PNG-to-JPEG conversion.
+- **Compression (#28):** JPEG and WebP within the size limits are re-encoded if that saves at least 10% / 25%. Metadata and colour profile must survive, otherwise the file is left alone. Resizing now rotates photos by their EXIF orientation, and PNG-to-JPEG uses the configured JPEG quality.
+- **Regenerated thumbnails (#25):** `process_thumbnails()` purges the edge cache when the attachment was already on the CDN. The purge stem drops `-scaled` / `-rotated`.
+- **Resize and Compress Files (#24):** queues only images that have a local file and reports how many were skipped.
+- **Known issues, not fixed yet:**
+  - With `keep_local_files` off: WP 7.1+ browser-processed uploads never get their thumbnails onto the CDN, and a large image's original can be uploaded and deleted; new AVIF and PDF uploads miss their sizes; media imported with old dates can lose its sizes if a sync is running; a second attachment sharing a file can't sync after the first.
+  - An attachment that kills PHP (memory, timeout) stays first in the queue and blocks it, because attempts are recorded only after `sync_attachment()` returns.
+  - Resizing with GD still drops metadata and colour profiles.
 
 ### v1.0.22 - Purge edge cache when an attachment is deleted
 - Bug: `handle_delete()` removed files from Bunny storage but never purged the pull zone's edge cache. Deleting an attachment and re-uploading a file with the same name (same CDN URL) kept serving the old cached file until TTL expiry. Seen on pausetab.com with a re-compressed OG image.
