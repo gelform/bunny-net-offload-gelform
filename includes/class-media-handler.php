@@ -38,7 +38,7 @@ class BNOG_Media_Handler {
         add_action( 'add_attachment', array( $this, 'process_attachment' ), 10, 1 );
 
         // Process intermediate sizes.
-        add_filter( 'wp_generate_attachment_metadata', array( $this, 'process_thumbnails' ), 10, 2 );
+        add_filter( 'wp_generate_attachment_metadata', array( $this, 'process_thumbnails' ), 10, 3 );
 
         // Handle attachment deletion.
         add_action( 'delete_attachment', array( $this, 'handle_delete' ), 10, 1 );
@@ -138,11 +138,13 @@ class BNOG_Media_Handler {
     /**
      * Process thumbnails after they're generated.
      *
-     * @param array $metadata     Attachment metadata.
-     * @param int   $attachment_id Attachment ID.
+     * @param array  $metadata      Attachment metadata.
+     * @param int    $attachment_id Attachment ID.
+     * @param string $context       'create' when all metadata was generated, 'update' when
+     *                              core only added missing sizes.
      * @return array Modified metadata.
      */
-    public function process_thumbnails( $metadata, $attachment_id ) {
+    public function process_thumbnails( $metadata, $attachment_id, $context = 'create' ) {
         // Skip if not configured.
         if ( ! bunny_net_offload_gelform()->is_configured() ) {
             return $metadata;
@@ -165,11 +167,19 @@ class BNOG_Media_Handler {
             return $metadata;
         }
 
+        // Regenerating a synced attachment (thumbnail regeneration, in-place file
+        // replacement) overwrites objects at the same remote paths, so the edge cache
+        // must be purged afterwards. Not for 'update': that only adds new files, and
+        // WP 7.1+ fires it right after 'create' for uploads processed in the browser.
+        $needs_purge = 'update' !== $context && get_post_meta( $attachment_id, '_bnog_synced', true );
+        $uploaded    = false;
+
         // Upload main file.
         $remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $main_file );
         $cdn_url     = bunny_net_offload_gelform()->storage->upload( $main_file, $remote_path );
 
         if ( ! is_wp_error( $cdn_url ) ) {
+            $uploaded = true;
             update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
             update_post_meta( $attachment_id, '_bnog_synced', true );
 
@@ -196,6 +206,7 @@ class BNOG_Media_Handler {
                 $thumb_cdn_url     = bunny_net_offload_gelform()->storage->upload( $thumb_file, $thumb_remote_path );
 
                 if ( ! is_wp_error( $thumb_cdn_url ) ) {
+                    $uploaded = true;
                     update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
 
                     // Optionally delete local thumbnail.
@@ -204,6 +215,11 @@ class BNOG_Media_Handler {
                     }
                 }
             }
+        }
+
+        // Purge even if some uploads failed: the others were still overwritten.
+        if ( $needs_purge && $uploaded ) {
+            $this->purge_attachment_cache( $main_file, $metadata );
         }
 
         return $metadata;
