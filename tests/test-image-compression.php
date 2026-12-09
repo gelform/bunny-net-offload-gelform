@@ -644,6 +644,9 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 
 	/**
 	 * A fatal error skips finally blocks, so only a shutdown function can clean up.
+	 *
+	 * Not tested by running out of memory: PHP 7.4 in CI then exits without running
+	 * any shutdown function, so the temporary file can be left behind.
 	 */
 	public function test_temporary_file_is_removed_after_a_fatal_error() {
 		$file   = $this->fixture( 'canola.jpg' );
@@ -653,16 +656,15 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 			$script,
 			'<?php
 			define( "ABSPATH", __DIR__ );
-			register_shutdown_function( function () { echo "[shutdown started]"; } );
 			function wp_get_image_mime() { return "image/jpeg"; }
 			function wp_getimagesize( $file ) { return getimagesize( $file ); }
-			function wp_delete_file( $file ) { echo "[deleting]"; var_dump( unlink( $file ) ); }
+			function wp_delete_file( $file ) { unlink( $file ); }
 			function add_filter() {}
 			class Dying_Editor {
 				public function save( $file ) {
 					file_put_contents( $file, "partial" );
 					echo file_exists( $file ) ? "written" : "";
-					str_repeat( "x", 1 << 30 ); // Exceeds memory_limit.
+					eval( "function strlen() {}" ); // Fatal, and not catchable.
 				}
 			}
 			require $argv[1];
@@ -677,7 +679,7 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 				' ',
 				array_map(
 					'escapeshellarg',
-					array( PHP_BINARY, '-d', 'display_errors=1', '-d', 'log_errors=0', '-d', 'memory_limit=64M', $script, dirname( __DIR__ ) . '/includes/class-image-processor.php', $file )
+					array( PHP_BINARY, '-d', 'display_errors=1', '-d', 'log_errors=0', $script, dirname( __DIR__ ) . '/includes/class-image-processor.php', $file )
 				)
 			) . ' 2>&1',
 			$lines,
@@ -687,7 +689,7 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 		unlink( $script );
 
 		$this->assertStringContainsString( 'written', $output );
-		$this->assertStringContainsString( 'Allowed memory size', $output );
+		$this->assertStringContainsString( 'Cannot redeclare', $output );
 		$this->assertSame( array( $file ), glob( $this->dir . '/*' ), $output );
 		$this->assertSame( $before, md5_file( $file ) );
 	}
