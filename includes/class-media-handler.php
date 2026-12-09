@@ -205,10 +205,10 @@ class BNOG_Media_Handler {
         }
 
         // Local files are going to be deleted, but not all of them are on the CDN:
-        // keep them all and let the queue retry. sync_attachment() needs the main
-        // file to do that.
+        // keep them all and leave the attachment unsynced, so the next sync uploads
+        // it again. sync_attachment() needs the main file to do that.
         if ( $upload_failed && ! $keep_local_files ) {
-            $this->add_to_queue( $attachment_id );
+            delete_post_meta( $attachment_id, '_bnog_synced' );
             return $metadata;
         }
 
@@ -258,13 +258,6 @@ class BNOG_Media_Handler {
                 $thumb_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $thumb_file );
                 bunny_net_offload_gelform()->storage->delete( $thumb_remote_path );
             }
-        }
-
-        // Delete the full-size original, uploaded when local files aren't kept.
-        if ( ! empty( $metadata['original_image'] ) ) {
-            $original_file        = dirname( $main_file ) . '/' . $metadata['original_image'];
-            $original_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $original_file );
-            bunny_net_offload_gelform()->storage->delete( $original_remote_path );
         }
 
         // Deleting from storage doesn't clear the pull zone's edge cache. Without
@@ -377,12 +370,14 @@ class BNOG_Media_Handler {
 
         $resize_before_sync = ! empty( $status['resize_before_sync'] );
         $batches_run        = 0;
+        $attempted          = array();
 
-        // Run batches back-to-back until queue empty, sync stopped, or time budget exhausted.
+        // Run batches back-to-back until every item was attempted, sync stopped, or time budget exhausted.
         // This auto-throttles for slow servers and uses the full cron tick on fast ones.
         do {
-            // Refresh queue for this batch.
-            $queue = get_option( self::QUEUE_OPTION, array() );
+            // Refresh queue for this batch. Items that failed in this run stay queued
+            // for the next cron run instead of being retried straight away.
+            $queue = array_diff( get_option( self::QUEUE_OPTION, array() ), $attempted );
             if ( empty( $queue ) ) {
                 break;
             }
@@ -400,11 +395,20 @@ class BNOG_Media_Handler {
                     return;
                 }
 
-                $result = $this->sync_attachment( $attachment_id, $resize_before_sync );
+                $attempted[] = $attachment_id;
+                $result      = $this->sync_attachment( $attachment_id, $resize_before_sync );
 
                 // Only remove from queue if sync succeeded.
                 if ( ! is_wp_error( $result ) ) {
                     $this->remove_from_queue( $attachment_id );
+
+                    // Only consecutive errors count towards the pause below.
+                    $status = get_option( 'bnog_sync_status', array() );
+                    if ( ! empty( $status['errors'] ) ) {
+                        $status['errors'] = 0;
+                        update_option( 'bnog_sync_status', $status );
+                    }
+
                     if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
                         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
                         error_log( sprintf( '[Bunny.net Offload] Synced attachment %d OK.', $attachment_id ) );
@@ -659,8 +663,13 @@ class BNOG_Media_Handler {
         }
 
         // A re-sync (e.g. Resize & re-sync) overwrites objects at the same remote
-        // paths, so the edge cache must be purged afterwards.
-        $was_synced = (bool) get_post_meta( $attachment_id, '_bnog_synced', true );
+        // paths, so the edge cache must be purged afterwards. A failed sync removes
+        // _bnog_synced, so _bnog_cdn_url also counts as already uploaded.
+        $was_uploaded = get_post_meta( $attachment_id, '_bnog_synced', true ) || get_post_meta( $attachment_id, '_bnog_cdn_url', true );
+
+        // Get config for keep_local_files option.
+        $config           = bunny_net_offload_gelform()->get_config();
+        $keep_local_files = ! empty( $config['keep_local_files'] );
 
         // Process image if resize option is enabled.
         if ( $resize_before_sync && bunny_net_offload_gelform()->image_processor->is_processable_image( $main_file ) ) {
@@ -706,14 +715,13 @@ class BNOG_Media_Handler {
         $cdn_url     = bunny_net_offload_gelform()->storage->upload( $main_file, $remote_path );
 
         if ( is_wp_error( $cdn_url ) ) {
+            if ( ! $keep_local_files ) {
+                delete_post_meta( $attachment_id, '_bnog_synced' );
+            }
             return $cdn_url;
         }
 
         update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
-
-        // Get config for keep_local_files option.
-        $config           = bunny_net_offload_gelform()->get_config();
-        $keep_local_files = ! empty( $config['keep_local_files'] );
 
         // Sync thumbnails.
         $metadata         = wp_get_attachment_metadata( $attachment_id );
@@ -770,36 +778,20 @@ class BNOG_Media_Handler {
             }
         }
 
-        // Upload the full-size original WordPress keeps next to a -scaled version.
-        // Nothing links to it, so it only needs to be on the CDN if the local copy
-        // is about to be deleted.
-        $original_file = '';
-        if ( ! $keep_local_files && ! empty( $metadata['original_image'] ) ) {
-            $original_file = dirname( $main_file ) . '/' . $metadata['original_image'];
-
-            if ( file_exists( $original_file ) ) {
-                $original_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $original_file );
-                $original_cdn_url     = bunny_net_offload_gelform()->storage->upload( $original_file, $original_remote_path );
-
-                if ( is_wp_error( $original_cdn_url ) ) {
-                    $upload_error = $original_cdn_url;
-                }
-            }
-        }
-
         // Save updated metadata if thumbnails were resized.
         if ( $metadata_updated ) {
             wp_update_attachment_metadata( $attachment_id, $metadata );
         }
 
-        if ( $was_synced ) {
+        if ( $was_uploaded ) {
             $this->purge_attachment_cache( $main_file, $metadata );
         }
 
-        // Never delete local files unless all of them are on the CDN. Keeping the
-        // whole set lets the queue retry: without the main file, the next attempt
-        // would stop at "file_not_found" and strand whatever failed here.
+        // Delete nothing unless the main file and every thumbnail were uploaded.
+        // Keeping the whole set makes a retry possible: without the main file, the
+        // next sync would stop at "file_not_found" and strand whatever failed here.
         if ( $upload_error && ! $keep_local_files ) {
+            delete_post_meta( $attachment_id, '_bnog_synced' );
             return $upload_error;
         }
 
@@ -812,11 +804,8 @@ class BNOG_Media_Handler {
                 wp_delete_file( $main_file );
             }
 
-            // Delete original file if WordPress created a scaled version.
-            // WordPress stores original filename in metadata when it creates a -scaled version.
-            if ( $original_file && file_exists( $original_file ) ) {
-                wp_delete_file( $original_file );
-            }
+            // The full-size original of a -scaled image (original_image) is not
+            // uploaded here, so it stays on disk. That also keeps its filename reserved.
 
             // Delete thumbnail files.
             foreach ( $thumb_files as $thumb_file ) {
