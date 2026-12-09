@@ -39,6 +39,7 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 			}
 		}
 		parent::tear_down();
+		wp_upload_dir( null, false, true ); // The cached directories outlive the test's options.
 	}
 
 	/**
@@ -165,6 +166,14 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 	 * Converting one deletes the PNGs, so the others must follow.
 	 */
 	public function test_attachment_sharing_the_file_follows_the_conversion() {
+		// The conversion also resizes both files.
+		$this->configure_plugin(
+			array(
+				'convert_png_to_jpg' => true,
+				'max_width'          => 8,
+				'max_height'         => 8,
+			)
+		);
 		$other = $this->create_attachment( '2026/12/photo.png', $this->metadata_with_sizes() );
 		// Equal to the old or new name for the database collation, but another file.
 		$uppercase = $this->create_attachment( '2026/12/PHOTO.png', $this->metadata_with_sizes() );
@@ -188,7 +197,9 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 		$this->assertSame( $thumb, $metadata['sizes']['thumbnail']['file'] );
 		$this->assertSame( 'image/jpeg', $metadata['sizes']['thumbnail']['mime-type'] );
 		$this->assertFileExists( $dir . $metadata['sizes']['thumbnail']['file'] );
-		$this->assertSame( 'other-10x10.png', $metadata['sizes']['other']['file'] );
+		$this->assertSame( array( 8, 8 ), array( $metadata['width'], $metadata['height'] ) );
+		$this->assertSame( array( 8, 8 ), array( $metadata['sizes']['thumbnail']['width'], $metadata['sizes']['thumbnail']['height'] ) );
+		$this->assertSame( $this->metadata_with_sizes()['sizes']['other'], $metadata['sizes']['other'] );
 
 		foreach ( array( $uppercase => '2026/12/PHOTO.png', $upper_jpg => '2026/12/PHOTO.jpg', $unrelated => '2026/12/my-photo.png' ) as $id => $file ) {
 			$this->assertSame( $file, get_post_meta( $id, '_wp_attached_file', true ) );
@@ -208,27 +219,100 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * The URL rewriter sends img tags with a synced attachment's wp-image-ID class to
-	 * the CDN whatever their host, so an old domain must be accepted there.
+	 * The block comment and the markup must change together, or the editor reports
+	 * invalid content.
 	 */
-	public function test_other_hosts_are_accepted_only_in_the_attachments_own_img_tags() {
-		$shared   = $this->create_attachment( '2026/12/photo.png' );
-		$own      = $this->create_attachment( '2026/12/photo.png' );
-		$old      = 'https://old.example.net/wp-content/uploads/2026/12/';
-		$img      = '<img class="size-full wp-image-%1$d" src="' . $old . '%2$s" srcset="' . $old . '%2$s 20w, ' . $old . 'my-photo.png 10w" data-link="' . $old . 'photo.png">';
-		$json     = '<img src=\"https:\/\/old.example.net\/blog\/wp-content\/uploads\/2026\/12\/%2$s\" class=\"wp-image-%1$d\">';
-		$outside  = '<a href="' . $old . 'photo.png">x</a><img src="' . $old . 'photo.png"> ' . $old . 'photo.png ';
-		$outside .= sprintf( $img, $own . '0', 'photo.png' ) . '<img class="wp-image-' . $own . '" src="https://old.example.net/wp-content/uploads/2020/01/photo.png">';
-		$build    = function ( $file ) use ( $img, $json, $outside, $own, $shared ) {
-			return sprintf( $img, $own, $file ) . sprintf( $img, $shared, $file ) . sprintf( $json, $own, $file ) . $outside;
-		};
-		$post_id  = $this->create_post( $build( 'photo.png' ) );
+	public function test_cover_block_on_an_old_domain() {
+		$url      = 'https://old.example.net/wp-content/uploads/2026/12/%1$s';
+		$template = '<!-- wp:cover {"url":"' . $url . '","id":5,"dimRatio":50} --><div class="wp-block-cover">'
+			. '<img class="wp-block-cover__image-background wp-image-5" alt="" src="' . $url . '" data-object-fit="cover"/></div><!-- /wp:cover -->';
 
-		$this->create_png( '2026/12/photo.png' );
-		$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $own, true ) );
-		$this->created_files[] = get_attached_file( $own );
+		$this->assert_rewrite( '2026/12/photo.png', '2026/12/photo.jpg', sprintf( $template, 'photo.png' ), sprintf( $template, 'photo.jpg' ) );
+	}
 
-		$this->assertSame( $build( 'photo.jpg' ), get_post( $post_id )->post_content );
+	/**
+	 * Change where uploads are served from, and optionally the folder they are in.
+	 *
+	 * @param string $baseurl   Uploads URL.
+	 * @param string $subfolder Subfolder of the uploads directory.
+	 */
+	private function move_uploads( $baseurl, $subfolder = '' ) {
+		add_filter(
+			'upload_dir',
+			function ( $dirs ) use ( $baseurl, $subfolder ) {
+				$dirs['baseurl']  = $baseurl;
+				$dirs['basedir'] .= $subfolder;
+				return $dirs;
+			}
+		);
+	}
+
+	/**
+	 * With upload_url_path on another host, older content still uses the site's own.
+	 */
+	public function test_uploads_on_another_host() {
+		update_option( 'upload_url_path', 'https://media.example.net/files' );
+		wp_upload_dir( null, false, true ); // Refresh the cached directories.
+		$template = 'https://media.example.net/files/2026/12/%1$s ' . self::UPLOADS . '2026/12/%1$s https://media.example.net/files/2020/01/photo.png';
+
+		$this->assert_rewrite( '2026/12/photo.png', '2026/12/photo.jpg', sprintf( $template, 'photo.png' ), sprintf( $template, 'photo.jpg' ) );
+	}
+
+	/**
+	 * /2026/12/photo.png alone is too loose, so here the host is required.
+	 */
+	public function test_uploads_at_the_root_of_a_host() {
+		$this->move_uploads( 'https://media.example.net' );
+		$template = 'https://media.example.net/2026/12/%1$s ' . self::UPLOADS . '2026/12/%1$s '
+			. 'https://example.com/2026/12/photo.png https://old-media.example.net/2026/12/photo.png /2026/12/photo.png';
+
+		$this->assert_rewrite( '2026/12/photo.png', '2026/12/photo.jpg', sprintf( $template, 'photo.png' ), sprintf( $template, 'photo.jpg' ) );
+	}
+
+	/**
+	 * Multisite: uploads/2026/12/photo.png is the main site's file, except on the CDN.
+	 */
+	public function test_uploads_of_another_site_in_the_network() {
+		$this->move_uploads( self::UPLOADS . 'sites/3', '/sites/3' );
+		$template = self::UPLOADS . 'sites/3/2026/12/%1$s https://old.example.net/wp-content/uploads/sites/3/2026/12/%1$s '
+			. 'https://test-zone.b-cdn.net/wp-content/uploads/2026/12/%1$s https://cdn.example.com/wp-content/uploads/2026/12/%1$s '
+			. self::UPLOADS . 'sites/4/2026/12/photo.png ' . self::UPLOADS . '2026/12/photo.png';
+
+		$this->assert_rewrite( '2026/12/photo.png', '2026/12/photo.jpg', sprintf( $template, 'photo.png' ), sprintf( $template, 'photo.jpg' ) );
+	}
+
+	/**
+	 * A name of another length would corrupt the string lengths.
+	 */
+	public function test_serialized_strings_are_untouched() {
+		$serialized = serialize( array( 'url' => self::UPLOADS . '2026/12/photo.png' ) );
+
+		// As meta, add_post_meta() serializes the string again.
+		$this->assert_rewrite( '2026/12/photo.png', '2026/12/photo.jpg', $serialized, $serialized );
+	}
+
+	public function test_regex_error_leaves_the_text_alone_and_is_logged() {
+		$log     = wp_tempnam( 'bnog-log' );
+		$text    = self::UPLOADS . '2026/12/photo.png';
+		$jit     = ini_set( 'pcre.jit', '0' );
+		$limit   = ini_set( 'pcre.backtrack_limit', '1' );
+		$old_log = ini_set( 'error_log', $log );
+
+		try {
+			// A name not used elsewhere: PHP caches compiled patterns, including their JIT code.
+			$handler      = bunny_net_offload_gelform()->media_handler;
+			$replacements = $this->invoke_private( $handler, 'get_reference_replacements', '2026/12/regex-error.png', 'regex-error.jpg' );
+			$result       = $this->invoke_private( $handler, 'replace_references', $text, $replacements );
+		} finally {
+			ini_set( 'error_log', $old_log );
+			ini_set( 'pcre.backtrack_limit', $limit );
+			ini_set( 'pcre.jit', $jit );
+			$logged = file_get_contents( $log );
+			unlink( $log );
+		}
+
+		$this->assertSame( $text, $result );
+		$this->assertStringContainsString( 'regex error ' . PREG_BACKTRACK_LIMIT_ERROR, $logged );
 	}
 
 	/**
@@ -258,6 +342,15 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 			'URL-encoded, lower'   => array( 'url:https%3a%2f%2fwww.example.org%2fwp-content%2fuploads%2f2026%2f12%2fphoto.png%7ctitle:a' ),
 			'URL-encoded JSON'     => array( '%5B%7B%22image%22%3A%22http%3A%5C%2F%5C%2Fexample.org%5C%2Fwp-content%5C%2Fuploads%5C%2F2026%5C%2F12%5C%2Fphoto.png%22%7D%5D' ),
 			'URL-encoded path'     => array( '%22%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png%26a%3D1' ),
+			'URL-encoded, newline' => array( 'http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png%0Ahttp%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png%0D%0A' ),
+			'URL-encoded, tab'     => array( 'http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png%09a' ),
+			'URL-encoded, plus'    => array( 'srcset%3D%22http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png+300w%22' ),
+			'end of a comment'     => array( '<!--http://example.org/wp-content/uploads/2026/12/photo.png-->' ),
+			'after JSON newline'   => array( '{"css":"a\n\/wp-content\/uploads\/2026\/12\/photo.png\nwp-content\/uploads\/2026\/12\/photo.png\n"}' ),
+			'old domain, link'     => array( '<a href="https://old.example.net/wp-content/uploads/2026/12/photo.png">x</a>' ),
+			'old domain, encoded'  => array( 'url:http%3A%2F%2Fold.example.net%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png|' ),
+			'old subfolder'        => array( 'http://example.org/blog/wp-content/uploads/2026/12/photo.png' ),
+			'Elementor data'       => array( '[{"id":"a1","settings":{"image":{"url":"https:\/\/old.example.net\/wp-content\/uploads\/2026\/12\/photo.png","id":5}},"elements":[]}]' ),
 			'end of a sentence'    => array( 'See http://example.org/wp-content/uploads/2026/12/photo.png.' ),
 		);
 	}
@@ -276,13 +369,11 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 			'nested folder'      => array( self::UPLOADS . 'sites/3/2026/12/photo.png' ),
 			'longer extension'   => array( self::UPLOADS . '2026/12/photo.png.webp' ),
 			'other folder'       => array( '/wp-content/old-uploads/2026/12/photo.png' ),
-			'other install'      => array( 'http://example.org/blog/wp-content/uploads/2026/12/photo.png' ),
-			'other site'         => array( 'https://example.net/wp-content/uploads/2026/12/photo.png' ),
-			'other site, suffix' => array( 'https://notexample.org/wp-content/uploads/2026/12/photo.png' ),
+			'other content'      => array( '/old-wp-content/uploads/2026/12/photo.png' ),
+			'theme'              => array( 'http://example.org/wp-content/themes/a/2026/12/photo.png' ),
+			'hyphens'            => array( self::UPLOADS . '2026/12/photo.png--old' ),
 			'encoded, longer'    => array( 'url:http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fmy-photo.png|' ),
 			'encoded, month'     => array( 'url:http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2020%2F01%2Fphoto.png|' ),
-			'encoded, site'      => array( 'url:http%3A%2F%2Fexample.net%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png|' ),
-			'encoded, subdomain' => array( 'url:http%3A%2F%2Fa.example.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png|' ),
 			'encoded, suffix'    => array( 'http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png%2Dold' ),
 			'encoded, folder'    => array( 'http%3A%2F%2Fexample.org%2Fwp-content%2Fuploads%2F2026%2F12%2Fphoto.png%2Fa' ),
 			'plain text'         => array( 'Save it as photo.png first.' ),
@@ -326,6 +417,8 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 	}
 
 	public function test_meta_holding_the_server_path() {
+		// A folder that is in neither the uploads URL nor the CDN path.
+		$this->move_uploads( 'https://example.org/files', '/custom' );
 		$basedir = wp_upload_dir()['basedir'];
 
 		$this->assert_rewrite( '2026/12/photo.png', '2026/12/photo.jpg', $basedir . '/2026/12/photo.png', $basedir . '/2026/12/photo.jpg' );
@@ -361,17 +454,11 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * serialize_block() stores "--" as \u002d\u002d, as in punycode domains.
+	 * serialize_block() stores "--" as \u002d\u002d.
 	 */
 	public function test_escaped_hyphens_in_block_attributes() {
-		$base = 'https://xn--e1afmkfd.example/wp-content/uploads';
-		add_filter(
-			'upload_dir',
-			function ( $dirs ) use ( $base ) {
-				$dirs['baseurl'] = $base;
-				return $dirs;
-			}
-		);
+		$base = 'https://example.org/my--files';
+		$this->move_uploads( $base );
 		$block = function ( $url ) {
 			return array(
 				'blockName'    => 'acme/hero',
@@ -382,7 +469,7 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 
 		$plain  = $this->create_post( serialize_block( $block( $base . '/2026/12/photo.png' ) ) );
 		$hyphen = $this->create_post( serialize_block( $block( $base . '/2026/12/my--photo.png' ) ) );
-		$this->assertStringContainsString( 'xn\u002d\u002d', get_post( $plain )->post_content );
+		$this->assertStringContainsString( 'my\u002d\u002dfiles', get_post( $plain )->post_content );
 
 		$this->convert( '2026/12/photo.png', '2026/12/photo.jpg' );
 		$this->convert( '2026/12/my--photo.png', '2026/12/my-photo.jpg' ); // WordPress collapses the hyphens.
