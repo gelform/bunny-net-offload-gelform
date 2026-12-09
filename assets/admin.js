@@ -46,8 +46,8 @@
             // Resize and compress files button
             $('#bnog-resize-compress-btn').on('click', this.handleResizeCompress);
 
-            // Stop bulk processing button
-            $('#bnog-stop-bulk-btn').on('click', this.handleStopBulk);
+            // Stop buttons (Status tab and Bulk Image Processing)
+            $('.bnog-stop-bulk-btn').on('click', this.handleStopBulk);
 
             // Refresh buttons reload the current URL so JS-updated tab state
             // is preserved across reload. See handleRefresh for details.
@@ -406,7 +406,9 @@
                 },
                 success: function(response) {
                     if (response.success) {
-                        window.location.hash = 'bnog-bulk-processing';
+                        if ($btn.closest('.bnog-resize-compress-section').length) {
+                            window.location.hash = 'bnog-bulk-processing';
+                        }
                         window.location.reload();
                     } else {
                         alert(response.data.message || bnogAdmin.strings.error);

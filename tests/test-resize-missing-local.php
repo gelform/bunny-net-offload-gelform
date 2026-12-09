@@ -186,7 +186,7 @@ class BNOG_Test_Resize_Missing_Local extends BNOG_Unit_Test_Case {
 	public function test_sync_does_not_mark_a_synced_cdn_only_image_as_skipped() {
 		$attachment_id = $this->create_image( 'resize-cdn.jpg', false );
 
-		$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id, true ) );
+		$this->assertSame( 'skipped', bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id, true ) );
 
 		$this->assertFalse( metadata_exists( 'post', $attachment_id, '_bnog_sync_skipped' ) );
 		$this->assertSame( '1', get_post_meta( $attachment_id, '_bnog_synced', true ) );
@@ -200,7 +200,7 @@ class BNOG_Test_Resize_Missing_Local extends BNOG_Unit_Test_Case {
 	public function test_sync_still_marks_a_never_synced_missing_file_as_skipped() {
 		$attachment_id = $this->create_image( 'resize-gone.jpg', false, false );
 
-		$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id ) );
+		$this->assertSame( 'skipped', bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id ) );
 
 		$this->assertSame( '1', get_post_meta( $attachment_id, '_bnog_synced', true ) );
 		$this->assertSame( 'file_not_found', get_post_meta( $attachment_id, '_bnog_sync_skipped', true ) );
