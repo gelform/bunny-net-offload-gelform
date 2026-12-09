@@ -46,6 +46,7 @@ $wpdb->query(
 // Clean up scheduled events.
 wp_clear_scheduled_hook( 'bnog_process_queue' );
 wp_clear_scheduled_hook( 'bnog_process_delete_local_queue' );
+wp_unschedule_hook( 'bnog_finish_browser_upload' );
 
 // Remove temp directory if exists.
 $upload_dir = wp_upload_dir();

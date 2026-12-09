@@ -27,4 +27,8 @@ define( 'WP_PHP_BINARY', 'php' );
 define( 'WPLANG', '' );
 define( 'WP_DEBUG', true );
 
+// BNOG_Unit_Test_Case fakes all HTTP, but only while a test runs. WordPress's cleanup between
+// test classes must not reach Bunny either.
+define( 'WP_HTTP_BLOCK_EXTERNAL', true );
+
 $table_prefix = 'wptests_'; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited

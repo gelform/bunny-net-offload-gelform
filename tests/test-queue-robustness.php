@@ -64,7 +64,7 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 			copy( DIR_TESTDATA . '/images/canola.jpg', $this->dir . '/' . $file );
 		}
 
-		return self::factory()->attachment->create_object(
+		$attachment_id = self::factory()->attachment->create_object(
 			'2026/12/' . $file,
 			0,
 			array(
@@ -73,6 +73,11 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 				'post_date_gmt'  => '2020-01-01 00:00:00',
 			)
 		);
+
+		// A new attachment is left alone for a while, whatever its date.
+		update_post_meta( $attachment_id, BNOG_Media_Handler::WAIT_META, time() - 1 );
+
+		return $attachment_id;
 	}
 
 	/**
