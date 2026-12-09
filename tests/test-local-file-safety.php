@@ -322,7 +322,8 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 		$this->assertSame( 'skipped', $this->invoke_private( $this->handler(), 'delete_local_attachment_files', $attachment_id ) );
 		$this->assertSame( self::ALL_FILES, $this->local_files() );
 
-		$this->fail_requests_for( self::ORIGINAL, 404 );
+		// Every URL answers 200, including the original's: that could be another attachment's file.
+		$this->http_response_code = 200;
 		$this->assertTrue( $this->invoke_private( $this->handler(), 'delete_local_attachment_files', $attachment_id ) );
 		$this->assertSame( array( self::ORIGINAL ), $this->local_files() );
 	}

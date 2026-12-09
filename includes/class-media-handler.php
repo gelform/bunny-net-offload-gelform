@@ -616,18 +616,8 @@ class BNOG_Media_Handler {
         // Delete main file.
         wp_delete_file( $main_file );
 
-        // Delete original file if WordPress created a scaled version.
-        if ( ! empty( $metadata['original_image'] ) ) {
-            $upload_dir    = dirname( $main_file );
-            $original_file = $upload_dir . '/' . $metadata['original_image'];
-            if ( file_exists( $original_file ) ) {
-                // Verify original exists on CDN.
-                $original_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $original_file );
-                if ( bunny_net_offload_gelform()->storage->exists( $original_remote_path ) ) {
-                    wp_delete_file( $original_file );
-                }
-            }
-        }
+        // The full-size original of a -scaled image is never uploaded, so it stays. A file
+        // at its CDN URL proves nothing: it may be another attachment with that name.
 
         // Delete thumbnail files.
         foreach ( $thumb_files as $thumb_file ) {
