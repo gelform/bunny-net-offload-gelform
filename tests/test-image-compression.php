@@ -661,7 +661,7 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 				public function save( $file ) {
 					file_put_contents( $file, "partial" );
 					echo file_exists( $file ) ? "written" : "";
-					str_repeat( "x", PHP_INT_MAX >> 8 ); // Runs out of memory.
+					str_repeat( "x", 1 << 30 ); // Exceeds memory_limit.
 				}
 			}
 			require $argv[1];
@@ -676,14 +676,15 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 				' ',
 				array_map(
 					'escapeshellarg',
-					array( PHP_BINARY, '-d', 'display_errors=0', '-d', 'error_reporting=0', $script, dirname( __DIR__ ) . '/includes/class-image-processor.php', $file )
+					array( PHP_BINARY, '-d', 'display_errors=1', '-d', 'log_errors=0', '-d', 'memory_limit=64M', $script, dirname( __DIR__ ) . '/includes/class-image-processor.php', $file )
 				)
-			) . ' 2>/dev/null'
+			) . ' 2>&1'
 		);
 		unlink( $script );
 
-		$this->assertSame( 'written', $output );
-		$this->assertSame( array( $file ), glob( $this->dir . '/*' ) );
+		$this->assertStringContainsString( 'written', $output );
+		$this->assertStringContainsString( 'Allowed memory size', $output );
+		$this->assertSame( array( $file ), glob( $this->dir . '/*' ), $output );
 		$this->assertSame( $before, md5_file( $file ) );
 	}
 }
