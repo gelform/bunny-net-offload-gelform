@@ -27,7 +27,7 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 	 */
 	private function update_content_references( $old_name, $new_name ) {
 		$dir = wp_get_upload_dir()['basedir'] . '/';
-		$this->invoke_private( $this->handler, 'update_content_references', $dir . $old_name, $dir . $new_name, 0 );
+		$this->invoke_private( $this->handler, 'update_content_references', $dir . $old_name, $dir . $new_name );
 	}
 
 	/**
