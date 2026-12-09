@@ -168,6 +168,19 @@ class BNOG_Bunny_Storage {
             return new WP_Error( 'not_configured', __( 'CDN is not configured.', 'bunny-net-offload-gelform' ) );
         }
 
+        // Bunny deletes a folder with everything in it, so when in doubt, refuse: a file
+        // left behind does less harm. A # or ? would cut the path short, possibly to its
+        // folder, and ../ would lead to another one.
+        if (
+            '/' === substr( $remote_path, -1 )
+            || '' === pathinfo( $remote_path, PATHINFO_EXTENSION )
+            || false !== strpbrk( $remote_path, '?#' )
+            || preg_match( '#(?:^|/)\.{1,2}(?:/|$)#', rawurldecode( $remote_path ) )
+        ) {
+            bunny_net_offload_gelform()->log( sprintf( 'Delete refused, not a file: %s', $remote_path ), 'error' );
+            return new WP_Error( 'invalid_path', __( 'Only files can be deleted from the CDN.', 'bunny-net-offload-gelform' ) );
+        }
+
         // Get storage password (it's stored encrypted).
         $storage_password = $config['storage_zone_password'];
         $decrypted = bunny_net_offload_gelform()->auth->decrypt_value( $storage_password );
