@@ -413,6 +413,64 @@ class BNOG_Test_Retry_Failed_Sizes extends BNOG_Unit_Test_Case {
 		$this->assertStringContainsString( 'href="' . self::CDN . 'retry-png.jpg">3', $html );
 	}
 
+	public function data_other_hosts() {
+		return array(
+			'old domain'   => array( 'https://old.example.com' ),
+			'relative URL' => array( '' ),
+		);
+	}
+
+	/**
+	 * Images with a wp-image class are rewritten on any host, also while a size is waiting.
+	 *
+	 * @dataProvider data_other_hosts
+	 *
+	 * @param string $host Scheme and host in the content.
+	 */
+	public function test_failed_size_does_not_stop_rewriting_of_urls_on_other_hosts( $host ) {
+		$this->rewrite_urls();
+		$attachment_id = $this->create_attachment();
+		$this->fail_uploads_of( self::MEDIUM );
+		$this->handler()->sync_attachment( $attachment_id );
+
+		$urls = array(
+			self::MAIN   => self::CDN . self::MAIN,
+			self::THUMB  => self::CDN . self::THUMB,
+			self::MEDIUM => self::LOCAL . self::MEDIUM,
+		);
+
+		foreach ( $urls as $file => $expected ) {
+			$url = $host . '/wp-content/uploads/2026/12/' . $file;
+
+			$html = apply_filters( 'the_content', '<img class="wp-image-' . $attachment_id . '" src="' . $url . '">' );
+			$this->assertStringContainsString( ' src="' . $expected . '"', $html );
+			if ( self::THUMB !== $file ) { // Cropped, so it has no srcset.
+				$this->assertMatchesRegularExpression( '/ srcset="(?:[^"]*, )?' . preg_quote( $expected, '/' ) . ' \d+w/', $html );
+			}
+			$this->assertSame( $expected, apply_filters( 'theme_mod_header_image', $url ) );
+		}
+
+		// The same path on another site, without anything that ties it to the attachment.
+		$external = '<a href="https://other.example.com/wp-content/uploads/2026/12/' . self::MEDIUM . '">Photo</a>';
+		$this->assertStringContainsString( $external, apply_filters( 'the_content', $external ) );
+	}
+
+	/**
+	 * After a failed main file, the CDN has at most the previous version of the image.
+	 */
+	public function test_relative_url_stays_local_if_main_file_failed() {
+		$this->rewrite_urls();
+		$attachment_id = $this->create_attachment();
+		$this->handler()->sync_attachment( $attachment_id );
+		update_option( 'medium_size_w', 400 );
+		update_option( 'medium_size_h', 400 );
+		$this->http_response_code = 403;
+		$this->generate_sizes( $attachment_id );
+
+		$src = ' src="/wp-content/uploads/2026/12/' . self::LARGER . '"';
+		$this->assertStringContainsString( $src, apply_filters( 'the_content', '<img class="wp-image-' . $attachment_id . '"' . $src . '>' ) );
+	}
+
 	public function test_failed_file_is_recognised_in_encoded_url() {
 		$this->rewrite_urls();
 		$name = 'retry-fotó 1-150x150.jpg';

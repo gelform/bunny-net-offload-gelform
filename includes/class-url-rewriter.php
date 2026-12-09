@@ -316,9 +316,10 @@ class BNOG_URL_Rewriter {
 
             $attachment_id = (int) $class_match[1];
 
-            // Check if this attachment is synced.
+            // Check if this attachment is synced, or would be if it weren't for some sizes.
+            // _bnog_cdn_url isn't enough: it can be of a version before the current files.
             $is_synced = get_post_meta( $attachment_id, '_bnog_synced', true );
-            if ( ! $is_synced ) {
+            if ( ! $is_synced && ! get_post_meta( $attachment_id, BNOG_Media_Handler::FAILED_FILE_META, true ) ) {
                 continue;
             }
 
@@ -339,7 +340,14 @@ class BNOG_URL_Rewriter {
             $cdn_src = $this->local_url_to_cdn( $original_src );
 
             if ( $cdn_src !== $original_src ) {
-                $new_img_tag = str_replace( $original_src, $cdn_src, $img_tag );
+                // Only where a URL starts: a relative src is also part of the full URLs in srcset.
+                $new_img_tag = preg_replace_callback(
+                    '/(?<=["\'\s,])' . preg_quote( $original_src, '/' ) . '/',
+                    function () use ( $cdn_src ) {
+                        return $cdn_src;
+                    },
+                    $img_tag
+                );
 
                 // Also update srcset if present.
                 if ( preg_match( '/srcset=["\']([^"\']+)["\']/', $new_img_tag, $srcset_match ) ) {
@@ -448,6 +456,12 @@ class BNOG_URL_Rewriter {
             // Fallback: check for relative uploads path.
             $pos = strpos( $local_url, '/wp-content/uploads/' );
             $relative = substr( $local_url, $pos + strlen( '/wp-content/uploads' ) );
+
+            // Not recognised above: the URL has another host, or none.
+            $failed_file_url = $this->get_failed_file_url( $base_url . $relative );
+            if ( $failed_file_url ) {
+                return $failed_file_url;
+            }
         }
 
         if ( null !== $relative ) {
