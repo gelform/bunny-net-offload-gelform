@@ -418,6 +418,7 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 	 */
 	public function test_delete_local_tool_keeps_files_missing_from_cdn() {
 		$attachment_id = $this->create_attachment();
+		update_post_meta( $attachment_id, '_bnog_synced', true );
 
 		$this->fail_requests_for( self::THUMB, 404 );
 		$this->assertSame( 'skipped', $this->invoke_private( $this->handler(), 'delete_local_attachment_files', $attachment_id ) );
@@ -654,6 +655,8 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 	}
 
 	public function test_status_tab_shows_paused_reason_and_files_given_up_on() {
+		$this->create_attachment(); // Waiting to sync.
+
 		$html = $this->render_settings(
 			array(
 				'running'       => false,

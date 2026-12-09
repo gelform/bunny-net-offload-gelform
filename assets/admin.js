@@ -362,7 +362,15 @@
                     $spinner.removeClass('is-active');
 
                     if (response.success) {
-                        $message.text(bnogAdmin.strings.deleteLocalQueued).addClass('success');
+                        $message.text(response.data.message || bnogAdmin.strings.deleteLocalQueued);
+
+                        // Nothing was queued, so there is no progress to show
+                        if (!response.data.total) {
+                            $btn.prop('disabled', false);
+                            return;
+                        }
+
+                        $message.addClass('success');
                         // Reload page to show progress UI
                         setTimeout(function() {
                             window.location.reload();
@@ -393,6 +401,7 @@
             }
 
             var $btn = $(this);
+            var originalHtml = $btn.html();
             var $icon = $btn.find('.dashicons').first();
             var iconHtml = $icon.length ? $icon.prop('outerHTML') + ' ' : '';
             $btn.prop('disabled', true).html(iconHtml + bnogAdmin.strings.stopping);
@@ -412,12 +421,12 @@
                         window.location.reload();
                     } else {
                         alert(response.data.message || bnogAdmin.strings.error);
-                        $btn.prop('disabled', false);
+                        $btn.prop('disabled', false).html(originalHtml);
                     }
                 },
                 error: function() {
                     alert(bnogAdmin.strings.error);
-                    $btn.prop('disabled', false);
+                    $btn.prop('disabled', false).html(originalHtml);
                 }
             });
         },

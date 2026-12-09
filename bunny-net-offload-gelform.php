@@ -156,6 +156,7 @@ final class Bunny_Net_Offload_Gelform {
         register_deactivation_hook( BNOG_PLUGIN_FILE, array( $this, 'deactivate' ) );
 
         add_action( 'plugins_loaded', array( $this, 'load_textdomain' ) );
+        add_action( 'init', array( $this, 'ensure_queue_scheduled' ) );
         add_filter( 'plugin_action_links_' . plugin_basename( BNOG_PLUGIN_FILE ), array( $this, 'add_settings_link' ) );
     }
 
@@ -207,6 +208,35 @@ final class Bunny_Net_Offload_Gelform {
     public function deactivate() {
         // Clear scheduled events.
         wp_clear_scheduled_hook( 'bnog_process_queue' );
+    }
+
+    /**
+     * Restore the recurring queue job if it is missing.
+     *
+     * WordPress drops it when cron runs while the plugin isn't loaded, because the
+     * every_minute schedule is unknown then. An update reactivates the plugin without
+     * running activate(), and on multisite activate() runs for one site only.
+     */
+    public function ensure_queue_scheduled() {
+        if ( ! $this->is_configured() ) {
+            return;
+        }
+
+        $first_run = time();
+
+        // wp_next_scheduled() can't tell the recurring job from a single run, which may be pending too.
+        foreach ( _get_cron_array() ?: array() as $hooks ) {
+            foreach ( $hooks['bnog_process_queue'] ?? array() as $event ) {
+                if ( ! empty( $event['schedule'] ) ) {
+                    return;
+                }
+
+                // Don't process the queue twice in the same cron run.
+                $first_run = time() + MINUTE_IN_SECONDS;
+            }
+        }
+
+        wp_schedule_event( $first_run, 'every_minute', 'bnog_process_queue' );
     }
 
     /**

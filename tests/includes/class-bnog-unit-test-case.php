@@ -26,8 +26,17 @@ abstract class BNOG_Unit_Test_Case extends WP_UnitTestCase {
 	 */
 	protected $http_response_code = 200;
 
+	/**
+	 * Request start time, which queue tests change.
+	 *
+	 * @var float
+	 */
+	private $request_time;
+
 	public function set_up() {
 		parent::set_up();
+
+		$this->request_time = $_SERVER['REQUEST_TIME_FLOAT'];
 
 		$this->http_requests      = array();
 		$this->http_response_code = 200;
@@ -39,6 +48,7 @@ abstract class BNOG_Unit_Test_Case extends WP_UnitTestCase {
 	public function tear_down() {
 		remove_filter( 'pre_http_request', array( $this, 'intercept_http' ), 10 );
 		$this->reset_plugin_caches();
+		$_SERVER['REQUEST_TIME_FLOAT'] = $this->request_time;
 		parent::tear_down();
 	}
 
