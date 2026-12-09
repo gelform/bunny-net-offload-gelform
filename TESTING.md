@@ -56,11 +56,16 @@ Extend `BNOG_Unit_Test_Case` (`tests/includes/class-bnog-unit-test-case.php`), n
 | `tests/test-cdn-folder-safety.php` | `BNOG_Test_CDN_Folder_Safety` | No DELETE can ever target a folder on the CDN |
 | `tests/test-cdn-purge.php` | `BNOG_Test_CDN_Purge` | Delete and re-sync purge the edge cache (v1.0.22 regression) |
 | `tests/test-conversion-references.php` | `BNOG_Test_Conversion_References` | PNG-to-JPEG updates references to exactly the converted file, in every stored encoding |
+| `tests/test-custom-cdn-domain.php` | `BNOG_Test_Custom_CDN_Domain` | The settings form saves the custom CDN domain, and URLs use it |
 | `tests/test-filename-collision.php` | `BNOG_Test_Filename_Collision` | New uploads avoid filenames that exist only on the CDN |
+| `tests/test-http-isolation.php` | `BNOG_Test_HTTP_Isolation` | Tests can never send a request to a real host |
 | `tests/test-image-compression.php` | `BNOG_Test_Image_Compression` | Compression within the size limits, metadata and colour profiles, EXIF rotation (some cases need the Imagick extension; CI has it) |
 | `tests/test-image-processor.php` | `BNOG_Test_Image_Processor` | PNG transparency detection, image processing errors, MIME type detection |
 | `tests/test-local-file-safety.php` | `BNOG_Test_Local_File_Safety` | No local file is deleted unless everything uploaded; retries, pausing and stopping the queue |
 | `tests/test-media-handler.php` | `BNOG_Test_Media_Handler` | Queue management, content reference updates, time budget |
+| `tests/test-offload-only-uploads.php` | `BNOG_Test_Offload_Only_Uploads` | New uploads with local files off: browser processing, PDF, GIF video, shared files |
+| `tests/test-queue-robustness.php` | `BNOG_Test_Queue_Robustness` | Killed and overlapping queue runs, Delete Local Files, notices |
+| `tests/test-queue-schedule.php` | `BNOG_Test_Queue_Schedule` | The recurring queue job is restored when missing |
 | `tests/test-regenerate-purge.php` | `BNOG_Test_Regenerate_Purge` | Regenerating thumbnails purges the edge cache |
 | `tests/test-resize-missing-local.php` | `BNOG_Test_Resize_Missing_Local` | "Resize and Compress Files" skips images with no local file |
 | `tests/test-resize-resync.php` | `BNOG_Test_Resize_Resync` | "Resize and Compress Files" end to end (button, queue, resize, upload, purge) against an in-memory storage zone and edge cache |
@@ -90,6 +95,22 @@ End-to-end UI tests located in `tests/uilicious/`. These test the admin settings
 
 ## Manual Testing Checklist
 
+### v1.0.24 Changes
+
+Use a test site with a backup.
+
+- [ ] **The queue job comes back**
+  - Delete the recurring `bnog_process_queue` event (`wp cron event delete bnog_process_queue`), load any page → it is scheduled again
+  - Start a sync → it finishes through the server's own cron
+- [ ] **Local copies off: block editor uploads** (WordPress 7.1+, files you can afford to lose)
+  - Add a photo over 2560px → it shows while uploading, every size then loads from the CDN, and the original stays on the server but not on the CDN
+  - Same with a portrait phone photo
+  - Add an animated GIF and convert it to a video → video and poster load
+- [ ] **Local copies off: PDF** with "sync all files" on → the preview loads in the Media Library
+- [ ] **Shared files** (WPML or Polylang): delete one translation of an image → the other still loads
+- [ ] **Delete Local Files** → removes local copies only of files that are on the CDN
+- [ ] **Custom CDN domain** (set up in Bunny first): save it → it is still there after reloading, and images load from it
+
 ### v1.0.23 Changes
 
 Use a test site with a backup. Leave "Keep local copies" on unless a step says otherwise.
@@ -110,7 +131,7 @@ Use a test site with a backup. Leave "Keep local copies" on unless a step says o
 - [ ] **Regenerated thumbnails are fresh**
   - Request a thumbnail's CDN URL until `cdn-cache: HIT`, change that size's dimensions or crop, regenerate → the same URL returns the new file
 - [ ] **Local copies off: nothing is lost** (files you can afford to lose)
-  - Upload an image over 2560px → the `-scaled` file and thumbnails are on the CDN and removed locally, the original stays. In the block editor on WordPress 7.1+ this is a known issue; use Media → Add New and check there
+  - Upload an image over 2560px → the `-scaled` file and thumbnails are on the CDN and removed locally, the original stays.
   - Upload a different image with the same filename → it gets a new name, and both display
 
 ### v1.0.22 Changes
