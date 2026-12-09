@@ -853,6 +853,7 @@ class BNOG_Media_Handler {
                     'token' => wp_generate_uuid4(),
                 );
 
+                $sync_id             = isset( $status['sync_id'] ) ? $status['sync_id'] : '';
                 $status['in_flight'] = $in_flight;
                 update_option( self::STATUS_OPTION, $status, false );
                 ++$tried;
@@ -868,21 +869,28 @@ class BNOG_Media_Handler {
                     error_log( sprintf( '[Bunny.net Offload] Synced attachment %d OK.', $attachment_id ) );
                 }
 
-                // Write nothing back if the sync was stopped during the upload, if a new one
-                // was started (which replaces the status), or if another run took over.
+                // Write nothing back if the sync was stopped during the upload, or a new one started.
                 $status = $this->get_fresh_option( self::STATUS_OPTION );
-                if ( empty( $status['running'] ) || ! isset( $status['in_flight'] ) || $status['in_flight'] !== $in_flight ) {
+                if ( empty( $status['running'] ) || $sync_id !== ( isset( $status['sync_id'] ) ? $status['sync_id'] : '' ) ) {
                     return;
                 }
 
+                // Without a working lock, another run may have taken this one for killed. It
+                // then counted the attempt already, and may be syncing something else by now.
+                $current = isset( $status['in_flight'] ) ? $status['in_flight'] : null;
+
                 if ( is_wp_error( $result ) ) {
-                    if ( ! $this->record_failure( $status, $attachment_id ) ) {
+                    if ( $current !== $in_flight || ! $this->record_failure( $status, $attachment_id ) ) {
                         return;
                     }
                     continue;
                 }
 
-                unset( $status['in_flight'], $status['attempts'][ $attachment_id ] );
+                // A success counts in any case.
+                if ( $current && $current['id'] === $attachment_id ) {
+                    unset( $status['in_flight'] );
+                }
+                unset( $status['attempts'][ $attachment_id ] );
 
                 // Only an upload proves that Bunny works, not a skipped file.
                 if ( true === $result ) {
@@ -1087,10 +1095,22 @@ class BNOG_Media_Handler {
     }
 
     /**
+     * Whether an attachment counts as synced right now, also if another request changed that.
+     *
+     * @param int $attachment_id Attachment ID.
+     * @return bool
+     */
+    private function is_still_synced( $attachment_id ) {
+        wp_cache_delete( $attachment_id, 'post_meta' );
+
+        return (bool) get_post_meta( $attachment_id, '_bnog_synced', true );
+    }
+
+    /**
      * Delete local files for an attachment after verifying they exist on CDN.
      *
      * @param int $attachment_id Attachment ID.
-     * @return bool|string True on success, 'skipped' if not on CDN, false on error.
+     * @return bool|string True on success, 'skipped' if not synced or not on CDN, false on error.
      */
     private function delete_local_attachment_files( $attachment_id ) {
         $main_file = get_attached_file( $attachment_id );
@@ -1101,6 +1121,12 @@ class BNOG_Media_Handler {
 
         // Check if main file exists locally - if not, nothing to delete.
         if ( ! file_exists( $main_file ) ) {
+            return 'skipped';
+        }
+
+        // It may have changed since it was queued. If uploading the new version failed,
+        // the checks below would find the old one at the same URL.
+        if ( ! $this->is_still_synced( $attachment_id ) ) {
             return 'skipped';
         }
 
@@ -1143,8 +1169,8 @@ class BNOG_Media_Handler {
             }
         }
 
-        // Only delete if all files are verified on CDN.
-        if ( ! $all_verified ) {
+        // Only delete if all files are verified on CDN, and didn't change during the checks.
+        if ( ! $all_verified || ! $this->is_still_synced( $attachment_id ) ) {
             return 'skipped';
         }
 
@@ -1224,20 +1250,22 @@ class BNOG_Media_Handler {
                     $new_file_basename = basename( $processed );
 
                     update_attached_file( $attachment_id, $processed );
+
+                    // Update the `file` field in attachment metadata so srcset and
+                    // other core functions reference the new filename. Do it before
+                    // wp_update_post(): PHP may be killed in another plugin's hook.
+                    $metadata = wp_get_attachment_metadata( $attachment_id );
+                    if ( is_array( $metadata ) && ! empty( $metadata['file'] ) ) {
+                        $metadata['file'] = str_replace( $old_file_basename, $new_file_basename, $metadata['file'] );
+                        wp_update_attachment_metadata( $attachment_id, $metadata );
+                    }
+
                     wp_update_post(
                         array(
                             'ID'             => $attachment_id,
                             'post_mime_type' => 'image/jpeg',
                         )
                     );
-
-                    // Update the `file` field in attachment metadata so srcset and
-                    // other core functions reference the new filename.
-                    $metadata = wp_get_attachment_metadata( $attachment_id );
-                    if ( is_array( $metadata ) && ! empty( $metadata['file'] ) ) {
-                        $metadata['file'] = str_replace( $old_file_basename, $new_file_basename, $metadata['file'] );
-                        wp_update_attachment_metadata( $attachment_id, $metadata );
-                    }
 
                     // Update references in post content across the database.
                     $this->update_content_references( $main_file, $processed, $attachment_id );
@@ -1895,6 +1923,7 @@ class BNOG_Media_Handler {
                 'errors'             => 0,
                 'running'            => true,
                 'started'            => time(),
+                'sync_id'            => wp_generate_uuid4(),
                 'resize_before_sync' => $resize_before_sync,
             )
         );

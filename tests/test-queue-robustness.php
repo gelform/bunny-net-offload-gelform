@@ -87,6 +87,7 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 			array(
 				'running' => true,
 				'errors'  => 0,
+				'sync_id' => 'first-sync',
 			)
 		);
 	}
@@ -243,6 +244,7 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 		$new_status = array(
 			'running'            => true,
 			'errors'             => 7,
+			'sync_id'            => 'second-sync',
 			'resize_before_sync' => true,
 		);
 		$this->configure_plugin( array( 'max_width' => 300, 'max_height' => 300 ) );
@@ -263,6 +265,127 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 
 		$this->assertSame( 300, wp_getimagesize( $this->dir . '/robust.jpg' )[0] );
 		$this->assertFalse( get_option( 'bnog_sync_status' )['running'] );
+	}
+
+	/**
+	 * The same with the real buttons, in both orders: each must start a sync with its own ID.
+	 *
+	 * @testWith [true]
+	 *           [false]
+	 *
+	 * @param bool $resize_last Whether Resize and Compress is the second sync.
+	 */
+	public function test_buttons_start_distinct_syncs( $resize_last ) {
+		$id      = $this->create_image( 'robust.jpg' );
+		$buttons = array(
+			array( $this->handler(), 'ajax_sync_media' ),
+			array( bunny_net_offload_gelform()->admin, 'ajax_resize_compress_files' ),
+		);
+		if ( ! $resize_last ) {
+			$buttons = array_reverse( $buttons );
+		}
+
+		$this->click( $buttons[0] );
+		$new_status               = null;
+		$this->http_response_code = function () use ( $buttons, &$new_status ) {
+			$this->click( array( $this->handler(), 'ajax_cancel_sync' ) );
+			$this->click( $buttons[1] );
+			$new_status = get_option( 'bnog_sync_status' );
+			return 200;
+		};
+		$this->run_cron();
+
+		$this->assertTrue( $new_status['running'] );
+		$this->assertSame( $resize_last, $new_status['resize_before_sync'] );
+		$this->assertSame( $new_status, get_option( 'bnog_sync_status' ) );
+		$this->assertSame( array( $id ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+	}
+
+	/**
+	 * Without a working lock, a run that starts during a slow upload takes it for killed.
+	 * The upload's success must still count, or healthy files end up pausing the sync.
+	 */
+	public function test_slow_uploads_taken_for_killed_do_not_pause_the_sync() {
+		$ids = array();
+		for ( $i = 0; $i < 4; $i++ ) {
+			$ids[] = $this->create_image( "robust-$i.jpg" );
+		}
+		$this->start_sync( $ids );
+		$status           = get_option( 'bnog_sync_status' );
+		$status['errors'] = BNOG_Media_Handler::MAX_ERRORS - 2;
+		update_option( 'bnog_sync_status', $status );
+
+		$this->http_response_code = function () {
+			$this->invoke_private( $this->handler(), 'recover_interrupted_item' );
+			return 200;
+		};
+
+		// Each run has time for one file.
+		foreach ( $ids as $id ) {
+			$this->run_cron( HOUR_IN_SECONDS );
+		}
+
+		$status = get_option( 'bnog_sync_status' );
+		$this->assertArrayNotHasKey( 'paused_reason', $status );
+		$this->assertSame( 0, $status['errors'] );
+		$this->assertEmpty( $status['attempts'] );
+		$this->assertFalse( $status['running'] );
+		$this->assertSame( array(), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertCount( 4, $this->requested_urls( 'PUT' ) );
+	}
+
+	public function data_runs_that_took_over() {
+		return array(
+			'success, other item' => array( 200, false ),
+			'success, same item'  => array( 200, true ),
+			'failure, other item' => array( 403, false ),
+			'failure, same item'  => array( 403, true ),
+		);
+	}
+
+	/**
+	 * Another run took over during the upload and counted the attempt.
+	 *
+	 * @dataProvider data_runs_that_took_over
+	 *
+	 * @param int  $code      HTTP status of the upload.
+	 * @param bool $same_item Whether the other run is trying the same item again.
+	 */
+	public function test_result_of_an_upload_after_another_run_took_over( $code, $same_item ) {
+		$id    = $this->create_image( 'robust-1.jpg' );
+		$other = $this->create_image( 'robust-2.jpg' );
+		$this->start_sync( array( $id, $other ) );
+
+		$taken_over              = get_option( 'bnog_sync_status' );
+		$taken_over['errors']    = 1;
+		$taken_over['attempts']  = array( $id => 1 );
+		$taken_over['in_flight'] = array(
+			'id'    => $same_item ? $id : $other,
+			'first' => true,
+			'token' => 'other-run',
+		);
+
+		$this->http_response_code = function () use ( $code, $taken_over, $id, $other ) {
+			update_option( 'bnog_sync_status', $taken_over );
+			update_option( BNOG_Media_Handler::QUEUE_OPTION, array( $other, $id ) );
+			return $code;
+		};
+		$this->run_cron( HOUR_IN_SECONDS );
+
+		if ( 403 === $code ) {
+			$this->assertSame( $taken_over, get_option( 'bnog_sync_status' ) );
+			$this->assertSame( array( $other, $id ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+			return;
+		}
+
+		$expected             = $taken_over;
+		$expected['errors']   = 0;
+		$expected['attempts'] = array();
+		if ( $same_item ) {
+			unset( $expected['in_flight'] );
+		}
+		$this->assertSame( $expected, get_option( 'bnog_sync_status' ) );
+		$this->assertSame( array( $other ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
 	}
 
 	public function test_success_after_a_killed_attempt_clears_the_attempts() {
@@ -523,6 +646,39 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * Hooks of wp_update_post() used to run before the metadata was saved.
+	 */
+	public function test_main_png_conversion_killed_in_a_hook_keeps_metadata_correct() {
+		$this->configure_plugin( array( 'convert_png_to_jpg' => true ) );
+		imagepng( imagecreatetruecolor( 400, 400 ), $this->dir . '/robust.png' );
+		$id = self::factory()->attachment->create_object( '2026/12/robust.png', 0, array( 'post_mime_type' => 'image/png' ) );
+		wp_update_attachment_metadata(
+			$id,
+			array(
+				'file'   => '2026/12/robust.png',
+				'width'  => 400,
+				'height' => 400,
+			)
+		);
+
+		$kill = function () {
+			throw new Error( 'killed' );
+		};
+		add_action( 'edit_attachment', $kill );
+		try {
+			$this->handler()->sync_attachment( $id, true );
+			$this->fail( 'The sync should have been killed.' );
+		} catch ( Error $e ) {
+			$this->assertSame( 'killed', $e->getMessage() );
+		}
+		remove_action( 'edit_attachment', $kill );
+
+		$this->assertFileDoesNotExist( $this->dir . '/robust.png' );
+		$this->assertSame( '2026/12/robust.jpg', get_post_meta( $id, '_wp_attached_file', true ) );
+		$this->assertSame( '2026/12/robust.jpg', wp_get_attachment_metadata( $id )['file'] );
+	}
+
+	/**
 	 * The notices tell the user to start a new sync, which needs something to sync.
 	 */
 	public function test_sync_notices_disappear_when_nothing_is_waiting() {
@@ -555,6 +711,16 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 	 * @return array Decoded JSON response.
 	 */
 	private function click_delete_local() {
+		return $this->click( array( bunny_net_offload_gelform()->admin, 'ajax_delete_local_files' ) );
+	}
+
+	/**
+	 * Call an AJAX handler as an administrator.
+	 *
+	 * @param callable $handler AJAX handler.
+	 * @return array Decoded JSON response.
+	 */
+	private function click( $handler ) {
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
 		$_POST['nonce'] = wp_create_nonce( 'bnog_admin_nonce' );
 
@@ -570,7 +736,7 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 
 		ob_start();
 		try {
-			bunny_net_offload_gelform()->admin->ajax_delete_local_files();
+			call_user_func( $handler );
 		} catch ( WPDieException $e ) {
 			unset( $e );
 		} finally {
@@ -664,5 +830,78 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 		$this->assertStringContainsString( $button, $this->render_settings() );
 		$this->assertTrue( $this->click_delete_local()['success'] );
 		$this->assertNotFalse( wp_next_scheduled( 'bnog_process_delete_local_queue' ) );
+	}
+
+	/**
+	 * Queue a synced image for Delete Local Files, with its current version on the CDN.
+	 *
+	 * @return int Attachment ID.
+	 */
+	private function queue_local_delete() {
+		$id = $this->create_image( 'robust.jpg' );
+		$this->assertTrue( $this->handler()->sync_attachment( $id ) );
+		$this->assertSame( 1, $this->click_delete_local()['data']['total'] );
+		$this->http_requests = array();
+
+		return $id;
+	}
+
+	/**
+	 * The old version is still on the CDN at the same URL, so finding a file there
+	 * doesn't prove that the new one was uploaded.
+	 */
+	public function test_delete_local_files_keeps_an_image_whose_new_version_was_not_uploaded() {
+		$id = $this->queue_local_delete();
+
+		// Replaced in place, as media replacement plugins do, but the upload fails.
+		copy( DIR_TESTDATA . '/images/2004-07-22-DSC_0008.jpg', $this->dir . '/robust.jpg' );
+		$this->http_response_code = function ( $url, $args ) {
+			return 'PUT' === $args['method'] ? 403 : 200;
+		};
+		$this->handler()->process_thumbnails( array( 'file' => '2026/12/robust.jpg' ), $id );
+		$this->assertCount( 1, $this->requested_urls( 'PUT' ) );
+
+		$this->handler()->process_delete_local_queue();
+
+		$this->assertFileEquals( DIR_TESTDATA . '/images/2004-07-22-DSC_0008.jpg', $this->dir . '/robust.jpg' );
+		$this->assertSame( 1, get_option( 'bnog_delete_local_status' )['skipped'] );
+	}
+
+	public function test_delete_local_files_keeps_an_image_whose_resize_was_killed() {
+		$id = $this->queue_local_delete();
+		$this->configure_plugin( array( 'max_width' => 300, 'max_height' => 300 ) );
+		$this->start_sync( array( $id ) );
+		update_option( 'bnog_sync_status', array( 'resize_before_sync' => true ) + get_option( 'bnog_sync_status' ) );
+
+		$this->kill_uploads_of( '/^robust/' );
+		$this->assertFalse( $this->run_cron() );
+
+		$this->http_response_code = 200;
+		$this->handler()->process_delete_local_queue();
+		$this->assertFileExists( $this->dir . '/robust.jpg' );
+
+		// The retry uploads the resized file.
+		$this->http_requests = array();
+		$this->run_cron();
+		$this->assertCount( 1, $this->requested_urls( 'PUT' ) );
+		$uploaded = wp_list_filter( $this->http_requests, array( 'method' => 'PUT' ) );
+		$this->assertSame( 300, getimagesizefromstring( reset( $uploaded )['body'] )[0] );
+	}
+
+	/**
+	 * Another request starts to change the image while its files are checked on the CDN.
+	 */
+	public function test_delete_local_files_notices_a_change_during_the_checks() {
+		$id = $this->queue_local_delete();
+
+		$this->http_response_code = function () use ( $id ) {
+			global $wpdb;
+			$wpdb->delete( $wpdb->postmeta, array( 'post_id' => $id, 'meta_key' => '_bnog_synced' ) ); // Not in this request's cache.
+			return 200;
+		};
+		$this->handler()->process_delete_local_queue();
+
+		$this->assertNotEmpty( $this->requested_urls( 'HEAD' ) );
+		$this->assertFileExists( $this->dir . '/robust.jpg' );
 	}
 }

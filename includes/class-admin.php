@@ -1151,6 +1151,7 @@ class BNOG_Admin {
                 'errors'             => 0,
                 'running'            => true,
                 'started'            => time(),
+                'sync_id'            => wp_generate_uuid4(),
                 'resize_before_sync' => true,
             )
         );
