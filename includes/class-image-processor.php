@@ -47,7 +47,7 @@ class BNOG_Image_Processor {
     );
 
     /**
-     * Temporary file being written by compress(), '' if none, or null before the first.
+     * Temporary file being written, '' if none, or null before the first.
      *
      * @var string|null
      */
@@ -211,12 +211,6 @@ class BNOG_Image_Processor {
         // Save if resized or converting format.
         if ( $needs_resize || $convert_png ) {
             if ( $convert_png ) {
-                // Save as JPEG with unique filename (avoid collisions).
-                $dir      = dirname( $file_path );
-                $basename = pathinfo( $file_path, PATHINFO_FILENAME ) . '.jpg';
-                $unique   = wp_unique_filename( $dir, $basename );
-                $new_file_path = $dir . '/' . $unique;
-
                 // The editor resets its quality to the WordPress default when the output type changes.
                 $quality = function () use ( $options ) {
                     return (int) $options['jpeg_quality'];
@@ -225,22 +219,20 @@ class BNOG_Image_Processor {
                 add_filter( 'jpeg_quality', $quality, PHP_INT_MAX );
 
                 try {
-                    $saved = $editor->save( $new_file_path, 'image/jpeg' );
+                    $output_file = $this->save_image( $editor, $file_path, 'image/jpeg', true );
                 } finally {
                     remove_filter( 'wp_editor_set_quality', $quality, PHP_INT_MAX );
                     remove_filter( 'jpeg_quality', $quality, PHP_INT_MAX );
                 }
             } else {
-                // Save over the original file.
-                $saved = $editor->save( $file_path, $mime_type );
+                // Replace the original file.
+                $output_file = $this->save_image( $editor, $file_path, $mime_type );
             }
 
-            if ( is_wp_error( $saved ) ) {
-                bunny_net_offload_gelform()->log( 'Failed to save processed image: ' . $saved->get_error_message(), 'error' );
-                return $saved;
+            if ( is_wp_error( $output_file ) ) {
+                bunny_net_offload_gelform()->log( 'Failed to save processed image: ' . $output_file->get_error_message(), 'error' );
+                return $output_file;
             }
-
-            $output_file = $saved['path'];
 
             // If we converted PNG to JPEG, delete the original PNG.
             if ( $convert_png && file_exists( $file_path ) && $output_file !== $file_path ) {
@@ -259,6 +251,70 @@ class BNOG_Image_Processor {
         }
 
         return $file_path;
+    }
+
+    /**
+     * Save the editor's image in place of a file, or beside it if the format changes.
+     *
+     * The image is written to a temporary file, which is moved into place only once it is
+     * known to be complete: PHP can be killed, or the disk fill up, during the write.
+     *
+     * @param WP_Image_Editor $editor    Editor with the processed image.
+     * @param string          $file_path Path to the original file.
+     * @param string          $mime_type MIME type to save as.
+     * @param bool            $convert   Optional. Save under a new, unique name instead of replacing the file.
+     * @return string|WP_Error Path to the saved image, or WP_Error if nothing was changed.
+     */
+    private function save_image( $editor, $file_path, $mime_type, $convert = false ) {
+        // Replace the file a link points to, not the link.
+        $target    = ! $convert && is_link( $file_path ) ? realpath( $file_path ) : $file_path;
+        $extension = $convert ? 'jpg' : strtolower( pathinfo( $file_path, PATHINFO_EXTENSION ) );
+        $size      = $editor->get_size();
+
+        // Write beside the original so the final rename is atomic.
+        $temp_file = $this->track_temp_file( dirname( $target ) . '/' . uniqid( 'bnog_' ) . '.' . $extension );
+
+        try {
+            $saved = $editor->save( $temp_file, $mime_type );
+
+            if ( is_wp_error( $saved ) ) {
+                return $saved;
+            }
+
+            clearstatcache();
+
+            // The site may map the type to another one (image_editor_output_format), which changes the extension.
+            $temp_file  = $saved['path'];
+            $saved_type = wp_get_image_mime( $temp_file );
+            $file_type  = wp_check_filetype( $temp_file, wp_get_mime_types() );
+
+            if ( ! $saved_type || $saved_type !== $file_type['type'] || ! $this->is_complete_image( $temp_file, $saved_type, true ) || ! $this->has_dimensions( $temp_file, $saved_type, $size ) ) {
+                return new WP_Error( 'incomplete_image', sprintf( 'incomplete output for %s', $file_path ) );
+            }
+
+            $output_file = $file_path;
+
+            if ( $convert || $saved_type !== $mime_type ) {
+                $dir      = dirname( $file_path );
+                $filename = pathinfo( $file_path, PATHINFO_FILENAME ) . '.' . pathinfo( $temp_file, PATHINFO_EXTENSION );
+
+                // Pick the unique name only now, as nothing reserves it while the image is being written.
+                $output_file = $dir . '/' . ( $convert ? wp_unique_filename( $dir, $filename ) : $filename );
+                $target      = $output_file;
+            }
+
+            // Renaming would ignore that a file is read-only.
+            // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.rename_rename
+            if ( ( file_exists( $target ) && ! wp_is_writable( $target ) ) || ! @rename( $temp_file, $target ) ) {
+                return new WP_Error( 'image_not_replaced', sprintf( 'could not write %s', $target ) );
+            }
+
+            return $output_file;
+        } catch ( Throwable $e ) {
+            return new WP_Error( 'image_save_error', $e->getMessage() );
+        } finally {
+            $this->delete_temp_file();
+        }
     }
 
     /**
@@ -381,11 +437,19 @@ class BNOG_Image_Processor {
     }
 
     /**
-     * Delete the temporary file left by compress(), if any.
+     * Delete the temporary file, if any is left.
      */
     public function delete_temp_file() {
-        if ( $this->temp_file && file_exists( $this->temp_file ) ) {
-            wp_delete_file( $this->temp_file );
+        if ( $this->temp_file ) {
+            // The editor may have changed the extension, and other plugins may have added files (e.g. .jpg.webp).
+            $pattern = preg_replace( '/[*?[]/', '[$0]', preg_replace( '/\.[^.\/]*$/', '', $this->temp_file ) ) . '.*';
+            $files   = array_merge( array( $this->temp_file ), glob( $pattern ) ?: array() );
+
+            foreach ( array_unique( $files ) as $file ) {
+                if ( file_exists( $file ) ) {
+                    wp_delete_file( $file );
+                }
+            }
         }
 
         $this->temp_file = '';
@@ -408,11 +472,12 @@ class BNOG_Image_Processor {
      *
      * Reads the file to its end to make sure that it holds a single, complete image.
      *
-     * @param string $file_path Path to the JPEG file.
+     * @param string $file_path   Path to the JPEG file.
+     * @param bool   $any_content Optional. Accept content that re-encoding would lose.
      * @return array|false Raw segments grouped by marker and identifier (e.g. "\xE1Exif"), or false
      *                     if the file is malformed or has content that re-encoding would lose.
      */
-    private function get_jpeg_metadata( $file_path ) {
+    private function get_jpeg_metadata( $file_path, $any_content = false ) {
         $handle = fopen( $file_path, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 
         if ( ! $handle ) {
@@ -460,14 +525,14 @@ class BNOG_Image_Processor {
 
                     // Leave alone files with several images (e.g. an HDR gain map), and XMP split
                     // over several segments, which ImageMagick doesn't keep.
-                    if ( 'MPF' === $identifier || 'http://ns.adobe.com/xmp/extension/' === $identifier ) {
+                    if ( ! $any_content && ( 'MPF' === $identifier || 'http://ns.adobe.com/xmp/extension/' === $identifier ) ) {
                         break;
                     }
 
                     if ( 0xFE !== $marker || 0 !== strpos( $data, 'CREATOR: gd-jpeg' ) ) {
                         $segments[ $header[1] . $identifier ][] = $header . $size . $data;
                     }
-                } elseif ( $marker >= 0xE0 && $marker <= 0xEF && ! in_array( $marker, array( 0xE0, 0xEE ), true ) && 0 !== strpos( $data, 'Ducky' ) ) {
+                } elseif ( ! $any_content && $marker >= 0xE0 && $marker <= 0xEF && ! in_array( $marker, array( 0xE0, 0xEE ), true ) && 0 !== strpos( $data, 'Ducky' ) ) {
                     // Other application data would be lost (e.g. thermal data, Content Credentials), except for
                     // encoder settings: APP0 (JFIF), APP14 (Adobe) and APP12 "Ducky" (Photoshop).
                     break;
@@ -554,16 +619,17 @@ class BNOG_Image_Processor {
     }
 
     /**
-     * Check that a JPEG or WebP is complete, with nothing after the image.
+     * Check that an image is complete, with nothing after it.
      *
      * Also needed for new files: GD can report success for a truncated file (e.g. when the disk is full),
      * which would then look like a good saving.
      *
-     * @param string $file_path Path to the image file.
-     * @param string $mime_type MIME type of the image.
+     * @param string $file_path   Path to the image file.
+     * @param string $mime_type   MIME type of the image.
+     * @param bool   $any_content Optional. Accept a JPEG with content that re-encoding would lose.
      * @return bool
      */
-    private function is_complete_image( $file_path, $mime_type ) {
+    private function is_complete_image( $file_path, $mime_type, $any_content = false ) {
         $size = file_exists( $file_path ) ? filesize( $file_path ) : 0;
 
         if ( $size < 12 ) {
@@ -577,9 +643,64 @@ class BNOG_Image_Processor {
             return 'RIFF' === $header['riff'] && $header['length'] + 8 === $size;
         }
 
+        if ( 'image/gif' === $mime_type ) {
+            // The image data ends with an empty block, and the file with a semicolon.
+            return "\x00;" === file_get_contents( $file_path, false, null, $size - 2 );
+        }
+
+        // PNG chunks and AVIF boxes both start with a 4-byte length and a 4-byte type.
+        if ( in_array( $mime_type, array( 'image/png', 'image/avif' ), true ) ) {
+            $is_png = 'image/png' === $mime_type;
+            $offset = $is_png ? 8 : 0;
+            $type   = '';
+            $handle = fopen( $file_path, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+
+            while ( $handle && 0 === fseek( $handle, $offset ) && 8 === strlen( $header = (string) fread( $handle, 8 ) ) ) {
+                $chunk = unpack( 'Nlength/a4type', $header );
+                $type  = $chunk['type'];
+
+                // A PNG length leaves out the length, type and checksum.
+                $length = $chunk['length'] + ( $is_png ? 12 : 0 );
+
+                if ( $length < 8 ) {
+                    break;
+                }
+
+                $offset += $length;
+            }
+
+            if ( $handle ) {
+                fclose( $handle );
+            }
+
+            return $offset === $size && ( ! $is_png || 'IEND' === $type );
+        }
         // phpcs:enable
 
-        return false !== $this->get_jpeg_metadata( $file_path );
+        return 'image/jpeg' === $mime_type && false !== $this->get_jpeg_metadata( $file_path, $any_content );
+    }
+
+    /**
+     * Check the dimensions of a saved image.
+     *
+     * @param string $file_path Path to the image file.
+     * @param string $mime_type MIME type of the image.
+     * @param array  $size      Expected 'width' and 'height'.
+     * @return bool
+     */
+    private function has_dimensions( $file_path, $mime_type, $size ) {
+        $image_info = wp_getimagesize( $file_path );
+
+        if ( ! $image_info ) {
+            return false;
+        }
+
+        // Imagick keeps the canvas of a GIF, which can be larger than the image on it.
+        if ( 'image/gif' === $mime_type ) {
+            return $image_info[0] >= $size['width'] && $image_info[1] >= $size['height'];
+        }
+
+        return (int) $size['width'] === $image_info[0] && (int) $size['height'] === $image_info[1];
     }
 
     /**
