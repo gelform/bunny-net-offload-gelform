@@ -95,11 +95,12 @@ class BNOG_Image_Processor {
     /**
      * Process an image: resize and compress.
      *
-     * @param string $file_path Path to the image file.
-     * @param array  $options   Optional. Processing options.
+     * @param string        $file_path     Path to the image file.
+     * @param array         $options       Optional. Processing options.
+     * @param callable|null $before_delete Optional. Called with the old and new path before a converted PNG is deleted.
      * @return string|WP_Error Path to processed file or WP_Error on failure.
      */
-    public function process( $file_path, $options = array() ) {
+    public function process( $file_path, $options = array(), $before_delete = null ) {
         if ( ! $this->is_processable_image( $file_path ) ) {
             return new WP_Error( 'invalid_image', __( 'File is not a supported image type.', 'bunny-net-offload-gelform' ) );
         }
@@ -244,6 +245,9 @@ class BNOG_Image_Processor {
 
             // If we converted PNG to JPEG, delete the original PNG.
             if ( $convert_png && file_exists( $file_path ) && $output_file !== $file_path ) {
+                if ( $before_delete ) {
+                    call_user_func( $before_delete, $file_path, $output_file );
+                }
                 wp_delete_file( $file_path );
                 bunny_net_offload_gelform()->log( sprintf( 'Converted PNG to JPEG: %s -> %s', $file_path, $output_file ), 'info' );
             } else {

@@ -73,6 +73,28 @@ class BNOG_Media_Handler {
     const EARLY_UPLOAD_META = '_bnog_early_upload';
 
     /**
+     * Post meta: a converted PNG whose references are still being updated, one row per file.
+     * Added before the PNG is deleted, removed once every reference is updated.
+     *
+     * @var string
+     */
+    const RENAME_META = '_bnog_pending_rename';
+
+    /**
+     * How many rows a search for references covers before it saves how far it got.
+     *
+     * @var int
+     */
+    const SEARCH_ROWS = 10000;
+
+    /**
+     * How many rows with a possible reference are updated before saving how far it got.
+     *
+     * @var int
+     */
+    const SEARCH_MATCHES = 100;
+
+    /**
      * Metadata keys naming the video an animated GIF was converted to in the browser, and
      * its poster image (WP 7.1+). Their URLs are built from the folder of the GIF's URL.
      *
@@ -295,7 +317,8 @@ class BNOG_Media_Handler {
         $taken = $this->reserve_filenames( $files, $stem );
 
         // The main file doesn't tell every name: after PNG-to-JPEG conversion,
-        // photo.jpg can still have a photo-300x300.png size or a photo.png original.
+        // photo.jpg can still have a photo-300x300.png size or a photo.png original. And
+        // until references to a converted PNG are updated, they would show a new photo.png.
         // Read in chunks, since a common name can match much of a large library.
         foreach ( array_chunk( array_keys( $files ), 1000 ) as $post_ids ) {
             $ids_sql = implode( ',', $post_ids );
@@ -305,7 +328,7 @@ class BNOG_Media_Handler {
             $values = $wpdb->get_col(
                 $wpdb->prepare(
                     "SELECT meta_value FROM {$wpdb->postmeta}
-                    WHERE post_id IN ({$ids_sql}) AND meta_key IN ( '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ) AND meta_value LIKE %s",
+                    WHERE post_id IN ({$ids_sql}) AND meta_key IN ( '_wp_attachment_metadata', '_wp_attachment_backup_sizes', '" . self::RENAME_META . "' ) AND meta_value LIKE %s",
                     '%"' . $wpdb->esc_like( $stem ) . '%'
                 )
             );
@@ -323,9 +346,10 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Get the filenames in attachment metadata or backup sizes, except the main file.
+     * Get the filenames in attachment metadata or backup sizes, except the main file,
+     * or the old filename in a pending rename.
      *
-     * @param mixed $value Unserialized _wp_attachment_metadata or _wp_attachment_backup_sizes.
+     * @param mixed $value Unserialized _wp_attachment_metadata, _wp_attachment_backup_sizes or RENAME_META.
      * @return string[]
      */
     private function get_filenames_in_metadata( $value ) {
@@ -337,7 +361,7 @@ class BNOG_Media_Handler {
         $sizes = isset( $value['sizes'] ) && is_array( $value['sizes'] ) ? $value['sizes'] : $value;
         $names = array_column( $sizes, 'file' );
 
-        foreach ( array_merge( array( 'original_image' ), self::COMPANION_KEYS ) as $key ) {
+        foreach ( array_merge( array( 'original_image', 'old_name' ), self::COMPANION_KEYS ) as $key ) {
             if ( ! empty( $value[ $key ] ) ) {
                 $names[] = $value[ $key ];
             }
@@ -354,9 +378,10 @@ class BNOG_Media_Handler {
      *
      * @param int      $attachment_id Attachment ID.
      * @param string[] $names         Filenames in the attachment's folder.
+     * @param int      $after_id      Only look at attachments with a higher ID.
      * @return string[] The names another attachment in that folder uses.
      */
-    private function get_filenames_used_elsewhere( $attachment_id, $names ) {
+    private function get_filenames_used_elsewhere( $attachment_id, $names, $after_id = 0 ) {
         global $wpdb;
 
         $names  = array_values( $names );
@@ -395,10 +420,10 @@ class BNOG_Media_Handler {
                 "SELECT f.meta_value AS attached_file, m.meta_key, m.meta_value FROM {$wpdb->postmeta} f
                 INNER JOIN {$wpdb->posts} p ON p.ID = f.post_id AND p.post_type = 'attachment'
                 INNER JOIN {$wpdb->postmeta} m ON m.post_id = f.post_id AND m.meta_key IN ( '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_backup_sizes' )
-                WHERE f.meta_key = '_wp_attached_file' AND f.post_id <> %d AND f.meta_value LIKE %s
+                WHERE f.meta_key = '_wp_attached_file' AND f.post_id <> %d AND f.post_id > %d AND f.meta_value LIKE %s
                 AND ( {$value} IN ( " . implode( ', ', array_fill( 0, count( $paths ), '%s' ) ) . " )
                     OR ( {$value} LIKE %s AND ( " . implode( ' OR ', array_fill( 0, count( $likes ), "{$value} LIKE %s" ) ) . ' ) ) )',
-                array_merge( array( $attachment_id, $wpdb->esc_like( $prefix ) . '%' ), $paths, array( '%"' . $wpdb->esc_like( $start ) . '%' ), $likes )
+                array_merge( array( $attachment_id, $after_id, $wpdb->esc_like( $prefix ) . '%' ), $paths, array( '%"' . $wpdb->esc_like( $start ) . '%' ), $likes )
             )
         );
 
@@ -1165,7 +1190,14 @@ class BNOG_Media_Handler {
         // already spent in WP bootstrap before this callback ran.
         $start_time  = isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : microtime( true );
         $time_budget = $this->get_time_budget();
-        $queue       = $this->get_fresh_option( self::QUEUE_OPTION );
+
+        // Even if no sync is running: it may have finished or been stopped since. The queue
+        // goes on in the next run, with all of its time.
+        if ( $this->resume_reference_updates() ) {
+            return;
+        }
+
+        $queue = $this->get_fresh_option( self::QUEUE_OPTION );
 
         if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
@@ -1685,9 +1717,15 @@ class BNOG_Media_Handler {
             delete_post_meta( $attachment_id, '_bnog_synced' );
         }
 
+        // Without a record, nothing would finish the references if PHP is killed.
+        $rename_id     = 0;
+        $record_rename = function ( $old_file, $new_file ) use ( $attachment_id, &$rename_id ) {
+            $rename_id = $this->record_rename( $old_file, $new_file, $attachment_id );
+        };
+
         // Process image if resize option is enabled.
         if ( $resize_before_sync && bunny_net_offload_gelform()->image_processor->is_processable_image( $main_file ) ) {
-            $processed = bunny_net_offload_gelform()->image_processor->process( $main_file );
+            $processed = bunny_net_offload_gelform()->image_processor->process( $main_file, array(), $record_rename );
 
             if ( is_wp_error( $processed ) ) {
                 bunny_net_offload_gelform()->log( 'Image processing failed during sync: ' . $processed->get_error_message(), 'warning' );
@@ -1717,7 +1755,7 @@ class BNOG_Media_Handler {
                     );
 
                     // Update references in post content across the database.
-                    $this->update_content_references( $main_file, $processed, $attachment_id );
+                    $this->update_content_references( $main_file, $processed, $attachment_id, $rename_id );
 
                     $main_file = $processed;
                 }
@@ -1778,7 +1816,7 @@ class BNOG_Media_Handler {
 
                 // Process thumbnail if resize option is enabled.
                 if ( $resize_before_sync && bunny_net_offload_gelform()->image_processor->is_processable_image( $thumb_file ) ) {
-                    $processed = bunny_net_offload_gelform()->image_processor->process( $thumb_file );
+                    $processed = bunny_net_offload_gelform()->image_processor->process( $thumb_file, array(), $record_rename );
 
                     // Update thumbnail dimensions and path in metadata if processed.
                     if ( ! is_wp_error( $processed ) ) {
@@ -1805,7 +1843,7 @@ class BNOG_Media_Handler {
                         if ( $thumb_converted ) {
                             // The PNG is gone: save that now, in case PHP is killed during this loop.
                             wp_update_attachment_metadata( $attachment_id, $metadata );
-                            $this->update_content_references( $thumb_file, $processed, $attachment_id );
+                            $this->update_content_references( $thumb_file, $processed, $attachment_id, $rename_id );
 
                             $thumb_files   = array_diff( $thumb_files, array( $thumb_file ) );
                             $thumb_files[] = $processed;
@@ -1952,6 +1990,206 @@ class BNOG_Media_Handler {
     }
 
     /**
+     * Record that a converted PNG is about to be deleted and its references must be updated.
+     *
+     * @param string $old_file      Path of the PNG.
+     * @param string $new_file      Path of the JPEG, in the same directory.
+     * @param int    $attachment_id Attachment the file belongs to.
+     * @return int Meta ID of the record, 0 if there is none.
+     */
+    private function record_rename( $old_file, $new_file, $attachment_id ) {
+        global $wpdb;
+
+        $base_dir = trailingslashit( wp_normalize_path( wp_get_upload_dir()['basedir'] ) );
+        $old_file = wp_normalize_path( $old_file );
+
+        // See update_content_references().
+        if ( 0 !== strpos( $old_file, $base_dir ) ) {
+            return 0;
+        }
+
+        $old_name = wp_basename( $old_file );
+        $rename   = array(
+            'folder'   => substr( $old_file, strlen( $base_dir ), -strlen( $old_name ) ),
+            'old_name' => $old_name,
+            'new_name' => wp_basename( $new_file ),
+            // Attachments added later that use the old name have a file of their own.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            'last_id'  => (int) $wpdb->get_var( "SELECT MAX(ID) FROM {$wpdb->posts}" ),
+            'attempts' => 0,
+        );
+
+        return (int) add_post_meta( $attachment_id, self::RENAME_META, wp_slash( $rename ) );
+    }
+
+    /**
+     * Go on with reference updates that were killed or ran out of time.
+     *
+     * @return bool Whether there were any.
+     */
+    private function resume_reference_updates() {
+        global $wpdb;
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $rename_ids = $wpdb->get_col( $wpdb->prepare( "SELECT meta_id FROM {$wpdb->postmeta} WHERE meta_key = %s ORDER BY meta_id", self::RENAME_META ) );
+
+        if ( ! $rename_ids ) {
+            return false;
+        }
+
+        // Another run is still busy, probably with these.
+        if ( ! $this->hold_queue_lock() ) {
+            return true;
+        }
+
+        // As in process_queue().
+        register_shutdown_function(
+            function () {
+                $this->release_queue_lock();
+            }
+        );
+
+        try {
+            foreach ( $rename_ids as $index => $rename_id ) {
+                // Always try one, as in process_queue_items().
+                if ( $index && $this->is_time_up() ) {
+                    break;
+                }
+
+                $this->resume_reference_update( (int) $rename_id );
+            }
+        } finally {
+            $this->release_queue_lock();
+        }
+
+        return true;
+    }
+
+    /**
+     * Go on with one reference update, unless it is no longer safe or keeps failing.
+     *
+     * @param int $rename_id Meta ID of the record.
+     */
+    private function resume_reference_update( $rename_id ) {
+        $meta = get_metadata_by_mid( 'post', $rename_id );
+
+        // Another run finished it, or the attachment was deleted.
+        if ( ! $meta ) {
+            return;
+        }
+
+        $rename   = $meta->meta_value;
+        $dir      = trailingslashit( wp_normalize_path( wp_get_upload_dir()['basedir'] ) ) . $rename['folder'];
+        $old_file = $dir . $rename['old_name'];
+
+        // PHP was killed before the PNG was deleted, so the attachment still uses it, or a
+        // new file has that name. References to it must stay.
+        if ( file_exists( $old_file ) || $this->get_filenames_used_elsewhere( $meta->post_id, array( $rename['old_name'] ), $rename['last_id'] ) ) {
+            delete_metadata_by_mid( 'post', $rename_id );
+            return;
+        }
+
+        if ( $rename['attempts'] >= self::MAX_ATTEMPTS ) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+            error_log( sprintf( '[Bunny.net Offload] Gave up updating references to %1$s after converting it to %2$s: no progress in %3$d attempts. Some posts may still use the old name.', $rename['folder'] . $rename['old_name'], $rename['new_name'], $rename['attempts'] ) );
+            delete_metadata_by_mid( 'post', $rename_id );
+            return;
+        }
+
+        // Count the attempt first, in case PHP is killed. Progress resets the count.
+        ++$rename['attempts'];
+        update_metadata_by_mid( 'post', $rename_id, $rename );
+
+        $this->update_content_references( $old_file, $dir . $rename['new_name'], (int) $meta->post_id, $rename_id, true );
+    }
+
+    /**
+     * Whether this request has used up the time for background work.
+     *
+     * @return bool
+     */
+    private function is_time_up() {
+        return microtime( true ) - (float) ( $_SERVER['REQUEST_TIME_FLOAT'] ?? 0 ) >= $this->get_time_budget();
+    }
+
+    /**
+     * Find rows that may refer to a renamed file, going on where an earlier run stopped.
+     *
+     * Works in steps by ID. A step is saved as done once the caller has dealt with its rows.
+     *
+     * @param string $table     Table: 'posts' or 'postmeta'.
+     * @param string $id_column Primary key of the table.
+     * @param string $where     Prepared SQL condition.
+     * @param int    $rename_id Meta ID of the record, 0 if there is none.
+     * @return Generator Yields row IDs. Returns whether the whole table was searched.
+     */
+    private function find_references( $table, $id_column, $where, $rename_id ) {
+        global $wpdb;
+
+        $meta    = $rename_id ? get_metadata_by_mid( 'post', $rename_id ) : false;
+        $done_id = isset( $meta->meta_value[ $table ] ) ? $meta->meta_value[ $table ] : 0;
+
+        while ( true ) {
+            // phpcs:disable WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL
+            $step = $wpdb->get_row(
+                $wpdb->prepare(
+                    "SELECT COUNT(*) AS size, MAX(id) AS last_id FROM ( SELECT {$id_column} AS id FROM {$wpdb->$table} WHERE {$id_column} > %d ORDER BY {$id_column} LIMIT %d ) AS step",
+                    $done_id,
+                    self::SEARCH_ROWS
+                )
+            );
+
+            if ( ! $step ) {
+                return false;
+            }
+
+            if ( ! $step->size ) {
+                return true;
+            }
+
+            // A leading-wildcard LIKE can't use an index, so each row is searched only once.
+            $ids = $wpdb->get_col(
+                $wpdb->prepare( "SELECT {$id_column} FROM {$wpdb->$table} WHERE {$id_column} > %d AND {$id_column} <= %d", $done_id, $step->last_id )
+                . " AND ( {$where} ) ORDER BY {$id_column} LIMIT " . self::SEARCH_MATCHES
+            );
+            // phpcs:enable
+
+            // A failed query also returns no rows.
+            if ( $wpdb->last_error ) {
+                return false;
+            }
+
+            foreach ( $ids as $id ) {
+                yield (int) $id;
+            }
+
+            $more_matches = count( $ids ) === self::SEARCH_MATCHES;
+            $is_last_step = ! $more_matches && $step->size < self::SEARCH_ROWS;
+            $done_id      = (int) ( $more_matches ? end( $ids ) : $step->last_id );
+
+            if ( $meta ) {
+                $meta->meta_value[ $table ] = $done_id;
+
+                // Not for the last step: a few new posts before each attempt would keep it going forever.
+                if ( ! $is_last_step ) {
+                    $meta->meta_value['attempts'] = 0;
+                }
+
+                update_metadata_by_mid( 'post', $rename_id, $meta->meta_value );
+            }
+
+            if ( $is_last_step ) {
+                return true;
+            }
+
+            // The next cron run goes on, see resume_reference_updates().
+            if ( $meta && $this->is_time_up() ) {
+                return false;
+            }
+        }
+    }
+
+    /**
      * Update references to a file when it is renamed (e.g. PNG to JPEG): in post content,
      * in post meta, and in the records of other attachments that share the file.
      *
@@ -1960,8 +2198,10 @@ class BNOG_Media_Handler {
      * @param string $old_file      Old file path, inside the uploads directory.
      * @param string $new_file      New file path, in the same directory.
      * @param int    $attachment_id Attachment the file belongs to. The caller updates its records.
+     * @param int    $rename_id     Meta ID from record_rename(). Removed when done; if time runs out, it stays.
+     * @param bool   $resumed       Whether an earlier run was killed, maybe before it updated the attachment's records.
      */
-    private function update_content_references( $old_file, $new_file, $attachment_id ) {
+    private function update_content_references( $old_file, $new_file, $attachment_id, $rename_id = 0, $resumed = false ) {
         if ( $old_file === $new_file ) {
             return;
         }
@@ -1982,7 +2222,7 @@ class BNOG_Media_Handler {
         $new_relative = substr( $old_relative, 0, -strlen( $old_basename ) ) . $new_basename;
         $replacements = $this->get_reference_replacements( $old_relative, $new_basename );
 
-        $this->update_shared_attachments( $attachment_id, $old_relative, $new_file );
+        $this->update_shared_attachments( $attachment_id, $old_relative, $new_file, $resumed );
 
         // The LIKEs only narrow down the candidates; the patterns decide. Hyphens
         // become wildcards because they may be stored escaped.
@@ -1991,16 +2231,11 @@ class BNOG_Media_Handler {
             $likes[] = '%' . str_replace( '-', '%', $wpdb->esc_like( $replacement['search'] ) ) . '%';
         }
 
-        // A leading-wildcard LIKE can't use an index, so it runs only once.
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $post_ids = array_map(
-            'intval',
-            $wpdb->get_col(
-                $wpdb->prepare(
-                    "SELECT ID FROM {$wpdb->posts} WHERE " . implode( ' OR ', array_fill( 0, count( $likes ), 'post_content LIKE %s' ) ),
-                    $likes
-                )
-            )
+        $post_ids = $this->find_references(
+            'posts',
+            'ID',
+            $wpdb->prepare( implode( ' OR ', array_fill( 0, count( $likes ), 'post_content LIKE %s' ) ), $likes ),
+            $rename_id
         );
         $updated  = 0;
 
@@ -2010,15 +2245,21 @@ class BNOG_Media_Handler {
             }
         }
 
+        if ( ! $post_ids->getReturn() ) {
+            return;
+        }
+
         // Update postmeta values safely — avoid SQL REPLACE() on serialized data
         // which would corrupt serialization string lengths. Attachments' own file
         // records are handled by update_shared_attachments().
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $meta_ids = $wpdb->get_col(
+        $meta_ids = $this->find_references(
+            'postmeta',
+            'meta_id',
             $wpdb->prepare(
-                "SELECT meta_id FROM {$wpdb->postmeta} WHERE (" . implode( ' OR ', array_fill( 0, count( $likes ), 'meta_value LIKE %s' ) ) . ") AND meta_key NOT LIKE %s AND meta_key NOT IN ('_wp_attached_file', '_wp_attachment_metadata')",
+                '(' . implode( ' OR ', array_fill( 0, count( $likes ), 'meta_value LIKE %s' ) ) . ") AND meta_key NOT LIKE %s AND meta_key NOT IN ('_wp_attached_file', '_wp_attachment_metadata')",
                 array_merge( $likes, array( '_bnog_%' ) )
-            )
+            ),
+            $rename_id
         );
 
         foreach ( $meta_ids as $meta_id ) {
@@ -2049,6 +2290,10 @@ class BNOG_Media_Handler {
             update_metadata_by_mid( 'post', (int) $meta_id, $updated_string );
         }
 
+        if ( $rename_id && $meta_ids->getReturn() ) {
+            delete_metadata_by_mid( 'post', $rename_id );
+        }
+
         if ( $updated && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
             error_log( sprintf( '[Bunny.net Offload] Updated %d post(s) referencing %s -> %s', $updated, $old_relative, $new_relative ) );
@@ -2061,11 +2306,12 @@ class BNOG_Media_Handler {
      * Media translation plugins create one attachment per language, all pointing at
      * the same main file and sizes. The old file is gone, so they must follow.
      *
-     * @param int    $attachment_id Attachment being converted. Its own records are left to the caller.
+     * @param int    $attachment_id Attachment being converted.
      * @param string $old_relative  Old path of the main file or a size, relative to uploads.
      * @param string $new_file      New file path.
+     * @param bool   $include_own   Whether to update its own records too, instead of leaving them to the caller.
      */
-    private function update_shared_attachments( $attachment_id, $old_relative, $new_file ) {
+    private function update_shared_attachments( $attachment_id, $old_relative, $new_file, $include_own ) {
         global $wpdb;
 
         // Attachments with the renamed file as main file, or (when a size was renamed)
@@ -2095,7 +2341,7 @@ class BNOG_Media_Handler {
             $shared_id = (int) $row->post_id;
 
             // Compare again in PHP: the database collation ignores case and accents.
-            if ( $shared_id === (int) $attachment_id || ! in_array( $row->meta_value, $main_files, true ) || 'attachment' !== get_post_type( $shared_id ) ) {
+            if ( ( ! $include_own && $shared_id === (int) $attachment_id ) || ! in_array( $row->meta_value, $main_files, true ) || 'attachment' !== get_post_type( $shared_id ) ) {
                 continue;
             }
 
