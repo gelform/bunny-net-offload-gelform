@@ -57,7 +57,14 @@ start)
     else echo "MySQL running: socket $SOCK, 127.0.0.1:$PORT, databases: $DATABASES"; fi
     ;;
 stop)
-    if running; then "$BASE/bin/mysqladmin" --socket="$SOCK" -uroot -proot shutdown 2>/dev/null; echo "MySQL stopped."
+    if running; then
+        # root/root normally; passwordless if a first start never finished setup.
+        if MYSQL_PWD=root "$BASE/bin/mysqladmin" --socket="$SOCK" -uroot shutdown 2>/dev/null ||
+            "$BASE/bin/mysqladmin" --socket="$SOCK" -uroot shutdown 2>/dev/null; then
+            echo "MySQL stopped."
+        else
+            echo "Couldn't shut down MySQL as root; see $DATA/mysqld.err" >&2; exit 1
+        fi
     else echo "MySQL not running."; fi
     ;;
 status)

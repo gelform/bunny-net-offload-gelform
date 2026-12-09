@@ -104,19 +104,27 @@ class BNOG_Test_CDN_Purge extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * A failing purge must not stop the attachment from being deleted.
+	 * A failing purge must not stop handle_delete() from finishing its cleanup.
+	 * Calls the handler directly: wp_delete_attachment() removes the meta itself,
+	 * which would hide an early return.
 	 */
-	public function test_delete_succeeds_when_purge_fails() {
+	public function test_delete_cleanup_continues_when_purge_fails() {
 		$attachment_id = $this->create_attachment( 'photo.jpg' );
+		update_post_meta( $attachment_id, '_bnog_synced', true );
+		update_post_meta( $attachment_id, '_bnog_cdn_url', self::CDN . 'photo.jpg' );
+		update_post_meta( $attachment_id, '_bnog_cdn_url_thumbnail', self::CDN . 'photo-150x150.jpg' );
 
 		$this->http_response_code = function ( $url ) {
 			return false !== strpos( $url, '/purge' ) ? 401 : 200;
 		};
 
-		wp_delete_attachment( $attachment_id, true );
+		bunny_net_offload_gelform()->media_handler->handle_delete( $attachment_id );
 
-		$this->assertNull( get_post( $attachment_id ) );
 		$this->assertCount( 1, $this->purged_urls() );
+		$this->assertSame( '', get_post_meta( $attachment_id, '_bnog_synced', true ) );
+		$this->assertSame( '', get_post_meta( $attachment_id, '_bnog_cdn_url', true ) );
+		wp_cache_delete( $attachment_id, 'post_meta' ); // The size meta is removed with raw SQL.
+		$this->assertSame( '', get_post_meta( $attachment_id, '_bnog_cdn_url_thumbnail', true ) );
 	}
 
 	public function test_delete_when_not_configured_makes_no_requests() {

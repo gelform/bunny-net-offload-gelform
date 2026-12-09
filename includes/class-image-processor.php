@@ -211,12 +211,12 @@ class BNOG_Image_Processor {
      * @return bool True if the image has transparent pixels.
      */
     public function png_has_transparency( $file_path ) {
-        // Quick check: if the PNG doesn't have an alpha channel in its header, it's not transparent.
-        // PNG color type is at byte offset 25. Type 4 = greyscale+alpha, type 6 = RGBA.
         if ( ! is_readable( $file_path ) ) {
             return true; // Assume transparency if we can't read the file (safe default).
         }
 
+        // Quick check: if the PNG doesn't have an alpha channel in its header, it's not transparent.
+        // PNG color type is at byte offset 25. Type 4 = greyscale+alpha, type 6 = RGBA.
         $header = file_get_contents( $file_path, false, null, 0, 26 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
 
         if ( false === $header || strlen( $header ) < 26 ) {

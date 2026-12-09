@@ -850,28 +850,35 @@ class BNOG_Media_Handler {
 
         $like = '%' . $wpdb->esc_like( $old_basename ) . '%';
 
-        // Collect the affected posts first so their object cache can be cleared:
-        // the raw UPDATE below bypasses WordPress, and a persistent object cache
-        // would otherwise keep serving the old content.
+        // Find the affected posts once, update exactly those, and clear their
+        // object cache: the raw UPDATE bypasses WordPress, and a persistent object
+        // cache would otherwise keep serving the old content. (A leading-wildcard
+        // LIKE can't use an index, so it runs only once.)
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $post_ids = $wpdb->get_col(
-            $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE post_content LIKE %s", $like )
-        );
-
-        // Update post_content in posts that contain the old filename.
-        // Use a targeted LIKE query to only touch posts that reference this file.
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $updated = $wpdb->query(
-            $wpdb->prepare(
-                "UPDATE {$wpdb->posts} SET post_content = REPLACE(post_content, %s, %s) WHERE post_content LIKE %s",
-                $old_basename,
-                $new_basename,
-                $like
+        $post_ids = array_map(
+            'intval',
+            $wpdb->get_col(
+                $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE post_content LIKE %s", $like )
             )
         );
+        $updated  = 0;
 
-        foreach ( $post_ids as $post_id ) {
-            clean_post_cache( (int) $post_id );
+        if ( ! empty( $post_ids ) ) {
+            $ids_sql = implode( ',', $post_ids );
+
+            // $ids_sql is integers only, cast above.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+            $updated = $wpdb->query(
+                $wpdb->prepare(
+                    "UPDATE {$wpdb->posts} SET post_content = REPLACE(post_content, %s, %s) WHERE ID IN ({$ids_sql})",
+                    $old_basename,
+                    $new_basename
+                )
+            );
+
+            foreach ( $post_ids as $post_id ) {
+                clean_post_cache( $post_id );
+            }
         }
 
         // Update postmeta values safely — avoid SQL REPLACE() on serialized data
@@ -904,18 +911,10 @@ class BNOG_Media_Handler {
                     continue;
                 }
 
-                $final_value = maybe_serialize( $updated_string );
-
-                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-                $wpdb->update(
-                    $wpdb->postmeta,
-                    array( 'meta_value' => $final_value ),
-                    array( 'meta_id' => $meta_id ),
-                    array( '%s' ),
-                    array( '%d' )
-                );
-
-                wp_cache_delete( (int) $meta_row['post_id'], 'post_meta' );
+                // Goes through the metadata API: serializes, clears the meta cache,
+                // and fires updated_post_meta. Unlike update_post_meta(), it does
+                // not unslash, so the value is passed as-is.
+                update_metadata_by_mid( 'post', $meta_id, $updated_string );
             }
         }
 

@@ -18,6 +18,12 @@ composer install
 bin/mysql.sh start      # socket /tmp/mysql-bnog.sock, 127.0.0.1:3322, root/root, db wordpress_test
 ```
 
+`bin/mysql.sh` expects Oracle's MySQL 8.4 macOS archive (ARM, "Compressed TAR Archive" from
+dev.mysql.com/downloads/mysql) unpacked into `~/opt`, with a symlink:
+`ln -s ~/opt/mysql-8.4.x-macos15-arm64 ~/opt/mysql-8.4`. One unpacked copy is shared by every
+project; each runs its own instance and data folder. Any other MySQL works too: set
+`WP_TESTS_DB_HOST`, `WP_TESTS_DB_USER`, `WP_TESTS_DB_PASSWORD` and `WP_TESTS_DB_NAME`.
+
 `bin/mysql.sh` doesn't survive a reboot: run `start` again. `stop` and `status` also work.
 The suite **drops and recreates every table** in `wordpress_test`; never point
 `tests/wp-tests-config.php` (or the `WP_TESTS_DB_*` env vars) at a real site's database.

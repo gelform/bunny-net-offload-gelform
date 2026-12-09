@@ -79,7 +79,9 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 			'post_content' => '<img src="https://example.com/uploads/photo.png" />',
 		) );
 
-		// Use reflection to call private method.
+		// Prime the post cache, as a real page load would, so a stale cache shows up.
+		get_post( $post_id );
+
 		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
 
 		$post = get_post( $post_id );
@@ -94,10 +96,25 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 		$post_id = self::factory()->post->create();
 		update_post_meta( $post_id, 'custom_image_url', 'https://example.com/uploads/photo.png' );
 
+		// Prime the meta cache, as a real page load would, so a stale cache shows up.
+		get_post_meta( $post_id, 'custom_image_url', true );
+
 		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
 
 		$meta = get_post_meta( $post_id, 'custom_image_url', true );
 		$this->assertStringContainsString( 'photo.jpg', $meta );
+	}
+
+	/**
+	 * Backslashes in a meta value survive the rewrite (the metadata API unslashes).
+	 */
+	public function test_update_content_references_preserves_backslashes_in_meta() {
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, 'custom_path', wp_slash( 'C:\\uploads\\photo.png' ) );
+
+		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
+
+		$this->assertSame( 'C:\\uploads\\photo.jpg', get_post_meta( $post_id, 'custom_path', true ) );
 	}
 
 	/**
