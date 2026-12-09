@@ -1300,6 +1300,11 @@ class BNOG_Media_Handler {
             $upload_dir = dirname( $main_file );
 
             foreach ( $metadata['sizes'] as $size_name => $size_data ) {
+                // Some plugins add sizes without a file (e.g. for SVG).
+                if ( empty( $size_data['file'] ) ) {
+                    continue;
+                }
+
                 $thumb_file = $upload_dir . '/' . $size_data['file'];
 
                 if ( ! file_exists( $thumb_file ) ) {
@@ -1456,6 +1461,11 @@ class BNOG_Media_Handler {
             $upload_dir = dirname( $main_file );
 
             foreach ( $metadata['sizes'] as $size_name => $size_data ) {
+                // Some plugins add sizes without a file (e.g. for SVG).
+                if ( empty( $size_data['file'] ) ) {
+                    continue;
+                }
+
                 // Sizes with the same dimensions share one file. Reuse the first one's
                 // result: a converted PNG no longer exists under its old name.
                 if ( isset( $synced_files[ $size_data['file'] ] ) ) {

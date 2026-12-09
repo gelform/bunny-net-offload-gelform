@@ -53,10 +53,18 @@ Extend `BNOG_Unit_Test_Case` (`tests/includes/class-bnog-unit-test-case.php`), n
 | File | Class | What It Tests |
 |---|---|---|
 | `tests/test-bunny-api.php` | `BNOG_Test_Bunny_API` | `purge_url()` request format, API error handling, missing API key |
+| `tests/test-cdn-folder-safety.php` | `BNOG_Test_CDN_Folder_Safety` | No DELETE can ever target a folder on the CDN |
 | `tests/test-cdn-purge.php` | `BNOG_Test_CDN_Purge` | Delete and re-sync purge the edge cache (v1.0.22 regression) |
+| `tests/test-conversion-references.php` | `BNOG_Test_Conversion_References` | PNG-to-JPEG updates references to exactly the converted file, in every stored encoding |
+| `tests/test-filename-collision.php` | `BNOG_Test_Filename_Collision` | New uploads avoid filenames that exist only on the CDN |
+| `tests/test-image-compression.php` | `BNOG_Test_Image_Compression` | Compression within the size limits, metadata and colour profiles, EXIF rotation (some cases need the Imagick extension; CI has it) |
 | `tests/test-image-processor.php` | `BNOG_Test_Image_Processor` | PNG transparency detection, image processing errors, MIME type detection |
+| `tests/test-local-file-safety.php` | `BNOG_Test_Local_File_Safety` | No local file is deleted unless everything uploaded; retries, pausing and stopping the queue |
 | `tests/test-media-handler.php` | `BNOG_Test_Media_Handler` | Queue management, content reference updates, time budget |
+| `tests/test-regenerate-purge.php` | `BNOG_Test_Regenerate_Purge` | Regenerating thumbnails purges the edge cache |
+| `tests/test-resize-missing-local.php` | `BNOG_Test_Resize_Missing_Local` | "Resize and Compress Files" skips images with no local file |
 | `tests/test-resize-resync.php` | `BNOG_Test_Resize_Resync` | "Resize and Compress Files" end to end (button, queue, resize, upload, purge) against an in-memory storage zone and edge cache |
+| `tests/test-shared-sizes.php` | `BNOG_Test_Shared_Sizes` | Image sizes sharing one file all follow a PNG-to-JPEG conversion |
 | `tests/test-url-rewriter.php` | `BNOG_Test_URL_Rewriter` | CDN URL rewriting, custom domain, CDN-unavailable fallback, Beaver Builder exclusions |
 
 Not yet covered: `BNOG_Bunny_Auth` (OAuth flow, encryption), `BNOG_Admin` AJAX handlers,
@@ -81,6 +89,29 @@ End-to-end UI tests located in `tests/uilicious/`. These test the admin settings
 3. Run from UIlicious dashboard or CLI
 
 ## Manual Testing Checklist
+
+### v1.0.23 Changes
+
+Use a test site with a backup. Leave "Keep local copies" on unless a step says otherwise.
+
+- [ ] **Sync and Stop**
+  - Start a sync of a few dozen files → the Status tab shows a Stop button
+  - Click Stop → the sync stops and stays stopped after a minute
+- [ ] **Failed uploads are retried, then reported**
+  - Break the storage zone password, sync 2 or 3 files → after 3 cron runs the sync ends, and the Status tab says how many files it gave up on
+  - Restore the password and sync again → the files upload
+- [ ] **Resize and Compress Files**
+  - Run it on a library with JPEGs inside the size limits → large ones shrink, and captions and colours are unchanged
+  - Include a portrait phone photo over the limits → it is resized and still upright
+- [ ] **PNG-to-JPEG changes only the converted image**
+  - Use `logo.png` and `my-logo.png` in a post, convert only `logo.png` → both still display
+  - With WPML or Polylang media translation: convert a translated PNG → it displays in every language
+  - With Elementor, WPBakery or Beaver Builder: convert a PNG used on a page → the page still displays it and opens in the builder
+- [ ] **Regenerated thumbnails are fresh**
+  - Request a thumbnail's CDN URL until `cdn-cache: HIT`, change that size's dimensions or crop, regenerate → the same URL returns the new file
+- [ ] **Local copies off: nothing is lost** (files you can afford to lose)
+  - Upload an image over 2560px → the `-scaled` file and thumbnails are on the CDN and removed locally, the original stays. In the block editor on WordPress 7.1+ this is a known issue; use Media → Add New and check there
+  - Upload a different image with the same filename → it gets a new name, and both display
 
 ### v1.0.22 Changes
 
