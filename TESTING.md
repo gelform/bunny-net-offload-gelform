@@ -95,6 +95,11 @@ End-to-end UI tests located in `tests/uilicious/`. These test the admin settings
 
 ## Manual Testing Checklist
 
+### v1.0.25 Changes
+
+- [ ] **Old `http://` links on an https site**
+  - Add a link to an uploaded image or PDF with `http://` instead of `https://` to a post → on the page it points to the CDN and opens
+
 ### v1.0.24 Changes
 
 Use a test site with a backup.

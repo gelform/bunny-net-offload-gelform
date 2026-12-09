@@ -35,7 +35,11 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **UIlicious E2E tests**: `tests/uilicious/*.test.js` — run via UIlicious dashboard
 - **Testing guide**: See `TESTING.md` for setup, manual checklists, and CI info
 
-## Recent Changes (v1.0.12 - v1.0.24)
+## Recent Changes (v1.0.12 - v1.0.25)
+
+### v1.0.25 - Links whose scheme differs from the site's
+- `filter_content()` turned an `http://` media link on an https site into `http:https://…`: it matched the URL without its scheme and replaced only that part. The scheme is now part of the match (#37). Stored content was never changed.
+- Known issues are still those listed under v1.0.24. Also: links in content are rewritten without checking that the file is on the CDN, and a filename stored decomposed (NFD) on disk but composed (NFC) in the database counts as missing.
 
 ### v1.0.24 - Sync queue robustness, uploads without local files
 - **Missing queue job (#34):** `ensure_queue_scheduled()` on `init` restores the recurring `bnog_process_queue` event. Core drops it when cron runs while the plugin isn't loaded (unknown `every_minute` schedule), and updates don't run `activate()`. A sync left with `running` true resumes by itself.
