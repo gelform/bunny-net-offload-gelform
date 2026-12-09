@@ -181,11 +181,14 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * Images within the limits are compressed once, and only once.
+	 * Images within the limits are compressed, and a second run changes nothing.
+	 *
+	 * WebP is less stable than JPEG: at very low quality, a few images save enough
+	 * to be compressed twice before they settle.
 	 *
 	 * @dataProvider data_compressible
 	 */
-	public function test_compresses_within_limits_once( $editor, $fixture, $name, $mime ) {
+	public function test_compresses_within_limits( $editor, $fixture, $name, $mime ) {
 		$this->use_editor( $editor, $mime );
 		$file    = $this->fixture( $fixture, $name );
 		$before  = filesize( $file );
@@ -337,26 +340,17 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * Compressing within the limits keeps rotated photos upright.
+	 * Photos that need rotating are left for WordPress to rotate.
 	 *
 	 * @requires extension exif
 	 * @dataProvider data_editors
 	 */
-	public function test_compressing_keeps_photo_upright( $editor ) {
+	public function test_photo_that_needs_rotating_is_left_alone( $editor ) {
 		$this->use_editor( $editor );
 		$options = array( 'jpeg_quality' => 30 );
 
-		$file = $this->fixture( 'test-image-rotated-90ccw.jpg' ); // 1200x1800, orientation 6.
-		$this->process( $file, $options );
-		$this->assertSame( array( 1800, 1200 ), array_slice( getimagesize( $file ), 0, 2 ) );
-		$this->assert_upright( $file, 'test-image-rotated-90ccw.jpg', 270 );
-		$this->assert_untouched( $file, $options );
-
-		unlink( $file );
-		$file = $this->fixture( 'test-image-upside-down.jpg' ); // 600x450, orientation 3.
-		$this->process( $file, $options );
-		$this->assertSame( array( 600, 450 ), array_slice( getimagesize( $file ), 0, 2 ) );
-		$this->assert_upright( $file, 'test-image-upside-down.jpg', 180 );
+		$this->assert_untouched( $this->fixture( 'test-image-rotated-90ccw.jpg', 'photo.jpg' ), $options );
+		$this->assert_untouched( $this->fixture( 'test-image-upside-down.jpg', 'photo.jpg' ), $options );
 	}
 
 	/**
@@ -420,9 +414,276 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 		$file     = get_attached_file( $id );
 		$metadata = wp_get_attachment_metadata( $id );
 		$this->assertSame( array( 1800, 1200 ), array( $metadata['width'], $metadata['height'] ) );
-		$this->assertLessThan( 352727 * 0.9, filesize( $file ) );
 		$this->assert_upright( $file, 'test-image-rotated-90ccw.jpg', 270 );
 
 		wp_delete_attachment( $id, true );
+	}
+
+	/**
+	 * Raw metadata segments of a JPEG (APP1, APP2 and APP13), in file order.
+	 *
+	 * @param string $file JPEG path.
+	 * @return array
+	 */
+	private function metadata_segments( $file ) {
+		$data     = file_get_contents( $file );
+		$segments = array();
+		for ( $i = 2; "\xDA" !== $data[ $i + 1 ]; $i += $length ) {
+			$length = 2 + unpack( 'n', substr( $data, $i + 2, 2 ) )[1];
+			if ( in_array( $data[ $i + 1 ], array( "\xE1", "\xE2", "\xED" ), true ) ) {
+				$segments[] = substr( $data, $i, $length );
+			}
+		}
+		return $segments;
+	}
+
+	/**
+	 * Only the colour profile segments of a JPEG.
+	 *
+	 * @param string $file JPEG path.
+	 * @return array
+	 */
+	private function icc_segments( $file ) {
+		return array_values(
+			array_filter(
+				$this->metadata_segments( $file ),
+				function ( $segment ) {
+					return 'ICC_PROFILE' === substr( $segment, 4, 11 );
+				}
+			)
+		);
+	}
+
+	/**
+	 * Build a JPEG segment.
+	 *
+	 * @param string $marker Marker byte.
+	 * @param string $data   Segment data.
+	 * @return string
+	 */
+	private function segment( $marker, $data ) {
+		return "\xFF" . $marker . pack( 'n', strlen( $data ) + 2 ) . $data;
+	}
+
+	/**
+	 * Copy a fixture, inserting bytes straight after its start-of-image marker.
+	 *
+	 * @param string $fixture Fixture file name.
+	 * @param string $bytes   Bytes to insert.
+	 * @return string Path to the copy.
+	 */
+	private function fixture_with( $fixture, $bytes ) {
+		$file = $this->fixture( $fixture, 'image.jpg' );
+		file_put_contents( $file, substr_replace( file_get_contents( $file ), $bytes, 2, 0 ) );
+		return $file;
+	}
+
+	/**
+	 * Compression runs before WordPress reads the title, caption and so on from the file.
+	 *
+	 * @dataProvider data_editors
+	 */
+	public function test_upload_still_imports_image_metadata( $editor ) {
+		$this->use_editor( $editor );
+		$this->configure_plugin( array( 'jpeg_quality' => 10 ) );
+
+		foreach ( array( '2004-07-22-DSC_0007.jpg', 'IPTC-PhotometadataRef-Std2025.1.jpg' ) as $fixture ) {
+			$original = DIR_TESTDATA . '/images/' . $fixture;
+			$expected = wp_read_image_metadata( $original );
+			$this->assertNotEmpty( $expected['title'] );
+			$this->assertNotEmpty( $expected['credit'] . $expected['copyright'] );
+
+			$id = media_handle_sideload(
+				array(
+					'name'     => 'photo.jpg',
+					'tmp_name' => $this->fixture( $fixture ),
+				)
+			);
+			$this->assertIsInt( $id );
+
+			$file = get_attached_file( $id );
+			clearstatcache();
+			$this->assertLessThan( filesize( $original ) * 0.9, filesize( $file ), 'The upload should have been compressed.' );
+			$this->assertSame( $expected, wp_get_attachment_metadata( $id )['image_meta'] + array( 'alt' => $expected['alt'] ) );
+			$this->assertSame( $expected['title'], get_post( $id )->post_title );
+			$this->assertSame( $expected['caption'], get_post( $id )->post_content );
+			$this->assertSame( $expected['alt'], (string) get_post_meta( $id, '_wp_attachment_image_alt', true ) );
+			$this->assertSame( $this->icc_segments( $original ), $this->icc_segments( $file ) );
+
+			wp_delete_attachment( $id, true );
+		}
+	}
+
+	/**
+	 * GD drops every metadata segment, so each is copied back once, byte for byte.
+	 */
+	public function test_gd_keeps_all_metadata_segments() {
+		$this->use_editor( 'WP_Image_Editor_GD' );
+		$icc      = $this->segment( "\xE2", "ICC_PROFILE\0\x01\x02" . str_repeat( 'a', 60000 ) )
+			. $this->segment( "\xE2", "ICC_PROFILE\0\x02\x02" . str_repeat( 'b', 500 ) );
+		$file     = $this->fixture_with( 'canola.jpg', $icc );
+		$expected = $this->metadata_segments( $file );
+		$this->assertCount( 2, $expected );
+
+		$this->process( $file, array( 'jpeg_quality' => 20 ) );
+
+		$this->assertLessThan( 203156 / 2, filesize( $file ) );
+		$this->assertSame( $expected, $this->metadata_segments( $file ) );
+		$this->assertNotFalse( imagecreatefromjpeg( $file ) );
+		$this->assert_untouched( $file, array( 'jpeg_quality' => 20 ) );
+	}
+
+	/**
+	 * Files that can't be re-encoded without losing something are left alone.
+	 */
+	public function test_jpeg_that_would_lose_content_is_left_alone() {
+		$this->use_editor( 'WP_Image_Editor_GD' );
+		$options = array( 'jpeg_quality' => 5 );
+
+		// Several images in one file, such as a photo with an HDR gain map.
+		$this->assert_untouched( $this->fixture_with( 'canola.jpg', $this->segment( "\xE2", "MPF\0data" ) ), $options );
+
+		// Anything but a marker between segments (here, padding).
+		$this->assert_untouched( $this->fixture_with( 'canola.jpg', $this->segment( "\xFE", 'comment' ) . "\xFF" ), $options );
+
+		// These fixtures are tiny: a long comment, which GD drops, makes sure there are bytes to save.
+		$comment = $this->segment( "\xFE", str_repeat( 'x', 60000 ) );
+
+		// GD would convert CMYK to RGB.
+		$this->assert_untouched( $this->fixture_with( 'test-image-cmyk.jpg', $comment ), $options );
+
+		// GD saves greyscale as RGB, which the profile wouldn't fit.
+		$icc = $this->segment( "\xE2", "ICC_PROFILE\0\x01\x01grey" );
+		$this->assert_untouched( $this->fixture_with( 'test-image-grayscale.jpg', $icc . $comment ), $options );
+
+		// Data after the image, such as the video of a motion photo.
+		$file = $this->fixture( 'canola.jpg', 'image.jpg' );
+		file_put_contents( $file, 'video', FILE_APPEND );
+		$this->assert_untouched( $file, $options );
+	}
+
+	public function data_webp_metadata() {
+		return array(
+			'colour profile' => array( 'ICCP' ),
+			'EXIF'           => array( 'EXIF' ),
+			'XMP'            => array( 'XMP ' ),
+		);
+	}
+
+	/**
+	 * @dataProvider data_webp_metadata
+	 */
+	public function test_webp_with_metadata_is_left_alone( $type ) {
+		$this->use_editor( 'WP_Image_Editor_GD', 'image/webp' );
+		$file = $this->fixture( 'webp-transparent.webp' );
+		$data = file_get_contents( $file ) . $type . pack( 'V', 4 ) . 'data';
+		$data = substr_replace( $data, pack( 'V', strlen( $data ) - 8 ), 4, 4 );
+		file_put_contents( $file, $data );
+
+		$this->assert_untouched( $file, array( 'webp_quality' => 20 ) );
+	}
+
+	/**
+	 * The Media Library shows the file sizes stored in the attachment metadata.
+	 */
+	public function test_sync_updates_file_sizes_in_metadata() {
+		$this->configure_plugin( array( 'jpeg_quality' => 100 ) );
+		$id = media_handle_sideload(
+			array(
+				'name'     => 'photo.jpg',
+				'tmp_name' => $this->fixture( 'canola.jpg' ),
+			)
+		);
+		$this->assertIsInt( $id );
+		$before = wp_get_attachment_metadata( $id );
+		$this->assertNotEmpty( $before['sizes'] );
+
+		$this->configure_plugin( array( 'jpeg_quality' => 20 ) );
+		$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $id, true ) );
+
+		clearstatcache();
+		$file  = get_attached_file( $id );
+		$after = wp_get_attachment_metadata( $id );
+		$this->assertLessThan( $before['filesize'], $after['filesize'] );
+		$this->assertSame( filesize( $file ), $after['filesize'] );
+		foreach ( $after['sizes'] as $name => $size ) {
+			$this->assertLessThan( $before['sizes'][ $name ]['filesize'], $size['filesize'] );
+			$this->assertSame( filesize( dirname( $file ) . '/' . $size['file'] ), $size['filesize'] );
+		}
+
+		wp_delete_attachment( $id, true );
+	}
+
+	/**
+	 * PNG-to-JPEG conversion uses the configured quality, not the WordPress default.
+	 *
+	 * @dataProvider data_editors
+	 */
+	public function test_png_conversion_uses_jpeg_quality( $editor ) {
+		$this->use_editor( $editor );
+		$this->configure_plugin( array( 'convert_png_to_jpg' => true ) );
+		$sizes = array();
+
+		foreach ( array( 30, 95 ) as $quality ) {
+			$png = $this->dir . "/photo-$quality.png";
+			imagepng( imagecreatefromjpeg( DIR_TESTDATA . '/images/canola.jpg' ), $png );
+
+			$jpeg = $this->processor->process( $png, array( 'jpeg_quality' => $quality ) );
+			$this->assertSame( $this->dir . "/photo-$quality.jpg", $jpeg );
+			clearstatcache();
+			$sizes[ $quality ] = filesize( $jpeg );
+
+			$this->assert_untouched( $jpeg, array( 'jpeg_quality' => $quality ) );
+			unlink( $jpeg );
+		}
+
+		$this->assertLessThan( $sizes[95] / 2, $sizes[30] );
+		$this->assertSame( 82, apply_filters( 'wp_editor_set_quality', 82, 'image/jpeg', array() ), 'The quality filter must be removed.' );
+		$this->assertSame( 82, apply_filters( 'jpeg_quality', 82, 'image_resize' ), 'The quality filter must be removed.' );
+	}
+
+	/**
+	 * A fatal error skips finally blocks, so only a shutdown function can clean up.
+	 */
+	public function test_temporary_file_is_removed_after_a_fatal_error() {
+		$file   = $this->fixture( 'canola.jpg' );
+		$before = md5_file( $file );
+		$script = $this->dir . '/fatal.php';
+		file_put_contents(
+			$script,
+			'<?php
+			define( "ABSPATH", __DIR__ );
+			function wp_get_image_mime() { return "image/jpeg"; }
+			function wp_getimagesize( $file ) { return getimagesize( $file ); }
+			function wp_delete_file( $file ) { unlink( $file ); }
+			function add_filter() {}
+			class Dying_Editor {
+				public function save( $file ) {
+					file_put_contents( $file, "partial" );
+					echo file_exists( $file ) ? "written" : "";
+					str_repeat( "x", PHP_INT_MAX >> 8 ); // Runs out of memory.
+				}
+			}
+			require $argv[1];
+			$method = new ReflectionMethod( "BNOG_Image_Processor", "compress" );
+			if ( PHP_VERSION_ID < 80100 ) { $method->setAccessible( true ); }
+			$method->invoke( new BNOG_Image_Processor(), new Dying_Editor(), $argv[2], "image/jpeg" );
+			echo "survived";'
+		);
+
+		$output = shell_exec(
+			implode(
+				' ',
+				array_map(
+					'escapeshellarg',
+					array( PHP_BINARY, '-d', 'display_errors=0', '-d', 'error_reporting=0', $script, dirname( __DIR__ ) . '/includes/class-image-processor.php', $file )
+				)
+			) . ' 2>/dev/null'
+		);
+		unlink( $script );
+
+		$this->assertSame( 'written', $output );
+		$this->assertSame( array( $file ), glob( $this->dir . '/*' ) );
+		$this->assertSame( $before, md5_file( $file ) );
 	}
 }
