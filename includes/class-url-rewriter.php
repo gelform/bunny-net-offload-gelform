@@ -238,12 +238,9 @@ class BNOG_URL_Rewriter {
         $upload_dir = wp_upload_dir();
         $base_url   = $upload_dir['baseurl'];
 
-        // Create pattern that matches the base URL with or without scheme.
-        $base_url_no_scheme = preg_replace( '/^https?:/', '', $base_url );
-        $base_url_patterns  = array(
-            preg_quote( $base_url, '/' ),
-            preg_quote( $base_url_no_scheme, '/' ),
-        );
+        // Match the base URL with either scheme or none. The scheme must be part of the match:
+        // an old http:// link on an https site would otherwise become http:https://.
+        $base_pattern = '(?:https?:)?' . preg_quote( preg_replace( '/^https?:/', '', $base_url ), '/' );
 
         // Build file extension pattern.
         $config   = bunny_net_offload_gelform()->get_config();
@@ -257,20 +254,15 @@ class BNOG_URL_Rewriter {
             $extensions .= '|pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|mp3|mp4|mov|avi|wmv|flv|ogg|wav|txt|csv';
         }
 
-        // Match media URLs in content using all base URL variations.
-        foreach ( $base_url_patterns as $base_pattern ) {
-            $pattern = '/(' . $base_pattern . '\/[^\s"\'<>\)]+\.(?:' . $extensions . '))(?=["\'\s<>\)]|$)/i';
+        $pattern = '/(' . $base_pattern . '\/[^\s"\'<>\)]+\.(?:' . $extensions . '))(?=["\'\s<>\)]|$)/i';
 
-            $content = preg_replace_callback(
-                $pattern,
-                function ( $matches ) {
-                    return $this->local_url_to_cdn( $matches[1] );
-                },
-                $content
-            );
-        }
-
-        return $content;
+        return preg_replace_callback(
+            $pattern,
+            function ( $matches ) {
+                return $this->local_url_to_cdn( $matches[1] );
+            },
+            $content
+        );
     }
 
     /**

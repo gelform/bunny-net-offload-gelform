@@ -95,4 +95,42 @@ class BNOG_Test_URL_Rewriter extends BNOG_Unit_Test_Case {
 
 		$this->assertSame( $local_url, $this->rewriter->filter_attachment_url( $local_url, $attachment_id ) );
 	}
+
+	/**
+	 * Links in content are rewritten whole, whatever scheme they and the site use.
+	 *
+	 * Regression: an http:// link on an https site became http:https://….
+	 *
+	 * @dataProvider data_schemes
+	 *
+	 * @param string $site_scheme Scheme of the site.
+	 * @param string $link_scheme Scheme of the link, with colon.
+	 */
+	public function test_links_in_content_with_any_scheme( $site_scheme, $link_scheme ) {
+		$this->configure_plugin();
+		set_transient( 'bnog_cdn_available', 1 );
+		add_filter(
+			'upload_dir',
+			function ( $dir ) use ( $site_scheme ) {
+				$dir['baseurl'] = set_url_scheme( $dir['baseurl'], $site_scheme );
+				return $dir;
+			}
+		);
+
+		$this->assertSame(
+			'<a href="https://test-zone.b-cdn.net/wp-content/uploads/2015/11/photo.jpg">Photo</a>',
+			$this->rewriter->filter_content( '<a href="' . $link_scheme . '//example.org/wp-content/uploads/2015/11/photo.jpg">Photo</a>' )
+		);
+	}
+
+	public function data_schemes() {
+		return array(
+			'https site, http link'     => array( 'https', 'http:' ),
+			'https site, https link'    => array( 'https', 'https:' ),
+			'https site, no scheme'     => array( 'https', '' ),
+			'http site, http link'      => array( 'http', 'http:' ),
+			'http site, https link'     => array( 'http', 'https:' ),
+			'http site, no scheme'      => array( 'http', '' ),
+		);
+	}
 }
