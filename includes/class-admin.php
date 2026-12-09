@@ -601,7 +601,7 @@ class BNOG_Admin {
                                         <?php echo esc_html( isset( $config['webp_quality'] ) ? $config['webp_quality'] : 82 ); ?>%
                                     </span>
                                     <p class="description">
-                                        <?php esc_html_e( 'Quality for WebP conversion. WebP typically achieves similar quality at lower values than JPEG.', 'bunny-net-offload-gelform' ); ?>
+                                        <?php esc_html_e( 'Quality used when resizing or compressing WebP images. WebP typically achieves similar quality at lower values than JPEG.', 'bunny-net-offload-gelform' ); ?>
                                     </p>
                                 </td>
                             </tr>

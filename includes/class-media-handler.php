@@ -1088,7 +1088,7 @@ class BNOG_Media_Handler {
                 if ( isset( $synced_files[ $size_data['file'] ] ) ) {
                     list( $first_size, $thumb_cdn_url ) = $synced_files[ $size_data['file'] ];
 
-                    foreach ( array( 'file', 'mime-type', 'width', 'height' ) as $key ) {
+                    foreach ( array( 'file', 'mime-type', 'width', 'height', 'filesize' ) as $key ) {
                         if ( isset( $metadata['sizes'][ $first_size ][ $key ] ) ) {
                             $metadata['sizes'][ $size_name ][ $key ] = $metadata['sizes'][ $first_size ][ $key ];
                         }
@@ -1133,6 +1133,8 @@ class BNOG_Media_Handler {
                             $metadata['sizes'][ $size_name ]['width']  = $thumb_size[0];
                             $metadata['sizes'][ $size_name ]['height'] = $thumb_size[1];
                         }
+                        clearstatcache( true, $thumb_file );
+                        $metadata['sizes'][ $size_name ]['filesize'] = filesize( $thumb_file );
                         $metadata_updated = true;
                     }
                 }
@@ -1228,6 +1230,10 @@ class BNOG_Media_Handler {
         // Update dimensions.
         $metadata['width']  = $new_width;
         $metadata['height'] = $new_height;
+
+        // Shown in the Media Library (WordPress 6.0+).
+        clearstatcache( true, $file_path );
+        $metadata['filesize'] = filesize( $file_path );
 
         // Update the metadata in database.
         wp_update_attachment_metadata( $attachment_id, $metadata );
