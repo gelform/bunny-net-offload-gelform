@@ -72,29 +72,31 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 			array( 'post_mime_type' => 'image/jpeg' )
 		);
 		wp_update_attachment_metadata( $attachment_id, $this->metadata() );
+		$this->end_wait( $attachment_id );
 
 		return $attachment_id;
 	}
 
 	/**
-	 * Create an attachment record without metadata.
+	 * Create an attachment record without metadata, that the queue no longer waits for.
 	 *
 	 * @param string $file File name.
-	 * @param int    $age  Age in seconds. By default the queue no longer waits for its sizes.
 	 * @return int Attachment ID.
 	 */
-	private function create_bare_attachment( $file, $age = HOUR_IN_SECONDS ) {
-		$date = gmdate( 'Y-m-d H:i:s', time() - $age );
+	private function create_bare_attachment( $file ) {
+		$attachment_id = self::factory()->attachment->create_object( '2026/12/' . $file, 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		$this->end_wait( $attachment_id );
 
-		return self::factory()->attachment->create_object(
-			'2026/12/' . $file,
-			0,
-			array(
-				'post_mime_type' => 'image/jpeg',
-				'post_date'      => get_date_from_gmt( $date ),
-				'post_date_gmt'  => $date,
-			)
-		);
+		return $attachment_id;
+	}
+
+	/**
+	 * Let the time pass during which the queue leaves an attachment alone.
+	 *
+	 * @param int $attachment_id Attachment ID.
+	 */
+	private function end_wait( $attachment_id ) {
+		update_post_meta( $attachment_id, BNOG_Media_Handler::WAIT_META, time() - 1 );
 	}
 
 	/**
@@ -325,7 +327,12 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 		$this->assertSame( self::ALL_FILES, $this->local_files() );
 		$this->assertSame( '', get_post_meta( $attachment_id, '_bnog_synced', true ) );
 
+		// WordPress saves the new metadata after the filter, so the queue waits a moment.
 		$this->http_response_code = 200;
+		$this->run_queue( array( $attachment_id ) );
+		$this->assertSame( self::ALL_FILES, $this->local_files() );
+
+		$this->end_wait( $attachment_id );
 		$this->run_queue( array( $attachment_id ) );
 
 		$this->assertSame( array( self::ORIGINAL ), $this->local_files() );
@@ -468,68 +475,80 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 		$this->assertNotEmpty( $status['paused_reason'] );
 	}
 
-	public function data_unfinished_metadata() {
+	public function data_new_uploads() {
 		return array(
-			'no metadata yet' => array( null ),
-			'no sizes yet'    => array(
-				array(
-					'file'   => '2026/12/' . self::ORIGINAL,
-					'width'  => 640,
-					'height' => 480,
-					'sizes'  => array(),
-				),
-			),
+			'image'                      => array( 'image/jpeg', 'now' ),
+			'image imported from a blog' => array( 'image/jpeg', '2015-01-01 00:00:00' ),
+			'PDF'                        => array( 'application/pdf', 'now' ),
 		);
 	}
 
 	/**
 	 * Uploading and deleting the main file before WordPress made the sizes from it
-	 * would leave the image without any.
+	 * would leave the attachment without any. An import keeps the original date.
 	 *
-	 * @dataProvider data_unfinished_metadata
+	 * @dataProvider data_new_uploads
 	 *
-	 * @param array|null $metadata Metadata saved so far.
+	 * @param string $mime_type MIME type.
+	 * @param string $date      Attachment date.
 	 */
-	public function test_queue_waits_for_sizes_of_a_new_image( $metadata ) {
-		$new = $this->create_bare_attachment( self::ORIGINAL, 5 );
-		if ( $metadata ) {
-			wp_update_attachment_metadata( $new, $metadata );
-		}
-
-		$this->run_queue( array( $new ) );
-
-		$this->assertEmpty( $this->http_requests );
-		$this->assertContains( self::ORIGINAL, $this->local_files() );
-		$this->assertContains( $new, get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
-		$this->assertSame(
+	public function test_queue_waits_for_sizes_of_a_new_upload( $mime_type, $date ) {
+		$this->configure_plugin(
 			array(
-				'running' => true,
-				'errors'  => 0,
-			),
-			get_option( 'bnog_sync_status' )
-		);
-
-		// The sizes are done: the next run syncs it and ends the sync.
-		wp_update_attachment_metadata(
-			$new,
-			array(
-				'file'   => '2026/12/' . self::ORIGINAL,
-				'width'  => 640,
-				'height' => 480,
-				'sizes'  => array(
-					'thumbnail' => array( 'file' => self::THUMB ),
-					'medium'    => array( 'file' => self::MEDIUM ),
-				),
+				'keep_local_files' => false,
+				'sync_all_files'   => true,
 			)
 		);
+		$date = gmdate( 'Y-m-d H:i:s', strtotime( $date ) );
+		$new  = self::factory()->attachment->create_object(
+			'2026/12/' . self::ORIGINAL,
+			0,
+			array(
+				'post_mime_type' => $mime_type,
+				'post_date'      => $date,
+				'post_date_gmt'  => $date,
+			)
+		);
+		$metadata = array(
+			'file'   => '2026/12/' . self::ORIGINAL,
+			'width'  => 640,
+			'height' => 480,
+			'sizes'  => array(),
+		);
+
+		// WordPress saves the metadata before making the first size, and after each one.
+		foreach ( array( null, array(), array( 'medium' => array( 'file' => self::MEDIUM ) ) ) as $sizes ) {
+			if ( null !== $sizes ) {
+				$metadata['sizes'] = $sizes;
+				wp_update_attachment_metadata( $new, $metadata );
+			}
+
+			$this->run_queue( array( $new ) );
+
+			$this->assertEmpty( $this->http_requests );
+			$this->assertContains( self::ORIGINAL, $this->local_files() );
+			$this->assertContains( $new, get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+			$this->assertSame(
+				array(
+					'running' => true,
+					'errors'  => 0,
+				),
+				get_option( 'bnog_sync_status' )
+			);
+		}
+
+		// The sizes are done: they are uploaded, and the next run ends the sync.
+		$metadata['sizes']['thumbnail'] = array( 'file' => self::THUMB );
+		wp_update_attachment_metadata( $new, apply_filters( 'wp_generate_attachment_metadata', $metadata, $new, 'create' ) );
 		$this->handler()->process_queue();
 
 		$this->assertCount( 3, $this->requested_urls( 'PUT' ) );
+		$this->assertSame( array( self::MAIN ), $this->local_files() );
 		$this->assertFalse( get_option( 'bnog_sync_status' )['running'] );
 	}
 
-	public function test_queue_syncs_image_without_metadata_once_no_longer_new() {
-		$old = $this->create_bare_attachment( self::ORIGINAL, BNOG_Media_Handler::NEW_IMAGE_WAIT + 5 );
+	public function test_queue_syncs_image_without_metadata_once_wait_is_over() {
+		$old = $this->create_bare_attachment( self::ORIGINAL );
 
 		$this->run_queue( array( $old ) );
 

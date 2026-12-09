@@ -42,11 +42,26 @@ class BNOG_Media_Handler {
     const MAX_ATTEMPTS = 3;
 
     /**
-     * How long the queue waits for WordPress to finish a new image's sizes, in seconds.
+     * How long to wait for WordPress, or the browser, to finish a new upload's sizes, in seconds.
      *
      * @var int
      */
     const NEW_IMAGE_WAIT = 600;
+
+    /**
+     * Post meta: timestamp until which the sync leaves an attachment alone, because files
+     * may still be made from its main file.
+     *
+     * @var string
+     */
+    const WAIT_META = '_bnog_wait_until';
+
+    /**
+     * Attachments created in this request whose sizes will be made and sent by the browser.
+     *
+     * @var array Attachment IDs as keys.
+     */
+    private $browser_uploads = array();
 
     /**
      * Regex: a path separator in a stored reference, also JSON-escaped (\/) or URL-encoded (%2F).
@@ -75,6 +90,10 @@ class BNOG_Media_Handler {
 
         // Hook into attachment creation.
         add_action( 'add_attachment', array( $this, 'process_attachment' ), 10, 1 );
+
+        // Recognise uploads processed in the browser (WP 7.1+), and finish abandoned ones.
+        add_action( 'rest_after_insert_attachment', array( $this, 'detect_browser_upload' ), 10, 3 );
+        add_action( 'bnog_finish_browser_upload', array( $this, 'finish_browser_upload' ) );
 
         // Process intermediate sizes.
         add_filter( 'wp_generate_attachment_metadata', array( $this, 'process_thumbnails' ), 10, 3 );
@@ -352,6 +371,10 @@ class BNOG_Media_Handler {
             return;
         }
 
+        // Whatever its type or date: a sync running now must not delete the main file
+        // before WordPress is done with it. process_thumbnails() ends the wait.
+        update_post_meta( $attachment_id, self::WAIT_META, time() + self::NEW_IMAGE_WAIT );
+
         // Get attachment file path.
         $file_path = get_attached_file( $attachment_id );
 
@@ -374,6 +397,44 @@ class BNOG_Media_Handler {
     }
 
     /**
+     * Remember that the browser will make the sizes of a new upload.
+     *
+     * WP 7.1+ then runs the wp_generate_attachment_metadata filter twice: right after
+     * this action, without sizes, and from the finalize endpoint once the browser has
+     * sent them. In between, a -scaled file can replace the main file, which then
+     * becomes the full-size original.
+     *
+     * @param WP_Post         $attachment Attachment.
+     * @param WP_REST_Request $request    Request.
+     * @param bool            $creating   Whether the attachment is new.
+     */
+    public function detect_browser_upload( $attachment, $request, $creating ) {
+        // The endpoint only accepts sizes for images and PDFs.
+        if ( $creating && false === $request['generate_sub_sizes'] && preg_match( '#^(image/|application/pdf$)#', $attachment->post_mime_type ) ) {
+            $this->browser_uploads[ $attachment->ID ] = true;
+        }
+    }
+
+    /**
+     * Offload a browser upload that was never finalized, e.g. because the tab was closed (cron job).
+     *
+     * @param int $attachment_id Attachment ID.
+     */
+    public function finish_browser_upload( $attachment_id ) {
+        if ( ! bunny_net_offload_gelform()->is_configured() || 'attachment' !== get_post_type( $attachment_id ) ) {
+            return;
+        }
+
+        // Finalized before, or just now.
+        if ( get_post_meta( $attachment_id, '_bnog_synced', true ) || $this->is_awaiting_sizes( $attachment_id ) ) {
+            return;
+        }
+
+        // If this fails, the attachment stays unsynced for the next sync.
+        $this->sync_attachment( $attachment_id );
+    }
+
+    /**
      * Process thumbnails after they're generated.
      *
      * @param array  $metadata      Attachment metadata.
@@ -388,101 +449,232 @@ class BNOG_Media_Handler {
             return $metadata;
         }
 
+        // WordPress is done with the files, but saves this metadata only after the filter.
+        // Until then, a sync would miss the new sizes. A successful upload ends the wait.
+        update_post_meta( $attachment_id, self::WAIT_META, time() + MINUTE_IN_SECONDS );
+
         // Get the main file path.
         $main_file = get_attached_file( $attachment_id );
 
-        if ( ! $main_file || ! file_exists( $main_file ) ) {
+        if ( ! $main_file ) {
             return $metadata;
         }
 
-        // Check if this is an image or if sync_all_files is enabled.
-        $is_image = bunny_net_offload_gelform()->image_processor->is_processable_image( $main_file );
-        $config   = bunny_net_offload_gelform()->get_config();
-        $sync_all = ! empty( $config['sync_all_files'] );
+        // Skip non-images if sync_all_files is not enabled. A main file that is already
+        // gone was offloaded before, so its new sizes must follow.
+        if ( file_exists( $main_file )
+            && ! bunny_net_offload_gelform()->image_processor->is_processable_image( $main_file )
+            && ! bunny_net_offload_gelform()->get_config( 'sync_all_files' )
+        ) {
+            return $metadata;
+        }
 
-        // Skip non-images if sync_all_files is not enabled.
-        if ( ! $is_image && ! $sync_all ) {
+        // The sizes are still to come, with the finalize request.
+        if ( 'create' === $context && isset( $this->browser_uploads[ $attachment_id ] ) ) {
+            $wait_until = time() + self::NEW_IMAGE_WAIT;
+            update_post_meta( $attachment_id, self::WAIT_META, $wait_until );
+            wp_schedule_single_event( $wait_until, 'bnog_finish_browser_upload', array( $attachment_id ) );
             return $metadata;
         }
 
         // Regenerating an attachment that is already on the CDN (thumbnail regeneration,
         // in-place file replacement) overwrites objects at the same remote paths, so the
         // edge cache must be purged afterwards. Not for 'update': it normally just adds
-        // missing sizes, and WP 7.1+ fires it right after 'create' for uploads processed
-        // in the browser. Known gap: wp_update_image_subsizes() rebuilds every size when
-        // the stored metadata was empty, but has already saved the new metadata by the
-        // time this filter runs, so that case can't be told apart here.
+        // missing sizes, and WP 7.1+ fires it for new uploads processed in the browser.
+        // Known gap: wp_update_image_subsizes() rebuilds every size when the stored
+        // metadata was empty, but has already saved the new metadata by the time this
+        // filter runs, so that case can't be told apart here.
         //
         // _bnog_synced alone isn't enough: it stays unset when the main file failed to
         // upload but some sizes succeeded, so also look for _bnog_cdn_url(_{size}).
-        $cdn_meta    = preg_grep( '/^_bnog_(synced$|cdn_url)/', array_keys( (array) get_post_meta( $attachment_id ) ) );
-        $needs_purge = 'update' !== $context && ! empty( $cdn_meta );
-        $uploaded    = false;
-        $keep_local_files = ! empty( $config['keep_local_files'] );
+        $cdn_meta = preg_grep( '/^_bnog_(synced$|cdn_url)/', array_keys( (array) get_post_meta( $attachment_id ) ) );
+
+        $this->upload_attachment_files( $attachment_id, $metadata, 'update' !== $context && ! empty( $cdn_meta ) );
+
+        return $metadata;
+    }
+
+    /**
+     * Upload an attachment's main file and sizes as they are, and delete them locally if so configured.
+     *
+     * The main file may be on the CDN already, with its local copy removed. Sizes made
+     * since then are still uploaded.
+     *
+     * @param int   $attachment_id Attachment ID.
+     * @param array $metadata      Attachment metadata.
+     * @param bool  $purge         Whether to purge the edge cache after uploading.
+     * @return bool|string|WP_Error True on success, 'skipped' if there are no local files, WP_Error on failure.
+     */
+    private function upload_attachment_files( $attachment_id, $metadata, $purge ) {
+        $storage          = bunny_net_offload_gelform()->storage;
+        $keep_local_files = (bool) bunny_net_offload_gelform()->get_config( 'keep_local_files' );
+        $main_file        = get_attached_file( $attachment_id );
+        $has_main_file    = file_exists( $main_file );
+        $cdn_url          = get_post_meta( $attachment_id, '_bnog_cdn_url', true );
         $uploaded_files   = array();
-        $upload_failed    = false;
+        $upload_error     = null;
 
-        // Upload main file.
-        $remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $main_file );
-        $cdn_url     = bunny_net_offload_gelform()->storage->upload( $main_file, $remote_path );
-
-        if ( ! is_wp_error( $cdn_url ) ) {
-            $uploaded = true;
-            update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
-            $uploaded_files[] = $main_file;
-        } else {
-            $upload_failed = true;
-            bunny_net_offload_gelform()->log( 'Failed to upload main file: ' . $cdn_url->get_error_message(), 'error' );
+        if ( ! $has_main_file && ! $cdn_url ) {
+            return 'skipped';
         }
 
-        // Upload thumbnails (only for images).
-        if ( $is_image && ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
+        // Upload main file.
+        if ( $has_main_file ) {
+            $cdn_url = $storage->upload( $main_file, $storage->path_to_remote_path( $main_file ) );
+
+            if ( ! is_wp_error( $cdn_url ) ) {
+                update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
+                $uploaded_files[] = $main_file;
+            } else {
+                $upload_error = $cdn_url;
+                bunny_net_offload_gelform()->log( 'Failed to upload main file: ' . $cdn_url->get_error_message(), 'error' );
+            }
+        }
+
+        // Upload thumbnails, whatever the type of the main file: PDFs have previews.
+        if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
             $upload_dir = dirname( $main_file );
 
             foreach ( $metadata['sizes'] as $size_name => $size_data ) {
+                // Plugins can add sizes without a file to types WordPress makes none for, such as SVG.
+                if ( empty( $size_data['file'] ) ) {
+                    continue;
+                }
+
                 $thumb_file = $upload_dir . '/' . $size_data['file'];
 
                 if ( ! file_exists( $thumb_file ) ) {
                     continue;
                 }
 
-                $thumb_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $thumb_file );
-                $thumb_cdn_url     = bunny_net_offload_gelform()->storage->upload( $thumb_file, $thumb_remote_path );
+                $thumb_cdn_url = $storage->upload( $thumb_file, $storage->path_to_remote_path( $thumb_file ) );
 
                 if ( ! is_wp_error( $thumb_cdn_url ) ) {
-                    $uploaded = true;
                     update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
                     $uploaded_files[] = $thumb_file;
-                } else {
-                    $upload_failed = true;
+                } elseif ( ! $upload_error ) {
+                    $upload_error = $thumb_cdn_url;
                 }
             }
         }
 
         // Purge even if some uploads failed: the others were still overwritten.
-        if ( $needs_purge && $uploaded ) {
+        if ( $purge && $uploaded_files ) {
             $this->purge_attachment_cache( $main_file, $metadata );
         }
 
         // The main file is not on the CDN, or local files are going to be deleted but
         // not all of them are on the CDN: keep them all and leave the attachment
-        // unsynced, so the next sync uploads it again. sync_attachment() needs the
-        // main file to do that.
-        if ( is_wp_error( $cdn_url ) || ( $upload_failed && ! $keep_local_files ) ) {
+        // unsynced, so the next sync uploads it again.
+        if ( is_wp_error( $cdn_url ) || ( $upload_error && ! $keep_local_files ) ) {
             delete_post_meta( $attachment_id, '_bnog_synced' );
-            return $metadata;
+            return $upload_error;
         }
 
-        update_post_meta( $attachment_id, '_bnog_synced', true );
+        $this->mark_synced( $attachment_id );
 
         // Optionally delete local files.
         if ( ! $keep_local_files ) {
             foreach ( $uploaded_files as $uploaded_file ) {
                 wp_delete_file( $uploaded_file );
             }
+
+            if ( $has_main_file ) {
+                $this->sync_attachments_sharing_deleted_file( $attachment_id );
+            }
         }
 
-        return $metadata;
+        return $uploaded_files ? true : 'skipped';
+    }
+
+    /**
+     * Record that an attachment is on the CDN.
+     *
+     * @param int $attachment_id Attachment ID.
+     */
+    private function mark_synced( $attachment_id ) {
+        update_post_meta( $attachment_id, '_bnog_synced', true );
+        delete_post_meta( $attachment_id, '_bnog_sync_skipped' );
+        delete_post_meta( $attachment_id, self::WAIT_META );
+    }
+
+    /**
+     * Get the other attachments with the same main file.
+     *
+     * Media translation plugins create one attachment per language, all pointing at the
+     * same files.
+     *
+     * @param int $attachment_id Attachment ID.
+     * @return int[] Attachment IDs.
+     */
+    private function get_attachments_sharing_file( $attachment_id ) {
+        global $wpdb;
+
+        $file = get_post_meta( $attachment_id, '_wp_attached_file', true );
+
+        if ( ! $file ) {
+            return array();
+        }
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT pm.post_id, pm.meta_value FROM {$wpdb->postmeta} pm
+                INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'attachment'
+                WHERE pm.meta_key = '_wp_attached_file' AND pm.meta_value = %s AND pm.post_id <> %d",
+                $file,
+                $attachment_id
+            )
+        );
+
+        $shared_ids = array();
+
+        foreach ( $rows as $row ) {
+            // Compare again in PHP: the database collation ignores case and accents.
+            if ( $row->meta_value === $file ) {
+                $shared_ids[] = (int) $row->post_id;
+            }
+        }
+
+        return $shared_ids;
+    }
+
+    /**
+     * After deleting an attachment's local main file, sync the others that used it.
+     *
+     * They take over its CDN URLs, see sync_attachment().
+     *
+     * @param int $attachment_id Attachment whose main file was deleted.
+     */
+    private function sync_attachments_sharing_deleted_file( $attachment_id ) {
+        // Translation plugins can prevent the deletion of a shared file. Then the others
+        // are synced like any attachment.
+        if ( file_exists( get_attached_file( $attachment_id ) ) ) {
+            return;
+        }
+
+        foreach ( $this->get_attachments_sharing_file( $attachment_id ) as $shared_id ) {
+            $this->sync_attachment( $shared_id );
+        }
+    }
+
+    /**
+     * Copy the CDN URLs of another attachment with the same main file, if one has them.
+     *
+     * @param int $attachment_id Attachment without local main file or CDN URL.
+     */
+    private function copy_shared_cdn_urls( $attachment_id ) {
+        foreach ( $this->get_attachments_sharing_file( $attachment_id ) as $shared_id ) {
+            if ( ! get_post_meta( $shared_id, '_bnog_cdn_url', true ) ) {
+                continue;
+            }
+
+            foreach ( preg_grep( '/^_bnog_cdn_url/', array_keys( get_post_meta( $shared_id ) ) ) as $meta_key ) {
+                update_post_meta( $attachment_id, $meta_key, wp_slash( get_post_meta( $shared_id, $meta_key, true ) ) );
+            }
+
+            return;
+        }
     }
 
     /**
@@ -501,6 +693,12 @@ class BNOG_Media_Handler {
         $main_file = get_attached_file( $attachment_id );
 
         if ( ! $main_file ) {
+            return;
+        }
+
+        // The CDN may hold the only copy of files another attachment still uses. They
+        // are deleted with the last one.
+        if ( $this->get_attachments_sharing_file( $attachment_id ) ) {
             return;
         }
 
@@ -623,37 +821,16 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Whether WordPress may still be creating a new image's sizes.
+     * Whether files may still be made from an attachment's main file.
      *
      * Attachments are queued as soon as they're added. Syncing one now could delete
-     * the main file before its sizes are made from it. WordPress saves the metadata
-     * before the first size and again after each one, so missing sizes count too.
+     * the main file before its sizes are made from it.
      *
      * @param int $attachment_id Attachment ID.
      * @return bool
      */
     private function is_awaiting_sizes( $attachment_id ) {
-        if ( ! wp_attachment_is_image( $attachment_id ) ) {
-            return false;
-        }
-
-        // Some images never get metadata or all sizes: only wait while they're new.
-        if ( abs( time() - (int) get_post_time( 'U', true, $attachment_id ) ) >= self::NEW_IMAGE_WAIT ) {
-            return false;
-        }
-
-        $metadata = wp_get_attachment_metadata( $attachment_id );
-        if ( empty( $metadata ) ) {
-            return true;
-        }
-
-        if ( empty( $metadata['width'] ) || empty( $metadata['height'] ) ) {
-            return false;
-        }
-
-        require_once ABSPATH . 'wp-admin/includes/image.php';
-
-        return ! empty( wp_get_missing_image_subsizes( $attachment_id ) );
+        return time() < (int) get_post_meta( $attachment_id, self::WAIT_META, true );
     }
 
     /**
@@ -978,6 +1155,8 @@ class BNOG_Media_Handler {
             }
         }
 
+        $this->sync_attachments_sharing_deleted_file( $attachment_id );
+
         bunny_net_offload_gelform()->log(
             sprintf( 'Deleted local files for attachment %d after CDN verification.', $attachment_id ),
             'info'
@@ -997,9 +1176,14 @@ class BNOG_Media_Handler {
         $main_file = get_attached_file( $attachment_id );
 
         if ( ! $main_file || ! file_exists( $main_file ) ) {
-            // Already on the CDN with its local copy removed: nothing to do, and not a missing file.
-            if ( get_post_meta( $attachment_id, '_bnog_synced', true ) && get_post_meta( $attachment_id, '_bnog_cdn_url', true ) ) {
-                return 'skipped';
+            if ( $main_file && ! get_post_meta( $attachment_id, '_bnog_cdn_url', true ) ) {
+                $this->copy_shared_cdn_urls( $attachment_id );
+            }
+
+            // Already on the CDN with its local copy removed: not a missing file. At most
+            // some sizes are left to upload.
+            if ( $main_file && get_post_meta( $attachment_id, '_bnog_cdn_url', true ) ) {
+                return $this->upload_attachment_files( $attachment_id, wp_get_attachment_metadata( $attachment_id ), true );
             }
 
             // Mark as synced anyway so it doesn't keep showing as "waiting to sync".
@@ -1171,7 +1355,7 @@ class BNOG_Media_Handler {
             return $upload_error;
         }
 
-        update_post_meta( $attachment_id, '_bnog_synced', true );
+        $this->mark_synced( $attachment_id );
 
         // Delete local files if keep_local_files is disabled.
         if ( ! $keep_local_files ) {
@@ -1189,6 +1373,8 @@ class BNOG_Media_Handler {
                     wp_delete_file( $thumb_file );
                 }
             }
+
+            $this->sync_attachments_sharing_deleted_file( $attachment_id );
 
             bunny_net_offload_gelform()->log(
                 sprintf( 'Deleted local files for attachment %d after CDN sync.', $attachment_id ),
