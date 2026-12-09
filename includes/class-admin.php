@@ -759,7 +759,7 @@ class BNOG_Admin {
                                         <?php esc_html_e( 'Resize and Compress Files', 'bunny-net-offload-gelform' ); ?>
                                     </button>
                                     <span class="spinner"></span>
-                                    <span class="bnog-status-message"></span>
+                                    <span class="bnog-status-message" role="status"></span>
                                 <?php endif; ?>
                                 <p class="description">
                                     <?php esc_html_e( 'Resize and compress existing image files on the server using the above settings. Files will also be re-synced to CDN.', 'bunny-net-offload-gelform' ); ?>
@@ -1112,9 +1112,8 @@ class BNOG_Admin {
             );
         }
 
-        // Clear the synced flag for attachments in batches to avoid query size limits.
-        // The sync processor will clear the flag as it processes each item.
-        // Note: We don't delete _bnog_synced here anymore - the queue processor handles re-syncing.
+        // _bnog_synced is deliberately kept: sync_attachment() uses it to decide whether
+        // to purge the CDN, and to recognise images that exist only on the CDN.
 
         // Store sync status with resize option enabled.
         update_option(
@@ -1148,7 +1147,7 @@ class BNOG_Admin {
                         'bunny-net-offload-gelform'
                     ),
                     count( $attachments )
-                ) . $skipped_message,
+                ) . $skipped_message . ' ' . __( 'The page will refresh.', 'bunny-net-offload-gelform' ),
                 'total'   => count( $attachments ),
                 'skipped' => $skipped,
             )
@@ -1159,13 +1158,15 @@ class BNOG_Admin {
      * Keep only the attachments whose main file exists on this server.
      *
      * Loads post meta in chunks to avoid one query per attachment, and drops
-     * each chunk from the cache again so large libraries don't exhaust memory.
+     * each chunk from memory again so large libraries don't exhaust it. A persistent
+     * object cache is left alone: deleting there would evict entries the site is using.
      *
      * @param int[] $attachment_ids Attachment IDs.
      * @return int[] IDs of attachments with a local main file.
      */
     private function filter_attachments_with_local_file( $attachment_ids ) {
         $with_local_file = array();
+        $free_memory     = ! wp_using_ext_object_cache();
 
         foreach ( array_chunk( $attachment_ids, 500 ) as $chunk ) {
             update_meta_cache( 'post', $chunk );
@@ -1177,7 +1178,9 @@ class BNOG_Admin {
                     $with_local_file[] = $attachment_id;
                 }
 
-                wp_cache_delete( $attachment_id, 'post_meta' );
+                if ( $free_memory ) {
+                    wp_cache_delete( $attachment_id, 'post_meta' );
+                }
             }
         }
 

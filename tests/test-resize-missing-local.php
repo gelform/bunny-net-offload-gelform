@@ -106,10 +106,15 @@ class BNOG_Test_Resize_Missing_Local extends BNOG_Unit_Test_Case {
 		$this->create_image( 'resize-cdn-1.jpg', false );
 		$this->create_image( 'resize-cdn-2.jpg', false );
 
+		// Creating the attachments queued them already; start clean so only the click counts.
+		delete_option( 'bnog_upload_queue' );
+		wp_clear_scheduled_hook( 'bnog_process_queue' );
+
 		$response = $this->click_resize();
 
 		$this->assertTrue( $response['success'] );
 		$this->assertEqualsCanonicalizing( array( $local, $unsynced ), get_option( 'bnog_upload_queue' ) );
+		$this->assertNotFalse( wp_next_scheduled( 'bnog_process_queue' ) );
 		$this->assertSame( 2, get_option( 'bnog_sync_status' )['total'] );
 		$this->assertSame( 2, $response['data']['total'] );
 		$this->assertSame( 2, $response['data']['skipped'] );
