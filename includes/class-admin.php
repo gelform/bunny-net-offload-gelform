@@ -422,18 +422,18 @@ class BNOG_Admin {
 
                     <h3><?php esc_html_e( 'Sync', 'bunny-net-offload-gelform' ); ?></h3>
 
-                    <?php if ( ! $sync_running && ! empty( $sync_status['paused_reason'] ) ) : ?>
+                    <?php if ( ! $sync_running && $unsynced_count > 0 && ! empty( $sync_status['paused_reason'] ) ) : ?>
                         <div class="notice notice-error inline"><p><?php echo esc_html( $sync_status['paused_reason'] ); ?></p></div>
                     <?php endif; ?>
-                    <?php if ( ! $sync_running && ! empty( $sync_status['gave_up'] ) ) : ?>
+                    <?php if ( ! $sync_running && $unsynced_count > 0 && ! empty( $sync_status['gave_up'] ) ) : ?>
                         <div class="notice notice-warning inline"><p>
                             <?php
                             echo esc_html(
                                 sprintf(
                                     /* translators: %s: number of files */
                                     _n(
-                                        'The last sync gave up on %s file after repeated upload errors. Start a new sync to try again.',
-                                        'The last sync gave up on %s files after repeated upload errors. Start a new sync to try again.',
+                                        'The last sync gave up on %s file after repeated errors. It may be too large for your server\'s PHP memory or time limit, or the upload may have failed. Start a new sync to try again.',
+                                        'The last sync gave up on %s files after repeated errors. They may be too large for your server\'s PHP memory or time limit, or the upload may have failed. Start a new sync to try again.',
                                         (int) $sync_status['gave_up'],
                                         'bunny-net-offload-gelform'
                                     ),
@@ -671,9 +671,8 @@ class BNOG_Admin {
                                     <?php if ( empty( $config['keep_local_files'] ) ) : ?>
                                         <?php
                                         // Check if delete local files operation is running.
-                                        $delete_status  = get_option( 'bnog_delete_local_status', array() );
                                         $delete_queue   = get_option( 'bnog_delete_local_queue', array() );
-                                        $delete_running = ! empty( $delete_status['running'] ) && ! empty( $delete_queue );
+                                        $delete_running = bunny_net_offload_gelform()->media_handler->is_deleting_local_files();
                                         ?>
                                         <div class="bnog-delete-local-section" style="margin-top: 10px;">
                                             <?php if ( $delete_running ) : ?>
@@ -698,7 +697,7 @@ class BNOG_Admin {
                                                     <?php esc_html_e( 'Delete Local Files', 'bunny-net-offload-gelform' ); ?>
                                                 </button>
                                                 <span class="spinner" style="float: none;"></span>
-                                                <span class="bnog-delete-local-status"></span>
+                                                <span class="bnog-delete-local-status bnog-status-message" role="status"></span>
                                                 <p class="description" style="margin-top: 5px;">
                                                     <?php esc_html_e( 'Delete local copies of files that are already on the CDN. Files will be verified on CDN before deletion. Full-size originals of images that WordPress scaled down are not uploaded and always stay on your server.', 'bunny-net-offload-gelform' ); ?>
                                                 </p>
@@ -1003,9 +1002,7 @@ class BNOG_Admin {
         }
 
         // Check if delete operation is already running.
-        $delete_status = get_option( 'bnog_delete_local_status', array() );
-        $delete_queue  = get_option( 'bnog_delete_local_queue', array() );
-        if ( ! empty( $delete_status['running'] ) && ! empty( $delete_queue ) ) {
+        if ( bunny_net_offload_gelform()->media_handler->is_deleting_local_files() ) {
             wp_send_json_error( array( 'message' => __( 'A delete operation is already in progress. Please wait for it to complete.', 'bunny-net-offload-gelform' ) ) );
         }
 
@@ -1021,12 +1018,12 @@ class BNOG_Admin {
         );
 
         // Convert to integers.
-        $attachments = array_map( 'intval', $attachments );
+        $attachments = $this->filter_attachments_with_local_file( array_map( 'intval', $attachments ) );
 
         if ( empty( $attachments ) ) {
             wp_send_json_success(
                 array(
-                    'message' => __( 'No synced files found to process.', 'bunny-net-offload-gelform' ),
+                    'message' => __( 'There is nothing to delete: no local copies of synced files were found.', 'bunny-net-offload-gelform' ),
                     'total'   => 0,
                 )
             );
@@ -1058,9 +1055,14 @@ class BNOG_Admin {
             array(
                 'message' => sprintf(
                     /* translators: %d: number of files */
-                    __( 'Processing %d files. Local copies will be deleted after verifying they exist on CDN.', 'bunny-net-offload-gelform' ),
+                    _n(
+                        'Processing %d file. Local copies will be deleted after verifying they exist on CDN.',
+                        'Processing %d files. Local copies will be deleted after verifying they exist on CDN.',
+                        count( $attachments ),
+                        'bunny-net-offload-gelform'
+                    ),
                     count( $attachments )
-                ),
+                ) . ' ' . __( 'The page will refresh.', 'bunny-net-offload-gelform' ),
                 'total'   => count( $attachments ),
             )
         );
@@ -1149,6 +1151,7 @@ class BNOG_Admin {
                 'errors'             => 0,
                 'running'            => true,
                 'started'            => time(),
+                'sync_id'            => wp_generate_uuid4(),
                 'resize_before_sync' => true,
             )
         );
