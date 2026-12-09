@@ -1088,7 +1088,7 @@ class BNOG_Media_Handler {
                 if ( isset( $synced_files[ $size_data['file'] ] ) ) {
                     list( $first_size, $thumb_cdn_url ) = $synced_files[ $size_data['file'] ];
 
-                    foreach ( array( 'file', 'mime-type', 'width', 'height' ) as $key ) {
+                    foreach ( array( 'file', 'mime-type', 'width', 'height', 'filesize' ) as $key ) {
                         if ( isset( $metadata['sizes'][ $first_size ][ $key ] ) ) {
                             $metadata['sizes'][ $size_name ][ $key ] = $metadata['sizes'][ $first_size ][ $key ];
                         }
