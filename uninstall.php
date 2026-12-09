@@ -27,6 +27,7 @@ delete_option( 'bnog_api_key' );
 delete_option( 'bnog_config' );
 delete_option( 'bnog_sync_status' );
 delete_option( 'bnog_upload_queue' );
+delete_option( 'bnog_queue_lock' );
 delete_option( 'bnog_delete_local_status' );
 delete_option( 'bnog_delete_local_queue' );
 

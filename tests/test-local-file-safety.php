@@ -635,6 +635,8 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 	}
 
 	public function test_status_tab_shows_paused_reason_and_files_given_up_on() {
+		$this->create_attachment(); // Waiting to sync.
+
 		$html = $this->render_settings(
 			array(
 				'running'       => false,

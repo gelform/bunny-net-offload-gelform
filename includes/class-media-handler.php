@@ -49,6 +49,21 @@ class BNOG_Media_Handler {
     const NEW_IMAGE_WAIT = 600;
 
     /**
+     * Option holding the expiry time of the lock that keeps queue runs from overlapping.
+     *
+     * @var string
+     */
+    const LOCK_OPTION = 'bnog_queue_lock';
+
+    /**
+     * How long the lock lasts unless renewed, in seconds. It is renewed before each file,
+     * and uploading one takes at most about 4 minutes: 4 tries of 60 seconds.
+     *
+     * @var int
+     */
+    const LOCK_TIME = 300;
+
+    /**
      * Regex: a path separator in a stored reference, also JSON-escaped (\/) or URL-encoded (%2F).
      *
      * @var string
@@ -61,6 +76,13 @@ class BNOG_Media_Handler {
      * @var string
      */
     const REFERENCE_HYPHEN = '(?:-|\\\\u002[Dd])';
+
+    /**
+     * Value of the queue lock held by this request, or an empty string.
+     *
+     * @var string
+     */
+    private $queue_lock = '';
 
     /**
      * Constructor.
@@ -597,6 +619,113 @@ class BNOG_Media_Handler {
     }
 
     /**
+     * Move attachment to the end of the upload queue, in one write so it can't get lost.
+     *
+     * @param int $attachment_id Attachment ID.
+     * @return bool False if it is no longer queued, e.g. after a Stop.
+     */
+    private function move_to_end_of_queue( $attachment_id ) {
+        $queue = $this->get_fresh_option( self::QUEUE_OPTION );
+        $rest  = array_diff( $queue, array( $attachment_id ) );
+
+        if ( count( $rest ) === count( $queue ) ) {
+            return false;
+        }
+
+        $rest[] = $attachment_id;
+        update_option( self::QUEUE_OPTION, array_values( $rest ), false );
+
+        return true;
+    }
+
+    /**
+     * Take the queue lock, unless another run holds it.
+     *
+     * Uses the options table directly: only the database can tell which of two
+     * simultaneous requests was first.
+     *
+     * @return bool
+     */
+    private function acquire_queue_lock() {
+        global $wpdb;
+
+        $lock = $this->get_new_lock_value();
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $inserted = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", self::LOCK_OPTION, $lock ) );
+
+        if ( $inserted ) {
+            $this->queue_lock = $lock;
+            return true;
+        }
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $current = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::LOCK_OPTION ) );
+
+        // An expired lock was left behind by a run that was killed.
+        return null !== $current && (float) $current < microtime( true ) && $this->replace_queue_lock( $current );
+    }
+
+    /**
+     * Replace a lock with a new one, unless another run did so first.
+     *
+     * @param string $old_lock Current lock value: this request's own, or an expired one.
+     * @return bool
+     */
+    private function replace_queue_lock( $old_lock ) {
+        global $wpdb;
+
+        $lock = $this->get_new_lock_value();
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $replaced = $wpdb->update(
+            $wpdb->options,
+            array( 'option_value' => $lock ),
+            array(
+                'option_name'  => self::LOCK_OPTION,
+                'option_value' => $old_lock,
+            )
+        );
+
+        if ( ! $replaced ) {
+            return false;
+        }
+
+        $this->queue_lock = $lock;
+        return true;
+    }
+
+    /**
+     * Release the queue lock if this request still holds it.
+     */
+    private function release_queue_lock() {
+        global $wpdb;
+
+        if ( '' === $this->queue_lock ) {
+            return;
+        }
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $wpdb->delete(
+            $wpdb->options,
+            array(
+                'option_name'  => self::LOCK_OPTION,
+                'option_value' => $this->queue_lock,
+            )
+        );
+        $this->queue_lock = '';
+    }
+
+    /**
+     * Get a lock value: its expiry time, in microseconds so that it also identifies its owner.
+     *
+     * @return string
+     */
+    private function get_new_lock_value() {
+        return sprintf( '%.6F', microtime( true ) + self::LOCK_TIME );
+    }
+
+    /**
      * Read the queue or sync status from the database, not from this request's cache.
      *
      * get_option() keeps the value it first read, so a long cron run would miss a Stop
@@ -691,8 +820,38 @@ class BNOG_Media_Handler {
             return;
         }
 
-        $batches_run = 0;
-        $handled     = array();
+        // WordPress starts the next cron run after a minute, even if this one is still busy.
+        if ( ! $this->acquire_queue_lock() ) {
+            if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+                error_log( '[Bunny.net Offload] process_queue: another run is still busy, skipping.' );
+            }
+            return;
+        }
+
+        // A fatal error skips "finally" but usually not this. If it does, the lock expires.
+        register_shutdown_function(
+            function () {
+                $this->release_queue_lock();
+            }
+        );
+
+        try {
+            $this->process_queue_items( $start_time, $time_budget );
+        } finally {
+            $this->release_queue_lock();
+        }
+    }
+
+    /**
+     * Sync queued attachments until all were handled, the sync is stopped or time is up.
+     *
+     * @param float $start_time  When the request started.
+     * @param float $time_budget Seconds available, counted from then.
+     */
+    private function process_queue_items( $start_time, $time_budget ) {
+        $tried   = 0;
+        $handled = array();
 
         // Run batches back-to-back until every item was handled, sync stopped, or time budget exhausted.
         // This auto-throttles for slow servers and uses the full cron tick on fast ones.
@@ -717,12 +876,51 @@ class BNOG_Media_Handler {
                     return;
                 }
 
+                // Always try one item: the request may have used up its time before it got here.
+                $elapsed = microtime( true ) - $start_time;
+                if ( $tried && $elapsed >= $time_budget ) {
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+                    error_log( sprintf( '[Bunny.net Offload] Time budget reached: %.1fs elapsed (budget %.1fs), %d item(s) tried.', $elapsed, $time_budget, $tried ) );
+                    return;
+                }
+
+                // Another run took over because this one was stuck for too long.
+                if ( ! $this->replace_queue_lock( $this->queue_lock ) ) {
+                    return;
+                }
+
                 $handled[] = $attachment_id;
 
                 // Not an attempt or an error: it just stays queued.
                 if ( $this->is_awaiting_sizes( $attachment_id ) ) {
                     continue;
                 }
+
+                // Move the item to the back and count the attempt before trying: if it kills
+                // PHP (memory or time limit), nothing after sync_attachment() runs.
+                if ( ! $this->move_to_end_of_queue( $attachment_id ) ) {
+                    continue;
+                }
+
+                $status = $this->get_fresh_option( self::STATUS_OPTION );
+                if ( empty( $status['running'] ) ) {
+                    return;
+                }
+
+                $attempts = isset( $status['attempts'][ $attachment_id ] ) ? $status['attempts'][ $attachment_id ] : 0;
+
+                // A normal last attempt ends below, so this one was killed.
+                if ( $attempts >= self::MAX_ATTEMPTS ) {
+                    update_option( self::STATUS_OPTION, $this->give_up( $status, $attachment_id ), false );
+                    $this->remove_from_queue( $attachment_id );
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+                    error_log( sprintf( '[Bunny.net Offload] Gave up on attachment %d: PHP stopped while syncing it, probably at its memory or time limit.', $attachment_id ) );
+                    continue;
+                }
+
+                $status['attempts'][ $attachment_id ] = $attempts + 1;
+                update_option( self::STATUS_OPTION, $status, false );
+                ++$tried;
 
                 $result = $this->sync_attachment( $attachment_id, ! empty( $status['resize_before_sync'] ) );
 
@@ -760,14 +958,12 @@ class BNOG_Media_Handler {
 
                 // Give up after a few attempts, so one bad file can't keep the sync
                 // running. It stays unsynced, so the next sync tries it again.
-                $attempts = isset( $status['attempts'][ $attachment_id ] ) ? $status['attempts'][ $attachment_id ] + 1 : 1;
+                // (Read again: a Stop and new Start during the upload reset the attempts.)
+                $attempts = isset( $status['attempts'][ $attachment_id ] ) ? $status['attempts'][ $attachment_id ] : 0;
                 $give_up  = $attempts >= self::MAX_ATTEMPTS;
 
                 if ( $give_up ) {
-                    unset( $status['attempts'][ $attachment_id ] );
-                    $status['gave_up'] = isset( $status['gave_up'] ) ? $status['gave_up'] + 1 : 1;
-                } else {
-                    $status['attempts'][ $attachment_id ] = $attempts;
+                    $status = $this->give_up( $status, $attachment_id );
                 }
 
                 // Track error count. If we've had too many consecutive errors, pause sync.
@@ -780,10 +976,9 @@ class BNOG_Media_Handler {
 
                 update_option( self::STATUS_OPTION, $status, false );
 
-                // Move failed item to end of queue to retry later.
-                $this->remove_from_queue( $attachment_id );
-                if ( ! $give_up ) {
-                    $this->add_to_queue( $attachment_id );
+                // Otherwise it waits at the end of the queue for the next run.
+                if ( $give_up ) {
+                    $this->remove_from_queue( $attachment_id );
                 }
 
                 if ( empty( $status['running'] ) ) {
@@ -793,25 +988,29 @@ class BNOG_Media_Handler {
                 }
             }
 
-            ++$batches_run;
-            $elapsed         = microtime( true ) - $start_time;
-            $remaining_queue = $this->get_fresh_option( self::QUEUE_OPTION );
-
-            if ( empty( $remaining_queue ) ) {
+            if ( empty( $this->get_fresh_option( self::QUEUE_OPTION ) ) ) {
                 $status            = $this->get_fresh_option( self::STATUS_OPTION );
                 $status['running'] = false;
                 update_option( self::STATUS_OPTION, $status, false );
                 // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-                error_log( sprintf( '[Bunny.net Offload] Queue complete. Ran %d batch(es) in %.1fs.', $batches_run, $elapsed ) );
-                return;
-            }
-
-            if ( $elapsed >= $time_budget ) {
-                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-                error_log( sprintf( '[Bunny.net Offload] Time budget reached: %.1fs elapsed (budget %.1fs), %d batch(es) processed, %d remaining.', $elapsed, $time_budget, $batches_run, count( $remaining_queue ) ) );
+                error_log( sprintf( '[Bunny.net Offload] Queue complete. Tried %d item(s) in %.1fs.', $tried, microtime( true ) - $start_time ) );
                 return;
             }
         } while ( true );
+    }
+
+    /**
+     * Record in the sync status that the sync gave up on an attachment.
+     *
+     * @param array $status        Sync status.
+     * @param int   $attachment_id Attachment ID.
+     * @return array Updated sync status.
+     */
+    private function give_up( $status, $attachment_id ) {
+        unset( $status['attempts'][ $attachment_id ] );
+        $status['gave_up'] = isset( $status['gave_up'] ) ? $status['gave_up'] + 1 : 1;
+
+        return $status;
     }
 
     /**
@@ -1021,6 +1220,12 @@ class BNOG_Media_Handler {
         $config           = bunny_net_offload_gelform()->get_config();
         $keep_local_files = ! empty( $config['keep_local_files'] );
 
+        // Processing changes the local files. If PHP is killed before they are all
+        // uploaded, the attachment must not still count as synced.
+        if ( $resize_before_sync ) {
+            delete_post_meta( $attachment_id, '_bnog_synced' );
+        }
+
         // Process image if resize option is enabled.
         if ( $resize_before_sync && bunny_net_offload_gelform()->image_processor->is_processable_image( $main_file ) ) {
             $processed = bunny_net_offload_gelform()->image_processor->process( $main_file );
@@ -1076,7 +1281,7 @@ class BNOG_Media_Handler {
         $metadata         = wp_get_attachment_metadata( $attachment_id );
         $metadata_updated = false;
         $thumb_files      = array();
-        $synced_files     = array(); // Original size filename => first size name and its CDN URL.
+        $synced_files     = array(); // Original size filename => CDN URL or WP_Error.
         $upload_error     = null;
 
         if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
@@ -1086,13 +1291,7 @@ class BNOG_Media_Handler {
                 // Sizes with the same dimensions share one file. Reuse the first one's
                 // result: a converted PNG no longer exists under its old name.
                 if ( isset( $synced_files[ $size_data['file'] ] ) ) {
-                    list( $first_size, $thumb_cdn_url ) = $synced_files[ $size_data['file'] ];
-
-                    foreach ( array( 'file', 'mime-type', 'width', 'height', 'filesize' ) as $key ) {
-                        if ( isset( $metadata['sizes'][ $first_size ][ $key ] ) ) {
-                            $metadata['sizes'][ $size_name ][ $key ] = $metadata['sizes'][ $first_size ][ $key ];
-                        }
-                    }
+                    $thumb_cdn_url = $synced_files[ $size_data['file'] ];
 
                     if ( ! is_wp_error( $thumb_cdn_url ) ) {
                         update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
@@ -1106,6 +1305,11 @@ class BNOG_Media_Handler {
                     continue;
                 }
 
+                // An image with many sizes can take longer than the lock lasts.
+                if ( '' !== $this->queue_lock ) {
+                    $this->replace_queue_lock( $this->queue_lock );
+                }
+
                 // Track thumbnail files for potential deletion.
                 $thumb_files[]   = $thumb_file;
                 $thumb_converted = false;
@@ -1116,26 +1320,35 @@ class BNOG_Media_Handler {
 
                     // Update thumbnail dimensions and path in metadata if processed.
                     if ( ! is_wp_error( $processed ) ) {
-                        // If path changed (PNG to JPEG), update metadata filename and tracking.
-                        if ( $processed !== $thumb_file ) {
+                        $thumb_converted = $processed !== $thumb_file;
+                        $new_size_data   = $thumb_converted ? array( 'file' => basename( $processed ), 'mime-type' => 'image/jpeg' ) : array();
+
+                        $thumb_size = wp_getimagesize( $processed );
+                        if ( $thumb_size ) {
+                            $new_size_data['width']  = $thumb_size[0];
+                            $new_size_data['height'] = $thumb_size[1];
+                        }
+                        clearstatcache( true, $processed );
+                        $new_size_data['filesize'] = filesize( $processed );
+
+                        // Update every size that shares the file.
+                        foreach ( $metadata['sizes'] as $other_name => $other_size ) {
+                            if ( $other_size['file'] === $size_data['file'] ) {
+                                $metadata['sizes'][ $other_name ] = array_merge( $other_size, $new_size_data );
+                            }
+                        }
+                        $metadata_updated = true;
+
+                        // If path changed (PNG to JPEG), update references and tracking.
+                        if ( $thumb_converted ) {
+                            // The PNG is gone: save that now, in case PHP is killed during this loop.
+                            wp_update_attachment_metadata( $attachment_id, $metadata );
                             $this->update_content_references( $thumb_file, $processed, $attachment_id );
-                            $metadata['sizes'][ $size_name ]['file']      = basename( $processed );
-                            $metadata['sizes'][ $size_name ]['mime-type'] = 'image/jpeg';
+
                             $thumb_files   = array_diff( $thumb_files, array( $thumb_file ) );
                             $thumb_files[] = $processed;
                             $thumb_file    = $processed;
-
-                            $thumb_converted = true;
                         }
-
-                        $thumb_size = wp_getimagesize( $thumb_file );
-                        if ( $thumb_size ) {
-                            $metadata['sizes'][ $size_name ]['width']  = $thumb_size[0];
-                            $metadata['sizes'][ $size_name ]['height'] = $thumb_size[1];
-                        }
-                        clearstatcache( true, $thumb_file );
-                        $metadata['sizes'][ $size_name ]['filesize'] = filesize( $thumb_file );
-                        $metadata_updated = true;
                     }
                 }
 
@@ -1150,7 +1363,7 @@ class BNOG_Media_Handler {
                     $upload_error = $thumb_cdn_url;
                 }
 
-                $synced_files[ $size_data['file'] ] = array( $size_name, $thumb_cdn_url );
+                $synced_files[ $size_data['file'] ] = $thumb_cdn_url;
             }
         }
 

@@ -422,10 +422,10 @@ class BNOG_Admin {
 
                     <h3><?php esc_html_e( 'Sync', 'bunny-net-offload-gelform' ); ?></h3>
 
-                    <?php if ( ! $sync_running && ! empty( $sync_status['paused_reason'] ) ) : ?>
+                    <?php if ( ! $sync_running && $unsynced_count > 0 && ! empty( $sync_status['paused_reason'] ) ) : ?>
                         <div class="notice notice-error inline"><p><?php echo esc_html( $sync_status['paused_reason'] ); ?></p></div>
                     <?php endif; ?>
-                    <?php if ( ! $sync_running && ! empty( $sync_status['gave_up'] ) ) : ?>
+                    <?php if ( ! $sync_running && $unsynced_count > 0 && ! empty( $sync_status['gave_up'] ) ) : ?>
                         <div class="notice notice-warning inline"><p>
                             <?php
                             echo esc_html(
@@ -1021,12 +1021,12 @@ class BNOG_Admin {
         );
 
         // Convert to integers.
-        $attachments = array_map( 'intval', $attachments );
+        $attachments = $this->filter_attachments_with_local_file( array_map( 'intval', $attachments ) );
 
         if ( empty( $attachments ) ) {
             wp_send_json_success(
                 array(
-                    'message' => __( 'No synced files found to process.', 'bunny-net-offload-gelform' ),
+                    'message' => __( 'There is nothing to delete: no local copies of synced files were found.', 'bunny-net-offload-gelform' ),
                     'total'   => 0,
                 )
             );
@@ -1058,9 +1058,14 @@ class BNOG_Admin {
             array(
                 'message' => sprintf(
                     /* translators: %d: number of files */
-                    __( 'Processing %d files. Local copies will be deleted after verifying they exist on CDN.', 'bunny-net-offload-gelform' ),
+                    _n(
+                        'Processing %d file. Local copies will be deleted after verifying they exist on CDN.',
+                        'Processing %d files. Local copies will be deleted after verifying they exist on CDN.',
+                        count( $attachments ),
+                        'bunny-net-offload-gelform'
+                    ),
                     count( $attachments )
-                ),
+                ) . ' ' . __( 'The page will refresh.', 'bunny-net-offload-gelform' ),
                 'total'   => count( $attachments ),
             )
         );
