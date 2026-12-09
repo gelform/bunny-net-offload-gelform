@@ -38,6 +38,11 @@ jobs:
                     --exclude='CODE_REVIEW.md' \
                     --exclude='REVIEW_SUMMARY.md' \
                     --exclude='CLAUDE.md' \
+                    --exclude='vendor' \
+                    --exclude='bin' \
+                    --exclude='composer.json' \
+                    --exclude='composer.lock' \
+                    --exclude='.phpunit.result.cache' \
                     ./ build/bunny-net-offload-gelform/
 
           # Create the zip file

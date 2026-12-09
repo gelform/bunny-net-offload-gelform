@@ -28,7 +28,9 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 
 ## Testing
 
-- **PHPUnit tests**: `tests/test-*.php` — run with `phpunit` from plugin root
+- **PHPUnit tests**: `tests/test-*.php` — `composer install` once, `bin/mysql.sh start` (native MySQL, not LocalWP), then `composer test`. CI runs them on every PR (PHP 7.4 + 8.3).
+  - Extend `BNOG_Unit_Test_Case`: it fakes and records all HTTP, so tests never reach Bunny. Assert on `$this->http_requests` / `requested_urls()`.
+  - Bug fixes should come with a regression test that fails without the fix.
 - **UIlicious E2E tests**: `tests/uilicious/*.test.js` — run via UIlicious dashboard
 - **Testing guide**: See `TESTING.md` for setup, manual checklists, and CI info
 
@@ -39,6 +41,10 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - New private `purge_attachment_cache()` in `class-media-handler.php`: one async wildcard purge per attachment on the filename stem (`…/2026/12/photo*`), covering the main file, `-scaled`, and every size. May over-purge siblings sharing the stem (only a cache miss). Failures are logged by `request()` (WP_DEBUG only) and never block.
 - Called from `handle_delete()` after the storage deletes, and from `sync_attachment()` when re-syncing an already-synced attachment (Resize & re-sync overwrites the same remote paths).
 - `BNOG_Bunny_API::purge_url()` was broken and unused: it sent a JSON body, which Bunny rejects ("must contain at least one and no more than 50 URLs"). It now sends `POST /purge?url=<rawurlencoded>&async=true|false`, with a new `$async` parameter.
+- Found by the first real PHPUnit run (PHPUnit + CI set up in the same release):
+  - `update_content_references()` rewrote `post_content`/postmeta with raw SQL but never cleared the object cache, so with a persistent object cache, pages kept the old `photo.png` reference after PNG-to-JPEG conversion. Now calls `clean_post_cache()` / `wp_cache_delete( …, 'post_meta' )`.
+  - `png_has_transparency()` / `estimate_compressed_size()` emitted PHP warnings on a missing file; now guarded with `is_readable()`.
+  - `imagedestroy()` only called on PHP < 8.0 (no-op since 8.0, deprecated in 8.5).
 
 ### v1.0.21 - Refresh button preserves active tab
 - The `<a class="bnog-refresh-btn">` link is server-rendered and its href is fixed at page-load time, so it didn't reflect tab changes made client-side via `history.replaceState`.

@@ -5,7 +5,7 @@
  * @package BunnyNetOffloadGelform
  */
 
-class BNOG_Test_URL_Rewriter extends WP_UnitTestCase {
+class BNOG_Test_URL_Rewriter extends BNOG_Unit_Test_Case {
 
 	/**
 	 * URL rewriter instance.
@@ -40,35 +40,59 @@ class BNOG_Test_URL_Rewriter extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Test that non-synced attachments are not rewritten.
+	 * Non-synced attachments keep their local URL even when a CDN is configured.
 	 */
 	public function test_non_synced_attachment_not_rewritten() {
-		$attachment_id = self::factory()->attachment->create_upload_object(
-			DIR_TESTDATA . '/images/canola.jpg'
-		);
+		$this->configure_plugin();
+		set_transient( 'bnog_cdn_available', 1 );
 
-		$url    = wp_get_attachment_url( $attachment_id );
-		$result = $this->rewriter->local_url_to_cdn( $url );
+		$attachment_id = self::factory()->attachment->create_object( 'canola.jpg', 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		$local_url     = 'http://example.org/wp-content/uploads/canola.jpg';
 
-		// Without CDN URL meta, should return original URL.
-		$this->assertSame( $url, $result );
+		$this->assertSame( $local_url, $this->rewriter->filter_attachment_url( $local_url, $attachment_id ) );
 	}
 
 	/**
-	 * Test that synced attachments get rewritten to CDN URL.
+	 * Synced attachments are served from their stored CDN URL.
 	 */
 	public function test_synced_attachment_rewritten() {
-		$attachment_id = self::factory()->attachment->create_upload_object(
-			DIR_TESTDATA . '/images/canola.jpg'
-		);
+		$this->configure_plugin();
+		set_transient( 'bnog_cdn_available', 1 );
 
-		$cdn_url = 'https://cdn.example.com/uploads/canola.jpg';
+		$attachment_id = self::factory()->attachment->create_object( 'canola.jpg', 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		$cdn_url       = 'https://test-zone.b-cdn.net/wp-content/uploads/canola.jpg';
 		update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
-		update_post_meta( $attachment_id, '_bnog_synced', true );
 
-		$url    = wp_get_attachment_url( $attachment_id );
-		$result = $this->rewriter->local_url_to_cdn( $url );
+		$this->assertSame( $cdn_url, $this->rewriter->filter_attachment_url( 'http://example.org/wp-content/uploads/canola.jpg', $attachment_id ) );
+	}
 
-		$this->assertSame( $cdn_url, $result );
+	/**
+	 * A custom CDN domain replaces the b-cdn.net host in the stored URL.
+	 */
+	public function test_synced_attachment_uses_custom_domain() {
+		$this->configure_plugin( array( 'custom_cdn_domain' => 'cdn.example.com' ) );
+		set_transient( 'bnog_cdn_available', 1 );
+
+		$attachment_id = self::factory()->attachment->create_object( 'canola.jpg', 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		update_post_meta( $attachment_id, '_bnog_cdn_url', 'https://test-zone.b-cdn.net/wp-content/uploads/canola.jpg' );
+
+		$this->assertSame(
+			'https://cdn.example.com/wp-content/uploads/canola.jpg',
+			$this->rewriter->filter_attachment_url( 'http://example.org/wp-content/uploads/canola.jpg', $attachment_id )
+		);
+	}
+
+	/**
+	 * With the CDN unreachable, synced attachments fall back to the local URL.
+	 */
+	public function test_synced_attachment_falls_back_when_cdn_unavailable() {
+		$this->configure_plugin();
+		$this->http_response_code = new WP_Error( 'http_request_failed', 'Connection timed out' );
+
+		$attachment_id = self::factory()->attachment->create_object( 'canola.jpg', 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		update_post_meta( $attachment_id, '_bnog_cdn_url', 'https://test-zone.b-cdn.net/wp-content/uploads/canola.jpg' );
+		$local_url = 'http://example.org/wp-content/uploads/canola.jpg';
+
+		$this->assertSame( $local_url, $this->rewriter->filter_attachment_url( $local_url, $attachment_id ) );
 	}
 }

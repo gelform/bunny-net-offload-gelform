@@ -4,37 +4,56 @@
 
 ### PHPUnit Tests
 
-Located in `tests/` directory. Requires WordPress test suite.
+Located in `tests/`. The WordPress test library and WordPress core come from Composer
+(`wp-phpunit/wp-phpunit`, `roots/wordpress-no-content`), so there is no install script.
+They run in CI on every PR (`.github/workflows/tests.yml`, PHP 7.4 and 8.3).
 
-#### Setup
+#### Setup (once)
 
 ```bash
-# Install WordPress test suite (run once)
-# Download the installer script if not present:
-mkdir -p tests/bin
-curl -o tests/bin/install-wp-tests.sh https://develop.svn.wordpress.org/trunk/tests/phpunit/includes/install.sh
-chmod +x tests/bin/install-wp-tests.sh
+# From the plugin root
+composer install
 
-bash tests/bin/install-wp-tests.sh wordpress_test root '' localhost latest
-
-# Run all tests
-cd wp-content/plugins/bunny-net-offload-gelform
-phpunit
-
-# Run specific test class
-phpunit --filter BNOG_Test_Image_Processor
-
-# Run specific test method
-phpunit --filter test_png_transparency_detection_opaque
+# Start this plugin's own MySQL 8.4 (native, from ~/opt/mysql-8.4; no LocalWP)
+bin/mysql.sh start      # socket /tmp/mysql-bnog.sock, 127.0.0.1:3322, root/root, db wordpress_test
 ```
+
+`bin/mysql.sh` doesn't survive a reboot: run `start` again. `stop` and `status` also work.
+The suite **drops and recreates every table** in `wordpress_test`; never point
+`tests/wp-tests-config.php` (or the `WP_TESTS_DB_*` env vars) at a real site's database.
+
+#### Running
+
+```bash
+composer test                                        # everything
+vendor/bin/phpunit --filter BNOG_Test_CDN_Purge      # one class
+vendor/bin/phpunit --filter test_purge_url_async_flag  # one method
+```
+
+#### Writing tests
+
+Extend `BNOG_Unit_Test_Case` (`tests/includes/class-bnog-unit-test-case.php`), not
+`WP_UnitTestCase`. It:
+
+- answers every outgoing HTTP request with a fake response, so nothing reaches Bunny,
+  and records it in `$this->http_requests` (`requested_urls( 'DELETE' )` filters them)
+- lets a test set `$this->http_response_code` to a status code, a `WP_Error` (connection
+  failure), or a callable that picks per URL
+- provides `configure_plugin()` (fake storage zone, pull zone and API key) and
+  `invoke_private()` for private methods
 
 #### Test Classes
 
 | File | Class | What It Tests |
 |---|---|---|
+| `tests/test-bunny-api.php` | `BNOG_Test_Bunny_API` | `purge_url()` request format, API error handling, missing API key |
+| `tests/test-cdn-purge.php` | `BNOG_Test_CDN_Purge` | Delete and re-sync purge the edge cache (v1.0.22 regression) |
 | `tests/test-image-processor.php` | `BNOG_Test_Image_Processor` | PNG transparency detection, image processing errors, MIME type detection |
-| `tests/test-media-handler.php` | `BNOG_Test_Media_Handler` | Queue management, content reference updates, metadata updates |
-| `tests/test-url-rewriter.php` | `BNOG_Test_URL_Rewriter` | CDN URL rewriting, Beaver Builder exclusions, srcset support |
+| `tests/test-media-handler.php` | `BNOG_Test_Media_Handler` | Queue management, content reference updates, time budget |
+| `tests/test-url-rewriter.php` | `BNOG_Test_URL_Rewriter` | CDN URL rewriting, custom domain, CDN-unavailable fallback, Beaver Builder exclusions |
+
+Not yet covered: `BNOG_Bunny_Auth` (OAuth flow, encryption), `BNOG_Admin` AJAX handlers,
+`BNOG_GitHub_Updater`, and most of `BNOG_Bunny_Storage` beyond what the purge tests exercise.
 
 ### UIlicious Tests
 

@@ -5,7 +5,7 @@
  * @package BunnyNetOffloadGelform
  */
 
-class BNOG_Test_Image_Processor extends WP_UnitTestCase {
+class BNOG_Test_Image_Processor extends BNOG_Unit_Test_Case {
 
 	/**
 	 * Image processor instance.
@@ -59,7 +59,7 @@ class BNOG_Test_Image_Processor extends WP_UnitTestCase {
 
 		$temp = wp_tempnam( 'bnog_test_', sys_get_temp_dir() ) . '.png';
 		imagepng( $image, $temp );
-		imagedestroy( $image );
+		if ( PHP_VERSION_ID < 80000 ) { imagedestroy( $image ); } // No-op (and deprecated) since PHP 8.0.
 
 		$this->temp_files[] = $temp;
 		return $temp;
@@ -79,7 +79,7 @@ class BNOG_Test_Image_Processor extends WP_UnitTestCase {
 
 		$temp = wp_tempnam( 'bnog_test_', sys_get_temp_dir() ) . '.jpg';
 		imagejpeg( $image, $temp, 85 );
-		imagedestroy( $image );
+		if ( PHP_VERSION_ID < 80000 ) { imagedestroy( $image ); } // No-op (and deprecated) since PHP 8.0.
 
 		$this->temp_files[] = $temp;
 		return $temp;
