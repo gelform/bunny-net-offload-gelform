@@ -51,6 +51,13 @@ class BNOG_URL_Rewriter {
     private $effective_cdn_url = null;
 
     /**
+     * Sizes that failed to upload, as paths in the uploads folder (keys). Null until loaded.
+     *
+     * @var array|null
+     */
+    private $failed_files = null;
+
+    /**
      * Constructor.
      */
     public function __construct() {
@@ -160,6 +167,11 @@ class BNOG_URL_Rewriter {
             } else {
                 // Construct size-specific URL from main URL.
                 $image[0] = $this->construct_size_url( $cdn_url, $attachment_id, $size );
+            }
+
+            $failed_file_url = $this->get_failed_file_url( $image[0] );
+            if ( $failed_file_url ) {
+                $image[0] = $failed_file_url;
             }
         }
 
@@ -373,6 +385,11 @@ class BNOG_URL_Rewriter {
             return $local_url;
         }
 
+        $failed_file_url = $this->get_failed_file_url( $local_url );
+        if ( $failed_file_url ) {
+            return $failed_file_url;
+        }
+
         // Exclude plugin cache/generated paths that won't exist on CDN.
         foreach ( self::EXCLUDED_PATHS as $excluded ) {
             if ( strpos( $local_url, $excluded ) !== false ) {
@@ -480,6 +497,53 @@ class BNOG_URL_Rewriter {
 
         // Return site URL version.
         return site_url( '/' . $relative );
+    }
+
+    /**
+     * Get the local URL of a size that failed to upload and is waiting for the next sync.
+     *
+     * @param string $url Local or CDN URL.
+     * @return string|false Local URL, or false if the file isn't one of those.
+     */
+    private function get_failed_file_url( $url ) {
+        global $wpdb;
+
+        // Content has only URLs, not attachment IDs, so load the whole list. It is normally empty.
+        if ( null === $this->failed_files ) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            $files              = $wpdb->get_col( $wpdb->prepare( "SELECT meta_value FROM {$wpdb->postmeta} WHERE meta_key = %s", BNOG_Media_Handler::FAILED_FILE_META ) );
+            $this->failed_files = array_fill_keys( $files, true );
+        }
+
+        if ( ! $this->failed_files ) {
+            return false;
+        }
+
+        $url        = $this->cdn_url_to_local( $url );
+        $upload_dir = wp_upload_dir();
+        $base_url   = preg_replace( '/^https?:/', '', $upload_dir['baseurl'] ) . '/';
+        $position   = strpos( $url, $base_url );
+
+        if ( false === $position ) {
+            return false;
+        }
+
+        $file = rawurldecode( substr( $url, $position + strlen( $base_url ) ) );
+
+        // Without a local copy, the CDN is the only place that may have the file.
+        if ( ! isset( $this->failed_files[ $file ] ) || ! file_exists( $upload_dir['basedir'] . '/' . $file ) ) {
+            return false;
+        }
+
+        // The uploads URL can be http:// on an https site.
+        return is_ssl() ? set_url_scheme( $url, 'https' ) : $url;
+    }
+
+    /**
+     * Forget the list of sizes that failed to upload, after it changed.
+     */
+    public function clear_failed_files_cache() {
+        $this->failed_files = null;
     }
 
     /**

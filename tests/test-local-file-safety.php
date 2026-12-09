@@ -299,17 +299,17 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * With keep_local_files on nothing is at risk: a failed thumbnail doesn't fail the sync.
+	 * With keep_local_files on nothing is at risk, but the thumbnail must be retried.
 	 */
-	public function test_sync_with_keep_local_files_is_unchanged() {
+	public function test_failed_thumbnail_with_keep_local_files_leaves_attachment_unsynced() {
 		$this->configure_plugin( array( 'keep_local_files' => true ) );
 		$attachment_id = $this->create_attachment();
 		$this->fail_requests_for( self::THUMB );
 
-		$this->assertTrue( $this->handler()->sync_attachment( $attachment_id ) );
+		$this->assertWPError( $this->handler()->sync_attachment( $attachment_id ) );
 
 		$this->assertSame( self::ALL_FILES, $this->local_files() );
-		$this->assertNotEmpty( get_post_meta( $attachment_id, '_bnog_synced', true ) );
+		$this->assertSame( '', get_post_meta( $attachment_id, '_bnog_synced', true ) );
 	}
 
 	/**
