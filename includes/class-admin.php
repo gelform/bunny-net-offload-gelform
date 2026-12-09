@@ -422,6 +422,28 @@ class BNOG_Admin {
 
                     <h3><?php esc_html_e( 'Sync', 'bunny-net-offload-gelform' ); ?></h3>
 
+                    <?php if ( ! $sync_running && ! empty( $sync_status['paused_reason'] ) ) : ?>
+                        <div class="notice notice-error inline"><p><?php echo esc_html( $sync_status['paused_reason'] ); ?></p></div>
+                    <?php endif; ?>
+                    <?php if ( ! $sync_running && ! empty( $sync_status['gave_up'] ) ) : ?>
+                        <div class="notice notice-warning inline"><p>
+                            <?php
+                            echo esc_html(
+                                sprintf(
+                                    /* translators: %s: number of files */
+                                    _n(
+                                        'The last sync gave up on %s file after repeated upload errors. Start a new sync to try again.',
+                                        'The last sync gave up on %s files after repeated upload errors. Start a new sync to try again.',
+                                        (int) $sync_status['gave_up'],
+                                        'bunny-net-offload-gelform'
+                                    ),
+                                    number_format_i18n( (int) $sync_status['gave_up'] )
+                                )
+                            );
+                            ?>
+                        </p></div>
+                    <?php endif; ?>
+
                     <div class="bnog-sync-section">
                         <?php if ( $sync_running ) : ?>
                             <!-- Sync in progress -->
@@ -456,6 +478,9 @@ class BNOG_Admin {
                                         <span class="dashicons dashicons-update"></span>
                                         <?php esc_html_e( 'Refresh', 'bunny-net-offload-gelform' ); ?>
                                     </a>
+                                    <button type="button" class="button button-small bnog-stop-bulk-btn">
+                                        <?php esc_html_e( 'Stop', 'bunny-net-offload-gelform' ); ?>
+                                    </button>
                                 </div>
                                 <p class="bnog-sync-notice">
                                     <?php echo $is_bulk_processing ? esc_html__( 'Bulk image processing is running in the background. You can leave this page and come back later.', 'bunny-net-offload-gelform' ) : esc_html__( 'Syncing is running in the background. You can leave this page and come back later.', 'bunny-net-offload-gelform' ); ?>
@@ -576,7 +601,7 @@ class BNOG_Admin {
                                         <?php echo esc_html( isset( $config['webp_quality'] ) ? $config['webp_quality'] : 82 ); ?>%
                                     </span>
                                     <p class="description">
-                                        <?php esc_html_e( 'Quality for WebP conversion. WebP typically achieves similar quality at lower values than JPEG.', 'bunny-net-offload-gelform' ); ?>
+                                        <?php esc_html_e( 'Quality used when resizing or compressing WebP images. WebP typically achieves similar quality at lower values than JPEG.', 'bunny-net-offload-gelform' ); ?>
                                     </p>
                                 </td>
                             </tr>
@@ -638,10 +663,10 @@ class BNOG_Admin {
                                     <label>
                                         <input type="checkbox" name="keep_local_files" id="bnog-keep-local" value="1"
                                             <?php checked( ! empty( $config['keep_local_files'] ) ); ?>>
-                                        <?php esc_html_e( 'Keep original files on your server after uploading to CDN', 'bunny-net-offload-gelform' ); ?>
+                                        <?php esc_html_e( 'Keep local copies of files on your server after uploading them to the CDN', 'bunny-net-offload-gelform' ); ?>
                                     </label>
                                     <p class="description">
-                                        <?php esc_html_e( 'Disable to save local disk space. Warning: If disabled, files cannot be recovered if removed from CDN.', 'bunny-net-offload-gelform' ); ?>
+                                        <?php esc_html_e( 'Disable to delete local copies once they are on the CDN and save disk space. Full-size originals of images that WordPress scaled down are not uploaded and always stay on your server. Warning: If disabled, deleted local copies cannot be recovered if removed from the CDN.', 'bunny-net-offload-gelform' ); ?>
                                     </p>
                                     <?php if ( empty( $config['keep_local_files'] ) ) : ?>
                                         <?php
@@ -675,7 +700,7 @@ class BNOG_Admin {
                                                 <span class="spinner" style="float: none;"></span>
                                                 <span class="bnog-delete-local-status"></span>
                                                 <p class="description" style="margin-top: 5px;">
-                                                    <?php esc_html_e( 'Delete local copies of files that are already on the CDN. Files will be verified on CDN before deletion.', 'bunny-net-offload-gelform' ); ?>
+                                                    <?php esc_html_e( 'Delete local copies of files that are already on the CDN. Files will be verified on CDN before deletion. Full-size originals of images that WordPress scaled down are not uploaded and always stay on your server.', 'bunny-net-offload-gelform' ); ?>
                                                 </p>
                                             <?php endif; ?>
                                         </div>
@@ -759,7 +784,7 @@ class BNOG_Admin {
                                         <?php esc_html_e( 'Resize and Compress Files', 'bunny-net-offload-gelform' ); ?>
                                     </button>
                                     <span class="spinner"></span>
-                                    <span class="bnog-status-message"></span>
+                                    <span class="bnog-status-message" role="status"></span>
                                 <?php endif; ?>
                                 <p class="description">
                                     <?php esc_html_e( 'Resize and compress existing image files on the server using the above settings. Files will also be re-synced to CDN.', 'bunny-net-offload-gelform' ); ?>
@@ -1061,7 +1086,7 @@ class BNOG_Admin {
             wp_send_json_error( array( 'message' => __( 'A sync operation is already in progress. Please wait for it to complete.', 'bunny-net-offload-gelform' ) ) );
         }
 
-        // Get all image attachments (both synced and unsynced) that have local files.
+        // Get all image attachments (both synced and unsynced).
         global $wpdb;
 
         $attachments = $wpdb->get_col(
@@ -1083,9 +1108,37 @@ class BNOG_Admin {
             );
         }
 
-        // Clear the synced flag for attachments in batches to avoid query size limits.
-        // The sync processor will clear the flag as it processes each item.
-        // Note: We don't delete _bnog_synced here anymore - the queue processor handles re-syncing.
+        // Images that exist only on the CDN can't be resized, so leave them out.
+        $image_count     = count( $attachments );
+        $attachments     = $this->filter_attachments_with_local_file( $attachments );
+        $skipped         = $image_count - count( $attachments );
+        $skipped_message = '';
+
+        if ( $skipped > 0 ) {
+            $skipped_message = ' ' . sprintf(
+                /* translators: %d: number of images */
+                _n(
+                    '%d image was skipped because it has no local copy.',
+                    '%d images were skipped because they have no local copy.',
+                    $skipped,
+                    'bunny-net-offload-gelform'
+                ),
+                $skipped
+            );
+        }
+
+        if ( empty( $attachments ) ) {
+            wp_send_json_success(
+                array(
+                    'message' => __( 'There is nothing to process.', 'bunny-net-offload-gelform' ) . $skipped_message,
+                    'total'   => 0,
+                    'skipped' => $skipped,
+                )
+            );
+        }
+
+        // _bnog_synced is deliberately kept: sync_attachment() uses it to decide whether
+        // to purge the CDN, and to recognise images that exist only on the CDN.
 
         // Store sync status with resize option enabled.
         update_option(
@@ -1111,12 +1164,51 @@ class BNOG_Admin {
         wp_send_json_success(
             array(
                 'message' => sprintf(
-                    /* translators: %d: number of files */
-                    __( 'Processing %d images. Files will be resized, compressed, and re-synced to CDN.', 'bunny-net-offload-gelform' ),
+                    /* translators: %d: number of images */
+                    _n(
+                        'Processing %d image. Files will be resized, compressed, and re-synced to CDN.',
+                        'Processing %d images. Files will be resized, compressed, and re-synced to CDN.',
+                        count( $attachments ),
+                        'bunny-net-offload-gelform'
+                    ),
                     count( $attachments )
-                ),
+                ) . $skipped_message . ' ' . __( 'The page will refresh.', 'bunny-net-offload-gelform' ),
                 'total'   => count( $attachments ),
+                'skipped' => $skipped,
             )
         );
+    }
+
+    /**
+     * Keep only the attachments whose main file exists on this server.
+     *
+     * Loads post meta in chunks to avoid one query per attachment, and drops
+     * each chunk from memory again so large libraries don't exhaust it. A persistent
+     * object cache is left alone: deleting there would evict entries the site is using.
+     *
+     * @param int[] $attachment_ids Attachment IDs.
+     * @return int[] IDs of attachments with a local main file.
+     */
+    private function filter_attachments_with_local_file( $attachment_ids ) {
+        $with_local_file = array();
+        $free_memory     = ! wp_using_ext_object_cache();
+
+        foreach ( array_chunk( $attachment_ids, 500 ) as $chunk ) {
+            update_meta_cache( 'post', $chunk );
+
+            foreach ( $chunk as $attachment_id ) {
+                $file = get_attached_file( $attachment_id );
+
+                if ( $file && file_exists( $file ) ) {
+                    $with_local_file[] = $attachment_id;
+                }
+
+                if ( $free_memory ) {
+                    wp_cache_delete( $attachment_id, 'post_meta' );
+                }
+            }
+        }
+
+        return $with_local_file;
     }
 }

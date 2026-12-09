@@ -28,17 +28,56 @@ class BNOG_Media_Handler {
     const QUEUE_OPTION = 'bnog_upload_queue';
 
     /**
+     * Sync status option name.
+     *
+     * @var string
+     */
+    const STATUS_OPTION = 'bnog_sync_status';
+
+    /**
+     * How often a sync tries to upload an attachment before giving up on it.
+     *
+     * @var int
+     */
+    const MAX_ATTEMPTS = 3;
+
+    /**
+     * How long the queue waits for WordPress to finish a new image's sizes, in seconds.
+     *
+     * @var int
+     */
+    const NEW_IMAGE_WAIT = 600;
+
+    /**
+     * Regex: a path separator in a stored reference, also JSON-escaped (\/) or URL-encoded (%2F).
+     *
+     * @var string
+     */
+    const REFERENCE_SLASH = '(?:[\\\\/]|%5[Cc]|%2[Ff])+';
+
+    /**
+     * Regex: a hyphen in a stored reference. Block attributes store "--" as \u002d\u002d.
+     *
+     * @var string
+     */
+    const REFERENCE_HYPHEN = '(?:-|\\\\u002[Dd])';
+
+    /**
      * Constructor.
      */
     public function __construct() {
         // Hook into upload process.
         add_filter( 'wp_handle_upload', array( $this, 'handle_upload' ), 10, 2 );
 
+        // Keep new uploads off filenames that exist only on the CDN. Runs late so
+        // it checks the name other plugins settled on.
+        add_filter( 'wp_unique_filename', array( $this, 'avoid_offloaded_filename' ), 99, 6 );
+
         // Hook into attachment creation.
         add_action( 'add_attachment', array( $this, 'process_attachment' ), 10, 1 );
 
         // Process intermediate sizes.
-        add_filter( 'wp_generate_attachment_metadata', array( $this, 'process_thumbnails' ), 10, 2 );
+        add_filter( 'wp_generate_attachment_metadata', array( $this, 'process_thumbnails' ), 10, 3 );
 
         // Handle attachment deletion.
         add_action( 'delete_attachment', array( $this, 'handle_delete' ), 10, 1 );
@@ -104,6 +143,205 @@ class BNOG_Media_Handler {
     }
 
     /**
+     * Keep a new file from taking a name used by an existing attachment.
+     *
+     * wp_unique_filename() only looks at the disk, so it can't see attachments
+     * whose local files were removed after offloading. (The
+     * pre_wp_unique_filename_file_list filter doesn't help: core only compares
+     * that list with -WxH, -scaled and -rotated names, never the name itself.)
+     *
+     * @param string        $filename      Filename that is unique on disk.
+     * @param string        $ext           File extension (unused; $filename may have changed since).
+     * @param string        $dir           Directory path.
+     * @param callable|null $callback      Caller's own naming callback, if any.
+     * @param string[]      $alt_filenames Names in other formats core also checked, keyed by extension (WP 5.8.1+).
+     * @param int|string    $number        Number core added to the name, or an empty string (WP 5.8.1+).
+     * @return string Filename that is also unused by any attachment.
+     */
+    public function avoid_offloaded_filename( $filename, $ext, $dir, $callback = null, $alt_filenames = array(), $number = '' ) {
+        // Like core, leave the name to the caller when it supplies a callback.
+        if ( ! bunny_net_offload_gelform()->is_configured() || ( $callback && is_callable( $callback ) ) ) {
+            return $filename;
+        }
+
+        $base_dir = trailingslashit( wp_normalize_path( wp_get_upload_dir()['basedir'] ) );
+        $full_dir = trailingslashit( wp_normalize_path( $dir ) );
+
+        // Attachment paths are stored relative to uploads.
+        if ( 0 !== strpos( $full_dir, $base_dir ) ) {
+            return $filename;
+        }
+
+        $dot  = strrpos( $filename, '.' );
+        $ext  = false === $dot ? '' : substr( $filename, $dot );
+        $name = false === $dot ? $filename : substr( $filename, 0, $dot );
+
+        // Core always numbers names like photo-300x200 and photo-scaled. One without a
+        // number was restored by the REST API while it adds a size to an existing
+        // attachment (WP 7.1+), so the name already belongs to that attachment.
+        if ( '' === $name || preg_match( '/-(?:\d+x\d+|scaled|rotated)$/', $name ) ) {
+            return $filename;
+        }
+
+        // Continue core's numbering (photo-1 -> photo-2, not photo-1-1).
+        $stem       = '' === $number ? $name : preg_replace( '/-' . (int) $number . '$/', '', $name );
+        $extensions = array_unique( array_merge( array( $ext ), array_keys( (array) $alt_filenames ) ) );
+        $taken      = $this->get_attachment_filenames( substr( $full_dir, strlen( $base_dir ) ), $stem );
+
+        if ( ! $this->is_filename_taken( $name, $extensions, $taken ) ) {
+            return $filename;
+        }
+
+        // The next numbers must be free on disk too.
+        $files = is_dir( $dir ) ? scandir( $dir ) : array();
+        $taken = $this->reserve_filenames( (array) $files, $stem, $taken );
+
+        do {
+            $number = (int) $number + 1;
+            $name   = $stem . '-' . $number;
+        } while ( $this->is_filename_taken( $name, $extensions, $taken ) );
+
+        return $name . $ext;
+    }
+
+    /**
+     * Get the filenames used by attachments in a folder that could clash with a name.
+     *
+     * Covers every numbered variant of the name at once. PDF previews
+     * (report-pdf.jpg for report.pdf) are deliberately not looked up: core asks for
+     * that name again whenever it regenerates the preview, without saying for which
+     * attachment, so the PDF would clash with itself and be renamed each time.
+     *
+     * @param string $subdir Folder relative to uploads, with trailing slash (empty for uploads itself).
+     * @param string $stem   Filename without number and extension.
+     * @return array Lowercase filenames as keys.
+     */
+    private function get_attachment_filenames( $subdir, $stem ) {
+        global $wpdb;
+
+        // photo-300x200 can be a generated size of photo.jpg.
+        $root = preg_replace( '/-\d+x\d+(?:-\d+)?$/', '', $stem );
+        $path = $wpdb->esc_like( $subdir . $root );
+
+        // Joining posts ignores meta left behind by deleted attachments. Any status
+        // counts: a trashed attachment still owns its files.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT pm.post_id, pm.meta_value FROM {$wpdb->postmeta} pm
+                INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'attachment'
+                WHERE pm.meta_key = '_wp_attached_file' AND ( pm.meta_value = %s OR pm.meta_value LIKE %s OR pm.meta_value LIKE %s )",
+                $subdir . $root,
+                $path . '.%',
+                $path . '-%'
+            )
+        );
+
+        $files = array();
+
+        foreach ( (array) $rows as $row ) {
+            $file = substr( $row->meta_value, strlen( $subdir ) );
+
+            // Skip files in subfolders.
+            if ( false === strpos( $file, '/' ) ) {
+                $files[ (int) $row->post_id ] = $file;
+            }
+        }
+
+        $taken = $this->reserve_filenames( $files, $stem );
+
+        // The main file doesn't tell every name: after PNG-to-JPEG conversion,
+        // photo.jpg can still have a photo-300x300.png size or a photo.png original.
+        // Read in chunks, since a common name can match much of a large library.
+        foreach ( array_chunk( array_keys( $files ), 1000 ) as $post_ids ) {
+            $ids_sql = implode( ',', $post_ids );
+
+            // $ids_sql is integers only, cast above.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+            $values = $wpdb->get_col(
+                $wpdb->prepare(
+                    "SELECT meta_value FROM {$wpdb->postmeta}
+                    WHERE post_id IN ({$ids_sql}) AND meta_key IN ( '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ) AND meta_value LIKE %s",
+                    '%"' . $wpdb->esc_like( $stem ) . '%'
+                )
+            );
+
+            $names = array();
+
+            foreach ( $values as $value ) {
+                $value = maybe_unserialize( $value );
+
+                if ( ! is_array( $value ) ) {
+                    continue;
+                }
+
+                // Backup sizes are a plain list of sizes; metadata keeps them under 'sizes'.
+                $sizes = isset( $value['sizes'] ) && is_array( $value['sizes'] ) ? $value['sizes'] : $value;
+
+                foreach ( array_column( $sizes, 'file' ) as $name ) {
+                    $names[] = $name;
+                }
+
+                if ( ! empty( $value['original_image'] ) ) {
+                    $names[] = $value['original_image'];
+                }
+            }
+
+            $taken = $this->reserve_filenames( array_filter( $names, 'is_string' ), $stem, $taken );
+        }
+
+        return $taken;
+    }
+
+    /**
+     * Add filenames to a lookup of taken names.
+     *
+     * Also reserves the name each file derives from: photo-scaled.jpg, photo-300x200.jpg
+     * and photo-e1765300000123.jpg (edited) all reserve photo.jpg, whose own
+     * generated files could otherwise overwrite them.
+     *
+     * @param string[] $files Filenames.
+     * @param string   $stem  Only keep this name and its numbered variants, in any extension.
+     * @param array    $taken Lookup to add to.
+     * @return array Lowercase filenames as keys.
+     */
+    private function reserve_filenames( $files, $stem, $taken = array() ) {
+        $variant = '/^' . preg_quote( strtolower( $stem ), '/' ) . '(?:-\d+)?(?:\.[^.]+)?$/';
+
+        foreach ( $files as $file ) {
+            $file = strtolower( $file );
+
+            do {
+                if ( preg_match( $variant, $file ) ) {
+                    $taken[ $file ] = true;
+                }
+
+                $file = preg_replace( '/-(?:\d+x\d+|scaled|rotated|e\d{13})(\.[^.]+)$/', '$1', $file, 1, $count );
+            } while ( $count );
+        }
+
+        return $taken;
+    }
+
+    /**
+     * Check a name against a lookup of taken names, in every given extension.
+     *
+     * @param string   $name       Filename without extension.
+     * @param string[] $extensions Extensions, with leading dot.
+     * @param array    $taken      Lowercase filenames as keys.
+     * @return bool
+     */
+    private function is_filename_taken( $name, $extensions, $taken ) {
+        foreach ( $extensions as $extension ) {
+            if ( isset( $taken[ strtolower( $name . $extension ) ] ) ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Process attachment after it's added to database.
      *
      * @param int $attachment_id Attachment ID.
@@ -138,11 +376,13 @@ class BNOG_Media_Handler {
     /**
      * Process thumbnails after they're generated.
      *
-     * @param array $metadata     Attachment metadata.
-     * @param int   $attachment_id Attachment ID.
+     * @param array  $metadata      Attachment metadata.
+     * @param int    $attachment_id Attachment ID.
+     * @param string $context       'create' from wp_generate_attachment_metadata(), 'update'
+     *                              from wp_update_image_subsizes() and the REST finalize endpoint.
      * @return array Modified metadata.
      */
-    public function process_thumbnails( $metadata, $attachment_id ) {
+    public function process_thumbnails( $metadata, $attachment_id, $context = 'create' ) {
         // Skip if not configured.
         if ( ! bunny_net_offload_gelform()->is_configured() ) {
             return $metadata;
@@ -165,19 +405,33 @@ class BNOG_Media_Handler {
             return $metadata;
         }
 
+        // Regenerating an attachment that is already on the CDN (thumbnail regeneration,
+        // in-place file replacement) overwrites objects at the same remote paths, so the
+        // edge cache must be purged afterwards. Not for 'update': it normally just adds
+        // missing sizes, and WP 7.1+ fires it right after 'create' for uploads processed
+        // in the browser. Known gap: wp_update_image_subsizes() rebuilds every size when
+        // the stored metadata was empty, but has already saved the new metadata by the
+        // time this filter runs, so that case can't be told apart here.
+        //
+        // _bnog_synced alone isn't enough: it stays unset when the main file failed to
+        // upload but some sizes succeeded, so also look for _bnog_cdn_url(_{size}).
+        $cdn_meta    = preg_grep( '/^_bnog_(synced$|cdn_url)/', array_keys( (array) get_post_meta( $attachment_id ) ) );
+        $needs_purge = 'update' !== $context && ! empty( $cdn_meta );
+        $uploaded    = false;
+        $keep_local_files = ! empty( $config['keep_local_files'] );
+        $uploaded_files   = array();
+        $upload_failed    = false;
+
         // Upload main file.
         $remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $main_file );
         $cdn_url     = bunny_net_offload_gelform()->storage->upload( $main_file, $remote_path );
 
         if ( ! is_wp_error( $cdn_url ) ) {
+            $uploaded = true;
             update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
-            update_post_meta( $attachment_id, '_bnog_synced', true );
-
-            // Optionally delete local file.
-            if ( empty( $config['keep_local_files'] ) ) {
-                wp_delete_file( $main_file );
-            }
+            $uploaded_files[] = $main_file;
         } else {
+            $upload_failed = true;
             bunny_net_offload_gelform()->log( 'Failed to upload main file: ' . $cdn_url->get_error_message(), 'error' );
         }
 
@@ -196,13 +450,35 @@ class BNOG_Media_Handler {
                 $thumb_cdn_url     = bunny_net_offload_gelform()->storage->upload( $thumb_file, $thumb_remote_path );
 
                 if ( ! is_wp_error( $thumb_cdn_url ) ) {
+                    $uploaded = true;
                     update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
-
-                    // Optionally delete local thumbnail.
-                    if ( empty( $config['keep_local_files'] ) ) {
-                        wp_delete_file( $thumb_file );
-                    }
+                    $uploaded_files[] = $thumb_file;
+                } else {
+                    $upload_failed = true;
                 }
+            }
+        }
+
+        // Purge even if some uploads failed: the others were still overwritten.
+        if ( $needs_purge && $uploaded ) {
+            $this->purge_attachment_cache( $main_file, $metadata );
+        }
+
+        // The main file is not on the CDN, or local files are going to be deleted but
+        // not all of them are on the CDN: keep them all and leave the attachment
+        // unsynced, so the next sync uploads it again. sync_attachment() needs the
+        // main file to do that.
+        if ( is_wp_error( $cdn_url ) || ( $upload_failed && ! $keep_local_files ) ) {
+            delete_post_meta( $attachment_id, '_bnog_synced' );
+            return $metadata;
+        }
+
+        update_post_meta( $attachment_id, '_bnog_synced', true );
+
+        // Optionally delete local files.
+        if ( ! $keep_local_files ) {
+            foreach ( $uploaded_files as $uploaded_file ) {
+                wp_delete_file( $uploaded_file );
             }
         }
 
@@ -280,6 +556,10 @@ class BNOG_Media_Handler {
         $source = ! empty( $metadata['original_image'] ) ? $metadata['original_image'] : basename( $main_file );
         $stem   = pathinfo( $source, PATHINFO_FILENAME );
 
+        // Regenerating without scaling drops original_image but keeps photo-scaled.jpg
+        // as the main file, while the sizes are still named after photo.jpg.
+        $stem = preg_replace( '/^(.+?)(-scaled|-rotated)+$/', '$1', $stem );
+
         if ( '' === $stem ) {
             return;
         }
@@ -299,10 +579,10 @@ class BNOG_Media_Handler {
      * @param int $attachment_id Attachment ID.
      */
     public function add_to_queue( $attachment_id ) {
-        $queue   = get_option( self::QUEUE_OPTION, array() );
+        $queue   = $this->get_fresh_option( self::QUEUE_OPTION );
         $queue[] = $attachment_id;
         $queue   = array_unique( $queue );
-        update_option( self::QUEUE_OPTION, $queue );
+        update_option( self::QUEUE_OPTION, $queue, false );
     }
 
     /**
@@ -311,9 +591,69 @@ class BNOG_Media_Handler {
      * @param int $attachment_id Attachment ID.
      */
     public function remove_from_queue( $attachment_id ) {
-        $queue = get_option( self::QUEUE_OPTION, array() );
+        $queue = $this->get_fresh_option( self::QUEUE_OPTION );
         $queue = array_diff( $queue, array( $attachment_id ) );
-        update_option( self::QUEUE_OPTION, array_values( $queue ) );
+        update_option( self::QUEUE_OPTION, array_values( $queue ), false );
+    }
+
+    /**
+     * Read the queue or sync status from the database, not from this request's cache.
+     *
+     * get_option() keeps the value it first read, so a long cron run would miss a Stop
+     * or a new upload from another request, and undo it with its next write. Those
+     * writes also turn autoload off, so alloptions rarely needs to be dropped here.
+     *
+     * @param string $option Option name.
+     * @return array Option value.
+     */
+    private function get_fresh_option( $option ) {
+        $alloptions = wp_load_alloptions();
+        if ( isset( $alloptions[ $option ] ) ) {
+            wp_cache_delete( 'alloptions', 'options' );
+        }
+
+        $notoptions = wp_cache_get( 'notoptions', 'options' );
+        if ( isset( $notoptions[ $option ] ) ) {
+            wp_cache_delete( 'notoptions', 'options' );
+        }
+
+        wp_cache_delete( $option, 'options' );
+
+        return get_option( $option, array() );
+    }
+
+    /**
+     * Whether WordPress may still be creating a new image's sizes.
+     *
+     * Attachments are queued as soon as they're added. Syncing one now could delete
+     * the main file before its sizes are made from it. WordPress saves the metadata
+     * before the first size and again after each one, so missing sizes count too.
+     *
+     * @param int $attachment_id Attachment ID.
+     * @return bool
+     */
+    private function is_awaiting_sizes( $attachment_id ) {
+        if ( ! wp_attachment_is_image( $attachment_id ) ) {
+            return false;
+        }
+
+        // Some images never get metadata or all sizes: only wait while they're new.
+        if ( abs( time() - (int) get_post_time( 'U', true, $attachment_id ) ) >= self::NEW_IMAGE_WAIT ) {
+            return false;
+        }
+
+        $metadata = wp_get_attachment_metadata( $attachment_id );
+        if ( empty( $metadata ) ) {
+            return true;
+        }
+
+        if ( empty( $metadata['width'] ) || empty( $metadata['height'] ) ) {
+            return false;
+        }
+
+        require_once ABSPATH . 'wp-admin/includes/image.php';
+
+        return ! empty( wp_get_missing_image_subsizes( $attachment_id ) );
     }
 
     /**
@@ -324,7 +664,7 @@ class BNOG_Media_Handler {
         // already spent in WP bootstrap before this callback ran.
         $start_time  = isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : microtime( true );
         $time_budget = $this->get_time_budget();
-        $queue       = get_option( self::QUEUE_OPTION, array() );
+        $queue       = $this->get_fresh_option( self::QUEUE_OPTION );
 
         if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
@@ -333,16 +673,16 @@ class BNOG_Media_Handler {
 
         if ( empty( $queue ) ) {
             // Clear running status when queue is empty.
-            $status = get_option( 'bnog_sync_status', array() );
+            $status = $this->get_fresh_option( self::STATUS_OPTION );
             if ( ! empty( $status['running'] ) ) {
                 $status['running'] = false;
-                update_option( 'bnog_sync_status', $status );
+                update_option( self::STATUS_OPTION, $status, false );
             }
             return;
         }
 
         // Check if sync has been stopped.
-        $status = get_option( 'bnog_sync_status', array() );
+        $status = $this->get_fresh_option( self::STATUS_OPTION );
         if ( empty( $status['running'] ) ) {
             if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
                 // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
@@ -351,14 +691,15 @@ class BNOG_Media_Handler {
             return;
         }
 
-        $resize_before_sync = ! empty( $status['resize_before_sync'] );
-        $batches_run        = 0;
+        $batches_run = 0;
+        $handled     = array();
 
-        // Run batches back-to-back until queue empty, sync stopped, or time budget exhausted.
+        // Run batches back-to-back until every item was handled, sync stopped, or time budget exhausted.
         // This auto-throttles for slow servers and uses the full cron tick on fast ones.
         do {
-            // Refresh queue for this batch.
-            $queue = get_option( self::QUEUE_OPTION, array() );
+            // Refresh queue for this batch. Items that failed or had to wait in this run
+            // stay queued for the next cron run instead of being retried straight away.
+            $queue = array_diff( $this->get_fresh_option( self::QUEUE_OPTION ), $handled );
             if ( empty( $queue ) ) {
                 break;
             }
@@ -367,7 +708,7 @@ class BNOG_Media_Handler {
 
             foreach ( $batch as $attachment_id ) {
                 // Re-check running status each iteration so Stop takes effect mid-batch.
-                $status = get_option( 'bnog_sync_status', array() );
+                $status = $this->get_fresh_option( self::STATUS_OPTION );
                 if ( empty( $status['running'] ) ) {
                     if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
                         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
@@ -376,11 +717,19 @@ class BNOG_Media_Handler {
                     return;
                 }
 
-                $result = $this->sync_attachment( $attachment_id, $resize_before_sync );
+                $handled[] = $attachment_id;
+
+                // Not an attempt or an error: it just stays queued.
+                if ( $this->is_awaiting_sizes( $attachment_id ) ) {
+                    continue;
+                }
+
+                $result = $this->sync_attachment( $attachment_id, ! empty( $status['resize_before_sync'] ) );
 
                 // Only remove from queue if sync succeeded.
                 if ( ! is_wp_error( $result ) ) {
                     $this->remove_from_queue( $attachment_id );
+
                     if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
                         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
                         error_log( sprintf( '[Bunny.net Offload] Synced attachment %d OK.', $attachment_id ) );
@@ -389,38 +738,69 @@ class BNOG_Media_Handler {
                     // Log the error (always, not gated on WP_DEBUG).
                     // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
                     error_log( sprintf( '[Bunny.net Offload] Failed to sync attachment %d: %s', $attachment_id, $result->get_error_message() ) );
+                }
 
-                    // Move failed item to end of queue to retry later.
-                    $this->remove_from_queue( $attachment_id );
-                    $current_queue   = get_option( self::QUEUE_OPTION, array() );
-                    $current_queue[] = $attachment_id;
-                    update_option( self::QUEUE_OPTION, array_unique( $current_queue ) );
+                // Stopped during the upload: write nothing back.
+                $status = $this->get_fresh_option( self::STATUS_OPTION );
+                if ( empty( $status['running'] ) ) {
+                    return;
+                }
 
-                    // Track error count.
-                    $status           = get_option( 'bnog_sync_status', array() );
-                    $status['errors'] = isset( $status['errors'] ) ? $status['errors'] + 1 : 1;
+                if ( ! is_wp_error( $result ) ) {
+                    unset( $status['attempts'][ $attachment_id ] );
 
-                    // If we've had too many consecutive errors, pause sync.
-                    if ( $status['errors'] >= 50 ) {
-                        $status['running']       = false;
-                        $status['paused_reason'] = __( 'Sync paused due to too many errors. Check your file types and CDN configuration.', 'bunny-net-offload-gelform' );
-                        update_option( 'bnog_sync_status', $status );
-                        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-                        error_log( '[Bunny.net Offload] Sync paused: 50+ errors.' );
-                        return;
+                    // Only an upload proves that Bunny works, not a skipped file.
+                    if ( true === $result ) {
+                        $status['errors'] = 0;
                     }
-                    update_option( 'bnog_sync_status', $status );
+
+                    update_option( self::STATUS_OPTION, $status, false );
+                    continue;
+                }
+
+                // Give up after a few attempts, so one bad file can't keep the sync
+                // running. It stays unsynced, so the next sync tries it again.
+                $attempts = isset( $status['attempts'][ $attachment_id ] ) ? $status['attempts'][ $attachment_id ] + 1 : 1;
+                $give_up  = $attempts >= self::MAX_ATTEMPTS;
+
+                if ( $give_up ) {
+                    unset( $status['attempts'][ $attachment_id ] );
+                    $status['gave_up'] = isset( $status['gave_up'] ) ? $status['gave_up'] + 1 : 1;
+                } else {
+                    $status['attempts'][ $attachment_id ] = $attempts;
+                }
+
+                // Track error count. If we've had too many consecutive errors, pause sync.
+                $status['errors'] = isset( $status['errors'] ) ? $status['errors'] + 1 : 1;
+
+                if ( $status['errors'] >= 50 ) {
+                    $status['running']       = false;
+                    $status['paused_reason'] = __( 'Sync paused due to too many errors. Check your file types and CDN configuration.', 'bunny-net-offload-gelform' );
+                }
+
+                update_option( self::STATUS_OPTION, $status, false );
+
+                // Move failed item to end of queue to retry later.
+                $this->remove_from_queue( $attachment_id );
+                if ( ! $give_up ) {
+                    $this->add_to_queue( $attachment_id );
+                }
+
+                if ( empty( $status['running'] ) ) {
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+                    error_log( '[Bunny.net Offload] Sync paused: 50+ errors.' );
+                    return;
                 }
             }
 
             ++$batches_run;
             $elapsed         = microtime( true ) - $start_time;
-            $remaining_queue = get_option( self::QUEUE_OPTION, array() );
+            $remaining_queue = $this->get_fresh_option( self::QUEUE_OPTION );
 
             if ( empty( $remaining_queue ) ) {
-                $status            = get_option( 'bnog_sync_status', array() );
+                $status            = $this->get_fresh_option( self::STATUS_OPTION );
                 $status['running'] = false;
-                update_option( 'bnog_sync_status', $status );
+                update_option( self::STATUS_OPTION, $status, false );
                 // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
                 error_log( sprintf( '[Bunny.net Offload] Queue complete. Ran %d batch(es) in %.1fs.', $batches_run, $elapsed ) );
                 return;
@@ -588,18 +968,8 @@ class BNOG_Media_Handler {
         // Delete main file.
         wp_delete_file( $main_file );
 
-        // Delete original file if WordPress created a scaled version.
-        if ( ! empty( $metadata['original_image'] ) ) {
-            $upload_dir    = dirname( $main_file );
-            $original_file = $upload_dir . '/' . $metadata['original_image'];
-            if ( file_exists( $original_file ) ) {
-                // Verify original exists on CDN.
-                $original_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $original_file );
-                if ( bunny_net_offload_gelform()->storage->exists( $original_remote_path ) ) {
-                    wp_delete_file( $original_file );
-                }
-            }
-        }
+        // The full-size original of a -scaled image is never uploaded, so it stays. A file
+        // at its CDN URL proves nothing: it may be another attachment with that name.
 
         // Delete thumbnail files.
         foreach ( $thumb_files as $thumb_file ) {
@@ -621,22 +991,35 @@ class BNOG_Media_Handler {
      *
      * @param int  $attachment_id     Attachment ID.
      * @param bool $resize_before_sync Whether to resize/compress before syncing.
-     * @return bool|WP_Error True on success, WP_Error on failure.
+     * @return bool|string|WP_Error True on success, 'skipped' if there is no local file, WP_Error on failure.
      */
     public function sync_attachment( $attachment_id, $resize_before_sync = false ) {
         $main_file = get_attached_file( $attachment_id );
 
         if ( ! $main_file || ! file_exists( $main_file ) ) {
+            // Already on the CDN with its local copy removed: nothing to do, and not a missing file.
+            if ( get_post_meta( $attachment_id, '_bnog_synced', true ) && get_post_meta( $attachment_id, '_bnog_cdn_url', true ) ) {
+                return 'skipped';
+            }
+
             // Mark as synced anyway so it doesn't keep showing as "waiting to sync".
             // The file doesn't exist locally, so there's nothing to sync.
             update_post_meta( $attachment_id, '_bnog_synced', true );
             update_post_meta( $attachment_id, '_bnog_sync_skipped', 'file_not_found' );
-            return true;
+            return 'skipped';
         }
 
         // A re-sync (e.g. Resize & re-sync) overwrites objects at the same remote
-        // paths, so the edge cache must be purged afterwards.
-        $was_synced = (bool) get_post_meta( $attachment_id, '_bnog_synced', true );
+        // paths, so the edge cache must be purged afterwards. A failed sync removes
+        // _bnog_synced, so _bnog_cdn_url also counts as already uploaded.
+        $was_synced   = (bool) get_post_meta( $attachment_id, '_bnog_synced', true );
+        $had_cdn_url  = (bool) get_post_meta( $attachment_id, '_bnog_cdn_url', true );
+        $was_uploaded = $was_synced || $had_cdn_url;
+        $is_retry     = $had_cdn_url && ! $was_synced;
+
+        // Get config for keep_local_files option.
+        $config           = bunny_net_offload_gelform()->get_config();
+        $keep_local_files = ! empty( $config['keep_local_files'] );
 
         // Process image if resize option is enabled.
         if ( $resize_before_sync && bunny_net_offload_gelform()->image_processor->is_processable_image( $main_file ) ) {
@@ -668,7 +1051,7 @@ class BNOG_Media_Handler {
                     }
 
                     // Update references in post content across the database.
-                    $this->update_content_references( $old_file_basename, $new_file_basename );
+                    $this->update_content_references( $main_file, $processed, $attachment_id );
 
                     $main_file = $processed;
                 }
@@ -682,25 +1065,41 @@ class BNOG_Media_Handler {
         $cdn_url     = bunny_net_offload_gelform()->storage->upload( $main_file, $remote_path );
 
         if ( is_wp_error( $cdn_url ) ) {
+            // Even with local files kept, content may already point at a converted file.
+            delete_post_meta( $attachment_id, '_bnog_synced' );
             return $cdn_url;
         }
 
         update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
-        update_post_meta( $attachment_id, '_bnog_synced', true );
-
-        // Get config for keep_local_files option.
-        $config           = bunny_net_offload_gelform()->get_config();
-        $keep_local_files = ! empty( $config['keep_local_files'] );
 
         // Sync thumbnails.
         $metadata         = wp_get_attachment_metadata( $attachment_id );
         $metadata_updated = false;
         $thumb_files      = array();
+        $synced_files     = array(); // Original size filename => first size name and its CDN URL.
+        $upload_error     = null;
 
         if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
             $upload_dir = dirname( $main_file );
 
             foreach ( $metadata['sizes'] as $size_name => $size_data ) {
+                // Sizes with the same dimensions share one file. Reuse the first one's
+                // result: a converted PNG no longer exists under its old name.
+                if ( isset( $synced_files[ $size_data['file'] ] ) ) {
+                    list( $first_size, $thumb_cdn_url ) = $synced_files[ $size_data['file'] ];
+
+                    foreach ( array( 'file', 'mime-type', 'width', 'height', 'filesize' ) as $key ) {
+                        if ( isset( $metadata['sizes'][ $first_size ][ $key ] ) ) {
+                            $metadata['sizes'][ $size_name ][ $key ] = $metadata['sizes'][ $first_size ][ $key ];
+                        }
+                    }
+
+                    if ( ! is_wp_error( $thumb_cdn_url ) ) {
+                        update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
+                    }
+                    continue;
+                }
+
                 $thumb_file = $upload_dir . '/' . $size_data['file'];
 
                 if ( ! file_exists( $thumb_file ) ) {
@@ -708,7 +1107,8 @@ class BNOG_Media_Handler {
                 }
 
                 // Track thumbnail files for potential deletion.
-                $thumb_files[] = $thumb_file;
+                $thumb_files[]   = $thumb_file;
+                $thumb_converted = false;
 
                 // Process thumbnail if resize option is enabled.
                 if ( $resize_before_sync && bunny_net_offload_gelform()->image_processor->is_processable_image( $thumb_file ) ) {
@@ -718,12 +1118,14 @@ class BNOG_Media_Handler {
                     if ( ! is_wp_error( $processed ) ) {
                         // If path changed (PNG to JPEG), update metadata filename and tracking.
                         if ( $processed !== $thumb_file ) {
-                            $this->update_content_references( basename( $thumb_file ), basename( $processed ) );
+                            $this->update_content_references( $thumb_file, $processed, $attachment_id );
                             $metadata['sizes'][ $size_name ]['file']      = basename( $processed );
                             $metadata['sizes'][ $size_name ]['mime-type'] = 'image/jpeg';
                             $thumb_files   = array_diff( $thumb_files, array( $thumb_file ) );
                             $thumb_files[] = $processed;
                             $thumb_file    = $processed;
+
+                            $thumb_converted = true;
                         }
 
                         $thumb_size = wp_getimagesize( $thumb_file );
@@ -731,6 +1133,8 @@ class BNOG_Media_Handler {
                             $metadata['sizes'][ $size_name ]['width']  = $thumb_size[0];
                             $metadata['sizes'][ $size_name ]['height'] = $thumb_size[1];
                         }
+                        clearstatcache( true, $thumb_file );
+                        $metadata['sizes'][ $size_name ]['filesize'] = filesize( $thumb_file );
                         $metadata_updated = true;
                     }
                 }
@@ -740,7 +1144,13 @@ class BNOG_Media_Handler {
 
                 if ( ! is_wp_error( $thumb_cdn_url ) ) {
                     update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
+                } elseif ( ! $keep_local_files || $thumb_converted || $is_retry ) {
+                    // With local files kept, an old copy usually remains on the CDN. Not so
+                    // for a file converted just now, or in the failed sync being retried.
+                    $upload_error = $thumb_cdn_url;
                 }
+
+                $synced_files[ $size_data['file'] ] = array( $size_name, $thumb_cdn_url );
             }
         }
 
@@ -749,9 +1159,19 @@ class BNOG_Media_Handler {
             wp_update_attachment_metadata( $attachment_id, $metadata );
         }
 
-        if ( $was_synced ) {
+        if ( $was_uploaded ) {
             $this->purge_attachment_cache( $main_file, $metadata );
         }
+
+        // Delete nothing unless the main file and every thumbnail were uploaded.
+        // Keeping the whole set makes a retry possible: without the main file, the
+        // next sync would stop at "file_not_found" and strand whatever failed here.
+        if ( $upload_error ) {
+            delete_post_meta( $attachment_id, '_bnog_synced' );
+            return $upload_error;
+        }
+
+        update_post_meta( $attachment_id, '_bnog_synced', true );
 
         // Delete local files if keep_local_files is disabled.
         if ( ! $keep_local_files ) {
@@ -760,15 +1180,8 @@ class BNOG_Media_Handler {
                 wp_delete_file( $main_file );
             }
 
-            // Delete original file if WordPress created a scaled version.
-            // WordPress stores original filename in metadata when it creates a -scaled version.
-            if ( ! empty( $metadata['original_image'] ) ) {
-                $upload_dir    = dirname( $main_file );
-                $original_file = $upload_dir . '/' . $metadata['original_image'];
-                if ( file_exists( $original_file ) ) {
-                    wp_delete_file( $original_file );
-                }
-            }
+            // The full-size original of a -scaled image (original_image) is not
+            // uploaded here, so it stays on disk. That also keeps its filename reserved.
 
             // Delete thumbnail files.
             foreach ( $thumb_files as $thumb_file ) {
@@ -818,6 +1231,10 @@ class BNOG_Media_Handler {
         $metadata['width']  = $new_width;
         $metadata['height'] = $new_height;
 
+        // Shown in the Media Library (WordPress 6.0+).
+        clearstatcache( true, $file_path );
+        $metadata['filesize'] = filesize( $file_path );
+
         // Update the metadata in database.
         wp_update_attachment_metadata( $attachment_id, $metadata );
 
@@ -833,95 +1250,388 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Update filename references in post content when a file is renamed (e.g. PNG to JPEG).
+     * Update references to a file when it is renamed (e.g. PNG to JPEG): in post content,
+     * in post meta, and in the records of other attachments that share the file.
      *
-     * Replaces old filename with new filename in post_content across all posts.
-     * Only matches the filename portion to avoid partial URL mismatches.
+     * Only references to this exact file change: see get_reference_replacements().
      *
-     * @param string $old_basename Old filename (e.g. "image.png").
-     * @param string $new_basename New filename (e.g. "image.jpg").
+     * @param string $old_file      Old file path, inside the uploads directory.
+     * @param string $new_file      New file path, in the same directory.
+     * @param int    $attachment_id Attachment the file belongs to. The caller updates its records.
      */
-    private function update_content_references( $old_basename, $new_basename ) {
-        if ( $old_basename === $new_basename ) {
+    private function update_content_references( $old_file, $new_file, $attachment_id ) {
+        if ( $old_file === $new_file ) {
+            return;
+        }
+
+        $upload_dir = wp_get_upload_dir();
+        $base_dir   = trailingslashit( wp_normalize_path( $upload_dir['basedir'] ) );
+        $old_file   = wp_normalize_path( $old_file );
+
+        if ( 0 !== strpos( $old_file, $base_dir ) ) {
             return;
         }
 
         global $wpdb;
 
-        $like = '%' . $wpdb->esc_like( $old_basename ) . '%';
+        $old_relative = substr( $old_file, strlen( $base_dir ) );
+        $old_basename = wp_basename( $old_relative );
+        $new_basename = wp_basename( $new_file );
+        $new_relative = substr( $old_relative, 0, -strlen( $old_basename ) ) . $new_basename;
+        $replacements = $this->get_reference_replacements( $old_relative, $new_basename );
 
-        // Find the affected posts once, update exactly those, and clear their
-        // object cache: the raw UPDATE bypasses WordPress, and a persistent object
-        // cache would otherwise keep serving the old content. (A leading-wildcard
-        // LIKE can't use an index, so it runs only once.)
+        $this->update_shared_attachments( $attachment_id, $old_relative, $new_file );
+
+        // The LIKEs only narrow down the candidates; the patterns decide. Hyphens
+        // become wildcards because they may be stored escaped.
+        $likes = array();
+        foreach ( $replacements as $replacement ) {
+            $likes[] = '%' . str_replace( '-', '%', $wpdb->esc_like( $replacement['search'] ) ) . '%';
+        }
+
+        // A leading-wildcard LIKE can't use an index, so it runs only once.
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
         $post_ids = array_map(
             'intval',
             $wpdb->get_col(
-                $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE post_content LIKE %s", $like )
+                $wpdb->prepare(
+                    "SELECT ID FROM {$wpdb->posts} WHERE " . implode( ' OR ', array_fill( 0, count( $likes ), 'post_content LIKE %s' ) ),
+                    $likes
+                )
             )
         );
         $updated  = 0;
 
-        if ( ! empty( $post_ids ) ) {
-            $ids_sql = implode( ',', $post_ids );
-
-            // $ids_sql is integers only, cast above.
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-            $updated = $wpdb->query(
-                $wpdb->prepare(
-                    "UPDATE {$wpdb->posts} SET post_content = REPLACE(post_content, %s, %s) WHERE ID IN ({$ids_sql})",
-                    $old_basename,
-                    $new_basename
-                )
-            );
-
-            foreach ( $post_ids as $post_id ) {
-                clean_post_cache( $post_id );
+        foreach ( $post_ids as $post_id ) {
+            if ( $this->update_post_content_references( $post_id, $replacements ) ) {
+                ++$updated;
             }
         }
 
         // Update postmeta values safely — avoid SQL REPLACE() on serialized data
-        // which would corrupt serialization string lengths.
+        // which would corrupt serialization string lengths. Attachments' own file
+        // records are handled by update_shared_attachments().
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $meta_rows = $wpdb->get_results(
+        $meta_ids = $wpdb->get_col(
             $wpdb->prepare(
-                "SELECT meta_id, post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_value LIKE %s AND meta_key NOT LIKE %s",
-                $like,
-                '_bnog_%'
-            ),
-            ARRAY_A
+                "SELECT meta_id FROM {$wpdb->postmeta} WHERE (" . implode( ' OR ', array_fill( 0, count( $likes ), 'meta_value LIKE %s' ) ) . ") AND meta_key NOT LIKE %s AND meta_key NOT IN ('_wp_attached_file', '_wp_attachment_metadata')",
+                array_merge( $likes, array( '_bnog_%' ) )
+            )
         );
 
-        if ( ! empty( $meta_rows ) ) {
-            foreach ( $meta_rows as $meta_row ) {
-                $meta_id      = isset( $meta_row['meta_id'] ) ? (int) $meta_row['meta_id'] : 0;
-                $raw_value    = isset( $meta_row['meta_value'] ) ? $meta_row['meta_value'] : '';
-                $unserialized = maybe_unserialize( $raw_value );
+        foreach ( $meta_ids as $meta_id ) {
+            // Read each value (unserialized) right before writing it. The metadata API
+            // has no conditional update by meta ID, so a tiny window remains in which
+            // a concurrent save could be overwritten.
+            $meta = get_metadata_by_mid( 'post', (int) $meta_id );
 
-                // Skip complex structures (arrays/objects) to avoid corrupting serialized data.
-                if ( is_array( $unserialized ) || is_object( $unserialized ) ) {
-                    continue;
-                }
-
-                $original_string = (string) $unserialized;
-                $updated_string  = str_replace( $old_basename, $new_basename, $original_string );
-
-                if ( $updated_string === $original_string ) {
-                    continue;
-                }
-
-                // Goes through the metadata API: serializes, clears the meta cache,
-                // and fires updated_post_meta. Unlike update_post_meta(), it does
-                // not unslash, so the value is passed as-is.
-                update_metadata_by_mid( 'post', $meta_id, $updated_string );
+            // Skip complex structures (arrays/objects) to avoid corrupting serialized data.
+            if ( ! $meta || is_array( $meta->meta_value ) || is_object( $meta->meta_value ) ) {
+                continue;
             }
+
+            $original_string = (string) $meta->meta_value;
+
+            // A value that is nothing but the uploads-relative path is a reference too.
+            $updated_string = $original_string === $old_relative
+                ? $new_relative
+                : $this->replace_references( $original_string, $replacements );
+
+            if ( $updated_string === $original_string ) {
+                continue;
+            }
+
+            // Goes through the metadata API: serializes, clears the meta cache,
+            // and fires updated_post_meta. Unlike update_post_meta(), it does
+            // not unslash, so the value is passed as-is.
+            update_metadata_by_mid( 'post', (int) $meta_id, $updated_string );
         }
 
         if ( $updated && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-            error_log( sprintf( '[Bunny.net Offload] Updated %d post(s) referencing %s -> %s', $updated, $old_basename, $new_basename ) );
+            error_log( sprintf( '[Bunny.net Offload] Updated %d post(s) referencing %s -> %s', $updated, $old_relative, $new_relative ) );
         }
+    }
+
+    /**
+     * Update the records of other attachments that share a renamed file.
+     *
+     * Media translation plugins create one attachment per language, all pointing at
+     * the same main file and sizes. The old file is gone, so they must follow.
+     *
+     * @param int    $attachment_id Attachment being converted. Its own records are left to the caller.
+     * @param string $old_relative  Old path of the main file or a size, relative to uploads.
+     * @param string $new_file      New file path.
+     */
+    private function update_shared_attachments( $attachment_id, $old_relative, $new_file ) {
+        global $wpdb;
+
+        // Attachments with the renamed file as main file, or (when a size was renamed)
+        // with the same main file as this attachment.
+        $main_file  = get_post_meta( $attachment_id, '_wp_attached_file', true );
+        $main_files = array( $old_relative, $main_file ? $main_file : $old_relative );
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value IN (%s, %s)",
+                $main_files
+            )
+        );
+
+        $old_basename = wp_basename( $old_relative );
+        $new_size     = array(
+            'file'      => wp_basename( $new_file ),
+            'mime-type' => 'image/jpeg',
+        );
+
+        // The conversion may also have resized the image.
+        $image_size = file_exists( $new_file ) ? wp_getimagesize( $new_file ) : false;
+        $dimensions = $image_size ? array( 'width' => $image_size[0], 'height' => $image_size[1] ) : array();
+
+        foreach ( $rows as $row ) {
+            $shared_id = (int) $row->post_id;
+
+            // Compare again in PHP: the database collation ignores case and accents.
+            if ( $shared_id === (int) $attachment_id || ! in_array( $row->meta_value, $main_files, true ) || 'attachment' !== get_post_type( $shared_id ) ) {
+                continue;
+            }
+
+            if ( $row->meta_value === $old_relative ) {
+                update_attached_file( $shared_id, $new_file );
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+                $wpdb->update( $wpdb->posts, array( 'post_mime_type' => 'image/jpeg' ), array( 'ID' => $shared_id ), '%s', '%d' );
+                clean_post_cache( $shared_id );
+            }
+
+            $metadata = wp_get_attachment_metadata( $shared_id, true );
+            if ( ! is_array( $metadata ) ) {
+                continue;
+            }
+
+            $new_metadata = $metadata;
+            if ( isset( $metadata['file'] ) && $metadata['file'] === $old_relative ) {
+                $new_metadata         = array_merge( $metadata, $dimensions );
+                $new_metadata['file'] = get_post_meta( $shared_id, '_wp_attached_file', true );
+            }
+            if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
+                foreach ( $metadata['sizes'] as $size_name => $size_data ) {
+                    if ( isset( $size_data['file'] ) && $size_data['file'] === $old_basename ) {
+                        $new_metadata['sizes'][ $size_name ] = array_merge( $size_data, $new_size, $dimensions );
+                    }
+                }
+            }
+            if ( $new_metadata !== $metadata ) {
+                wp_update_attachment_metadata( $shared_id, $new_metadata );
+            }
+        }
+    }
+
+    /**
+     * Apply replacements to one post's content.
+     *
+     * Not wp_update_post(): no revision, kses filtering or new modified date. The
+     * UPDATE only applies if the content is still what was read, so a save made in
+     * between is never overwritten; the replacement is then retried on the new content.
+     *
+     * @param int     $post_id      Post ID.
+     * @param array[] $replacements Replacements from get_reference_replacements().
+     * @return bool Whether the content was changed.
+     */
+    private function update_post_content_references( $post_id, $replacements ) {
+        global $wpdb;
+
+        for ( $attempt = 0; $attempt < 3; $attempt++ ) {
+            // The hash makes the comparison byte-exact, whatever the column's charset and collation.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            $post = $wpdb->get_row( $wpdb->prepare( "SELECT post_content, SHA2(post_content, 256) AS content_hash FROM {$wpdb->posts} WHERE ID = %d", $post_id ) );
+
+            if ( ! $post ) {
+                return false;
+            }
+
+            $new_content = $this->replace_references( $post->post_content, $replacements );
+
+            if ( $new_content === $post->post_content ) {
+                return false;
+            }
+
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            $result = $wpdb->query(
+                $wpdb->prepare(
+                    "UPDATE {$wpdb->posts} SET post_content = %s WHERE ID = %d AND SHA2(post_content, 256) = %s",
+                    $new_content,
+                    $post_id,
+                    $post->content_hash
+                )
+            );
+
+            if ( $result ) {
+                // The raw UPDATE bypasses WordPress, and a persistent object cache
+                // would otherwise keep serving the old content.
+                clean_post_cache( $post_id );
+                return true;
+            }
+
+            // A database error won't go away by retrying.
+            if ( false === $result ) {
+                break;
+            }
+        }
+
+        bunny_net_offload_gelform()->log( sprintf( 'Could not update image references in post %d after converting a file.', $post_id ), 'error' );
+
+        return false;
+    }
+
+    /**
+     * Build the replacements that turn references to an uploaded file into its new name.
+     *
+     * A reference is an uploads location followed by the exact relative path, on any host
+     * or none: content may use an old domain, and the URL rewriter treats any host as
+     * local too. Matching the filename alone would also hit my-photo.png, or photo.png
+     * in another folder.
+     *
+     * @param string $old_relative Old path relative to uploads (e.g. "2026/12/image.png").
+     * @param string $new_basename New filename (e.g. "image.jpg").
+     * @return array[] Each array with 'search' and 'replace' (filenames) and 'pattern' (regex).
+     */
+    private function get_reference_replacements( $old_relative, $new_basename ) {
+        // The location must not be the tail of a longer name, such as old-uploads. It can
+        // follow an encoded slash or quote, or a JSON-escaped quote or line break.
+        $start     = '(?:(?<![\w.%~@+\x80-\xff-])|(?<=%2[2Ff]|\\\\u0022|\\\\[nrt]))';
+        $locations = implode( '|', array_map( array( $this, 'get_path_pattern' ), $this->get_uploads_locations() ) );
+
+        // The filename must end here: not photo.png.webp, photo.png-old or photo.png/.
+        // URL-encoded text may only go on with a delimiter: white space " # & ' ) , ; < > ? \ ] | }.
+        $encoded_delimiter = '(?:0[9AaDd]|2[023679Cc]|3[BbCcEeFf]|5[CcDd]|7[CcDd])';
+        $end               = '(?![\w~@]|(?!-->)' . self::REFERENCE_HYPHEN . '|\.\w|%(?!' . $encoded_delimiter . ')|(?:\\\\|%5[Cc])*(?:/|%2[Ff]))';
+
+        // Names with non-ASCII characters can be stored raw, URL-encoded or JSON-escaped.
+        $encoders = array(
+            'strval',
+            'rawurlencode',
+            function ( $name ) {
+                return preg_replace_callback(
+                    '/%[0-9A-F]{2}/',
+                    function ( $matches ) {
+                        return strtolower( $matches[0] );
+                    },
+                    rawurlencode( $name )
+                );
+            },
+            function ( $name ) {
+                return trim( (string) wp_json_encode( $name ), '"' );
+            },
+        );
+
+        $replacements = array();
+        foreach ( $encoders as $encoder ) {
+            $path   = implode( '/', array_map( $encoder, explode( '/', $old_relative ) ) );
+            $search = $encoder( wp_basename( $old_relative ) );
+
+            // Encoding failed (invalid UTF-8): an empty search would match everything.
+            if ( '' === $search ) {
+                continue;
+            }
+
+            $folder = substr( $path, 0, -strlen( $search ) );
+
+            // Keyed by path, since the encodings of a plain ASCII name are all the same.
+            // \K keeps everything before the filename out of the match.
+            $replacements[ $path ] = array(
+                'search'  => $search,
+                'replace' => $encoder( $new_basename ),
+                'pattern' => '#' . $start . '(?:' . $locations . ')' . self::REFERENCE_SLASH
+                    . ( '' === $folder ? '' : $this->get_path_pattern( $folder ) . self::REFERENCE_SLASH )
+                    . '\K' . $this->get_path_pattern( $search ) . $end . '#',
+            );
+        }
+
+        return $replacements;
+    }
+
+    /**
+     * Locations that, followed by a relative path, refer to a file in this site's uploads.
+     *
+     * @return string[] Paths, starting with a host only where the path alone is ambiguous.
+     */
+    private function get_uploads_locations() {
+        $upload_dir = wp_get_upload_dir();
+        $base_dir   = wp_normalize_path( $upload_dir['basedir'] );
+        $base_url   = preg_replace( '#^(?:https?:)?//#i', '', $upload_dir['baseurl'] );
+        $base_path  = trim( (string) strstr( $base_url, '/' ), '/' );
+        $cdn_path   = 'wp-content/uploads'; // Where BNOG_Bunny_Storage puts uploads.
+
+        // With uploads at the root of a host, the path would match any /2026/12/photo.png.
+        $locations = array( $base_dir, '' === $base_path ? $base_url : $base_path );
+
+        // Uploads in a subfolder (multisite: uploads/sites/3) have the same CDN path as the
+        // files of the main site, so there only the CDN hosts tell them apart.
+        if ( ( is_multisite() && ! is_main_site() ) || false !== strpos( $base_dir, '/' . $cdn_path . '/' ) ) {
+            $config = bunny_net_offload_gelform()->get_config();
+            foreach ( array( 'cdn_url', 'custom_cdn_domain' ) as $key ) {
+                if ( ! empty( $config[ $key ] ) ) {
+                    $locations[] = preg_replace( '#^https?://#i', '', untrailingslashit( $config[ $key ] ) ) . '/' . $cdn_path;
+                }
+            }
+        } else {
+            $locations[] = $cdn_path;
+        }
+
+        return array_unique( $locations );
+    }
+
+    /**
+     * Regex for a literal path or filename in any of the ways it can be stored.
+     *
+     * @param string $path Path, with forward slashes. Leading and trailing slashes are ignored.
+     * @return string Regex, without delimiters (# is escaped).
+     */
+    private function get_path_pattern( $path ) {
+        return strtr(
+            preg_quote( trim( $path, '/' ), '#' ),
+            array(
+                '/'  => self::REFERENCE_SLASH,
+                '\-' => self::REFERENCE_HYPHEN,
+            )
+        );
+    }
+
+    /**
+     * Apply the replacements from get_reference_replacements() to a string.
+     *
+     * @param string  $text         Text to search.
+     * @param array[] $replacements Replacements.
+     * @return string Updated text.
+     */
+    private function replace_references( $text, $replacements ) {
+        // A name of another length would corrupt serialized data.
+        if ( is_serialized( $text ) ) {
+            return $text;
+        }
+
+        foreach ( $replacements as $replacement ) {
+            $result = preg_replace_callback(
+                $replacement['pattern'],
+                function ( $matches ) use ( $replacement ) {
+                    // Keep hyphens escaped where they were: "--" must not appear in a block comment.
+                    return false === stripos( $matches[0], '\u002d' )
+                        ? $replacement['replace']
+                        : str_replace( '-', '\u002d', $replacement['replace'] );
+                },
+                $text
+            );
+
+            if ( null === $result ) {
+                bunny_net_offload_gelform()->log( sprintf( 'Could not search for references to %s: regex error %d.', $replacement['search'], preg_last_error() ), 'error' );
+                continue;
+            }
+
+            $text = $result;
+        }
+
+        return $text;
     }
 
     /**
@@ -1078,9 +1788,9 @@ class BNOG_Media_Handler {
         delete_option( self::QUEUE_OPTION );
 
         // Update status.
-        $status            = get_option( 'bnog_sync_status', array() );
+        $status            = $this->get_fresh_option( self::STATUS_OPTION );
         $status['running'] = false;
-        update_option( 'bnog_sync_status', $status );
+        update_option( self::STATUS_OPTION, $status, false );
 
         wp_send_json_success( array( 'message' => __( 'Sync cancelled.', 'bunny-net-offload-gelform' ) ) );
     }

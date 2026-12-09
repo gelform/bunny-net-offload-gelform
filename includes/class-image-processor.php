@@ -34,6 +34,26 @@ class BNOG_Image_Processor {
     );
 
     /**
+     * Share of the file size that re-encoding must save to replace an image within the limits.
+     *
+     * Keeps repeated runs from degrading an image: re-encoding at the same quality
+     * again saves up to about 3% for JPEG, but well over 10% for low-quality WebP.
+     *
+     * @var array
+     */
+    const MIN_SAVING = array(
+        'image/jpeg' => 0.10,
+        'image/webp' => 0.25,
+    );
+
+    /**
+     * Temporary file being written by compress(), '' if none, or null before the first.
+     *
+     * @var string|null
+     */
+    private $temp_file = null;
+
+    /**
      * Check if a file is an image that we can process.
      *
      * @param string $file_path Path to the file.
@@ -112,6 +132,11 @@ class BNOG_Image_Processor {
 
         $options = wp_parse_args( $options, $defaults );
 
+        // Saving an animated WebP would keep only its first frame.
+        if ( $this->webp_has_chunk( $file_path, array( 'ANIM', 'ANMF' ) ) ) {
+            return $file_path;
+        }
+
         // Load the image editor.
         $editor = wp_get_image_editor( $file_path );
 
@@ -123,14 +148,28 @@ class BNOG_Image_Processor {
         // Get original dimensions.
         $original_size = $editor->get_size();
 
+        // Saving can drop the EXIF orientation tag, so the pixels must be rotated instead.
+        // Same filter as WP_Image_Editor::maybe_exif_rotate(), which does the rotating.
+        $orientation = $this->get_exif_orientation( $file_path );
+        $rotate_to   = (int) apply_filters( 'wp_image_maybe_exif_rotate', $orientation, $file_path );
+
+        // Orientations 5-8 swap width and height. The limits apply to the upright image,
+        // but resizing comes first because rotating at full size needs far more memory.
+        $max_width  = $rotate_to >= 5 ? $options['max_height'] : $options['max_width'];
+        $max_height = $rotate_to >= 5 ? $options['max_width'] : $options['max_height'];
+
         // Check if resizing is needed.
         $needs_resize = (
-            $original_size['width'] > $options['max_width'] ||
-            $original_size['height'] > $options['max_height']
+            $original_size['width'] > $max_width ||
+            $original_size['height'] > $max_height
         );
 
         if ( $needs_resize ) {
-            $result = $editor->resize( $options['max_width'], $options['max_height'], false );
+            $result = $editor->resize( $max_width, $max_height, false );
+
+            if ( ! is_wp_error( $result ) && $rotate_to > 1 ) {
+                $result = $editor->maybe_exif_rotate();
+            }
 
             if ( is_wp_error( $result ) ) {
                 bunny_net_offload_gelform()->log( 'Failed to resize image: ' . $result->get_error_message(), 'error' );
@@ -177,7 +216,20 @@ class BNOG_Image_Processor {
                 $basename = pathinfo( $file_path, PATHINFO_FILENAME ) . '.jpg';
                 $unique   = wp_unique_filename( $dir, $basename );
                 $new_file_path = $dir . '/' . $unique;
-                $saved         = $editor->save( $new_file_path, 'image/jpeg' );
+
+                // The editor resets its quality to the WordPress default when the output type changes.
+                $quality = function () use ( $options ) {
+                    return (int) $options['jpeg_quality'];
+                };
+                add_filter( 'wp_editor_set_quality', $quality, PHP_INT_MAX );
+                add_filter( 'jpeg_quality', $quality, PHP_INT_MAX );
+
+                try {
+                    $saved = $editor->save( $new_file_path, 'image/jpeg' );
+                } finally {
+                    remove_filter( 'wp_editor_set_quality', $quality, PHP_INT_MAX );
+                    remove_filter( 'jpeg_quality', $quality, PHP_INT_MAX );
+                }
             } else {
                 // Save over the original file.
                 $saved = $editor->save( $file_path, $mime_type );
@@ -201,7 +253,388 @@ class BNOG_Image_Processor {
             return $output_file;
         }
 
+        // Within the limits: compress only. Photos that need rotating are left for WordPress to rotate.
+        if ( 1 === $orientation ) {
+            $this->compress( $editor, $file_path, $mime_type );
+        }
+
         return $file_path;
+    }
+
+    /**
+     * Re-encode a JPEG or WebP at the editor's quality, keeping the result only if it is meaningfully smaller.
+     *
+     * The original is replaced only if its metadata (EXIF, XMP, IPTC, comments), colour
+     * profile, permissions and owner carry over. When in doubt, it is left alone.
+     *
+     * @param WP_Image_Editor $editor    Editor with the image loaded and its quality set.
+     * @param string          $file_path Path to the image file.
+     * @param string          $mime_type MIME type of the image.
+     */
+    private function compress( $editor, $file_path, $mime_type ) {
+        // Skip other types, and files whose content doesn't match their extension.
+        if ( ! isset( self::MIN_SAVING[ $mime_type ] ) || wp_get_image_mime( $file_path ) !== $mime_type ) {
+            return;
+        }
+
+        // Replacing the file would turn a link into a copy, and ignore that a file is read-only.
+        if ( is_link( $file_path ) || ! wp_is_writable( $file_path ) ) {
+            return;
+        }
+
+        // Leave alone damaged files, and files with data after the image (e.g. motion photos).
+        if ( ! $this->is_complete_image( $file_path, $mime_type ) ) {
+            return;
+        }
+
+        // Leave alone lossless WebP, and WebP with a colour profile or metadata.
+        if ( $this->webp_has_chunk( $file_path, array( 'VP8L', 'ICCP', 'EXIF', 'XMP ' ) ) ) {
+            return;
+        }
+
+        $metadata = array();
+
+        if ( 'image/jpeg' === $mime_type ) {
+            $metadata = $this->get_jpeg_metadata( $file_path );
+            $channels = $this->get_channels( $file_path );
+
+            // Leave alone CMYK.
+            if ( false === $metadata || ! in_array( $channels, array( 1, 3 ), true ) ) {
+                return;
+            }
+        }
+
+        // Write beside the original so the final rename is atomic.
+        $extension = strtolower( pathinfo( $file_path, PATHINFO_EXTENSION ) );
+        $temp_file = $this->track_temp_file( dirname( $file_path ) . '/' . uniqid( 'bnog_' ) . '.' . $extension );
+
+        // Keep the format even if the site maps JPEG to another type for new sizes.
+        add_filter( 'image_editor_output_format', '__return_empty_array', PHP_INT_MAX );
+
+        try {
+            $result = $editor->save( $temp_file, $mime_type );
+
+            if ( is_wp_error( $result ) ) {
+                bunny_net_offload_gelform()->log( 'Failed to compress image: ' . $result->get_error_message(), 'warning' );
+                return;
+            }
+
+            clearstatcache();
+
+            if ( ! $this->is_complete_image( $temp_file, $mime_type ) ) {
+                bunny_net_offload_gelform()->log( sprintf( 'Failed to compress image: incomplete output for %s', $file_path ), 'warning' );
+                return;
+            }
+
+            // Editors may switch between greyscale and RGB, which the colour profile then doesn't fit.
+            if ( isset( $metadata["\xE2ICC_PROFILE"] ) && $this->get_channels( $temp_file ) !== $channels ) {
+                return;
+            }
+
+            if ( ! empty( $metadata ) && ! $this->keep_jpeg_metadata( $temp_file, $metadata ) ) {
+                bunny_net_offload_gelform()->log( sprintf( 'Image not compressed: could not keep the metadata of %s', $file_path ), 'warning' );
+                return;
+            }
+
+            clearstatcache();
+
+            $old_size = filesize( $file_path );
+            $new_size = filesize( $temp_file );
+
+            if ( $new_size > $old_size * ( 1 - self::MIN_SAVING[ $mime_type ] ) ) {
+                return;
+            }
+
+            // The new file must have the same owner and permissions as the original.
+            if ( fileowner( $temp_file ) !== fileowner( $file_path ) || ! chmod( $temp_file, fileperms( $file_path ) & 0777 ) ) {
+                return;
+            }
+
+            // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.rename_rename
+            if ( ! @rename( $temp_file, $file_path ) ) {
+                bunny_net_offload_gelform()->log( sprintf( 'Failed to compress image: could not replace %s', $file_path ), 'warning' );
+            } else {
+                bunny_net_offload_gelform()->log( sprintf( 'Image compressed: %s (%d -> %d bytes)', $file_path, $old_size, $new_size ), 'info' );
+            }
+        } catch ( Throwable $e ) {
+            bunny_net_offload_gelform()->log( 'Failed to compress image: ' . $e->getMessage(), 'warning' );
+        } finally {
+            remove_filter( 'image_editor_output_format', '__return_empty_array', PHP_INT_MAX );
+            $this->delete_temp_file();
+        }
+    }
+
+    /**
+     * Remember the temporary file, so it is deleted even if PHP dies while writing it.
+     *
+     * @param string $temp_file Path to the temporary file.
+     * @return string The same path.
+     */
+    private function track_temp_file( $temp_file ) {
+        if ( null === $this->temp_file ) {
+            register_shutdown_function( array( $this, 'delete_temp_file' ) );
+        }
+
+        $this->temp_file = $temp_file;
+
+        return $temp_file;
+    }
+
+    /**
+     * Delete the temporary file left by compress(), if any.
+     */
+    public function delete_temp_file() {
+        if ( $this->temp_file && file_exists( $this->temp_file ) ) {
+            wp_delete_file( $this->temp_file );
+        }
+
+        $this->temp_file = '';
+    }
+
+    /**
+     * Get the number of colour channels of a JPEG.
+     *
+     * @param string $file_path Path to the JPEG file.
+     * @return int 1 for greyscale, 3 for RGB, 4 for CMYK, or 0 if unknown.
+     */
+    private function get_channels( $file_path ) {
+        $image_info = wp_getimagesize( $file_path );
+
+        return isset( $image_info['channels'] ) ? $image_info['channels'] : 0;
+    }
+
+    /**
+     * Read the EXIF, XMP, colour profile, IPTC and comment segments of a JPEG.
+     *
+     * Reads the file to its end to make sure that it holds a single, complete image.
+     *
+     * @param string $file_path Path to the JPEG file.
+     * @return array|false Raw segments grouped by marker and identifier (e.g. "\xE1Exif"), or false
+     *                     if the file is malformed or has content that re-encoding would lose.
+     */
+    private function get_jpeg_metadata( $file_path ) {
+        $handle = fopen( $file_path, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+
+        if ( ! $handle ) {
+            return false;
+        }
+
+        $segments = array();
+        $valid    = false;
+
+        if ( "\xFF\xD8" === fread( $handle, 2 ) ) {
+            while ( 2 === strlen( $header = (string) fread( $handle, 2 ) ) ) {
+                $marker = ord( $header[1] );
+
+                // End of image: nothing may follow, such as a second image or a video.
+                if ( "\xFF\xD9" === $header ) {
+                    $valid = '' === (string) fread( $handle, 1 );
+                    break;
+                }
+
+                // Other markers start a segment, apart from 0xFF and those below 0xC0 or from 0xD0 to 0xD8.
+                if ( "\xFF" !== $header[0] || $marker < 0xC0 || 0xFF === $marker || ( $marker >= 0xD0 && $marker <= 0xD8 ) ) {
+                    break;
+                }
+
+                // A segment starts with a 2-byte length that counts itself.
+                $size   = (string) fread( $handle, 2 );
+                $length = 2 === strlen( $size ) ? unpack( 'n', $size )[1] - 2 : -1;
+                $data   = $length > 0 ? (string) fread( $handle, $length ) : '';
+
+                if ( strlen( $data ) !== $length ) {
+                    break;
+                }
+
+                // Start of scan: skip the image data. Progressive images have several scans.
+                if ( 0xDA === $marker ) {
+                    if ( ! $this->seek_jpeg_marker( $handle ) ) {
+                        break;
+                    }
+                    continue;
+                }
+
+                // APP1 (EXIF, XMP), APP2 (colour profile), APP13 (IPTC) and comments, except the one GD adds.
+                if ( in_array( $marker, array( 0xE1, 0xE2, 0xED, 0xFE ), true ) ) {
+                    $identifier = 0xFE === $marker ? '' : (string) strstr( $data, "\0", true );
+
+                    // Leave alone files with several images (e.g. an HDR gain map), and XMP split
+                    // over several segments, which ImageMagick doesn't keep.
+                    if ( 'MPF' === $identifier || 'http://ns.adobe.com/xmp/extension/' === $identifier ) {
+                        break;
+                    }
+
+                    if ( 0xFE !== $marker || 0 !== strpos( $data, 'CREATOR: gd-jpeg' ) ) {
+                        $segments[ $header[1] . $identifier ][] = $header . $size . $data;
+                    }
+                } elseif ( $marker >= 0xE0 && $marker <= 0xEF && ! in_array( $marker, array( 0xE0, 0xEE ), true ) && 0 !== strpos( $data, 'Ducky' ) ) {
+                    // Other application data would be lost (e.g. thermal data, Content Credentials), except for
+                    // encoder settings: APP0 (JFIF), APP14 (Adobe) and APP12 "Ducky" (Photoshop).
+                    break;
+                }
+            }
+        }
+
+        fclose( $handle );
+
+        return $valid ? $segments : false;
+    }
+
+    /**
+     * Move from the start of JPEG image data to the marker that ends it.
+     *
+     * @param resource $handle File handle.
+     * @return bool False if there is no marker.
+     */
+    private function seek_jpeg_marker( $handle ) {
+        while ( '' !== ( $chunk = (string) fread( $handle, 65536 ) ) ) {
+            // In image data, 0xFF is followed by 0x00 (a literal 0xFF), a restart marker or padding.
+            if ( preg_match( '/\xFF[^\x00\xFF\xD0-\xD7]/', $chunk, $match, PREG_OFFSET_CAPTURE ) ) {
+                return 0 === fseek( $handle, $match[0][1] - strlen( $chunk ), SEEK_CUR );
+            }
+
+            // A marker may be split between two chunks.
+            if ( strlen( $chunk ) > 1 && "\xFF" === substr( $chunk, -1 ) ) {
+                fseek( $handle, -1, SEEK_CUR );
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Make sure a re-encoded JPEG has the metadata segments of the original.
+     *
+     * Imagick keeps them when saving; GD drops them all, so they are copied back.
+     *
+     * @param string $file_path Path to the re-encoded JPEG.
+     * @param array  $metadata  Segments of the original, from get_jpeg_metadata().
+     * @return bool False if the metadata could not be kept.
+     */
+    private function keep_jpeg_metadata( $file_path, $metadata ) {
+        $saved = $this->get_jpeg_metadata( $file_path );
+
+        if ( false === $saved ) {
+            return false;
+        }
+
+        // The editor kept metadata itself: check that it kept all of it.
+        if ( ! empty( $saved ) ) {
+            foreach ( $metadata as $key => $segments ) {
+                if ( ! isset( $saved[ $key ] ) || $this->get_payload_size( $key, $saved[ $key ] ) < $this->get_payload_size( $key, $segments ) ) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        $image = file_get_contents( $file_path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+
+        // Insert after the start-of-image marker, and the JFIF segment if there is one.
+        $offset = "\xFF\xE0" === substr( $image, 2, 2 ) ? 4 + unpack( 'n', substr( $image, 4, 2 ) )[1] : 2;
+        $image  = substr_replace( $image, implode( '', array_merge( ...array_values( $metadata ) ) ), $offset, 0 );
+
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+        return strlen( $image ) === file_put_contents( $file_path, $image );
+    }
+
+    /**
+     * Get the size of the data in JPEG segments of one type, however it is split between them.
+     *
+     * @param string $key      Marker and identifier, as in get_jpeg_metadata().
+     * @param array  $segments Raw segments.
+     * @return int
+     */
+    private function get_payload_size( $key, $segments ) {
+        // Each segment repeats the marker, length and identifier. Colour profiles also number them.
+        $overhead = strlen( $key ) + ( "\xE2ICC_PROFILE" === $key ? 6 : 4 );
+
+        return strlen( implode( '', $segments ) ) - count( $segments ) * $overhead;
+    }
+
+    /**
+     * Check that a JPEG or WebP is complete, with nothing after the image.
+     *
+     * Also needed for new files: GD can report success for a truncated file (e.g. when the disk is full),
+     * which would then look like a good saving.
+     *
+     * @param string $file_path Path to the image file.
+     * @param string $mime_type MIME type of the image.
+     * @return bool
+     */
+    private function is_complete_image( $file_path, $mime_type ) {
+        $size = file_exists( $file_path ) ? filesize( $file_path ) : 0;
+
+        if ( $size < 12 ) {
+            return false;
+        }
+
+        // phpcs:disable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+        if ( 'image/webp' === $mime_type ) {
+            // The RIFF header holds the file size, less its own 8 bytes.
+            $header = unpack( 'a4riff/Vlength', file_get_contents( $file_path, false, null, 0, 8 ) );
+            return 'RIFF' === $header['riff'] && $header['length'] + 8 === $size;
+        }
+
+        // phpcs:enable
+
+        return false !== $this->get_jpeg_metadata( $file_path );
+    }
+
+    /**
+     * Get the EXIF orientation of a JPEG.
+     *
+     * @param string $file_path Path to the image file.
+     * @return int Orientation (1-8, 1 = upright or not tagged), or 0 if there may be a tag but it can't be read.
+     */
+    private function get_exif_orientation( $file_path ) {
+        if ( 'image/jpeg' !== wp_get_image_mime( $file_path ) ) {
+            return 1;
+        }
+
+        if ( ! is_callable( 'exif_read_data' ) ) {
+            // EXIF is stored in an APP1 segment.
+            $segments = array();
+            @getimagesize( $file_path, $segments ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+            return isset( $segments['APP1'] ) ? 0 : 1;
+        }
+
+        $exif        = @exif_read_data( $file_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+        $orientation = isset( $exif['Orientation'] ) ? (int) $exif['Orientation'] : 1;
+
+        return $orientation >= 1 && $orientation <= 8 ? $orientation : 1;
+    }
+
+    /**
+     * Check if a file is a WebP containing any of the given chunk types.
+     *
+     * @param string $file_path Path to the image file.
+     * @param array  $types     Four-character chunk types.
+     * @return bool
+     */
+    private function webp_has_chunk( $file_path, $types ) {
+        $handle = fopen( $file_path, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+
+        if ( ! $handle ) {
+            return false;
+        }
+
+        $found  = false;
+        $header = (string) fread( $handle, 12 );
+
+        if ( 'RIFF' === substr( $header, 0, 4 ) && 'WEBP' === substr( $header, 8, 4 ) ) {
+            // Each chunk has a 4-byte type, a 4-byte length, and data padded to an even length.
+            while ( ! $found && 8 === strlen( $chunk_header = (string) fread( $handle, 8 ) ) ) {
+                $chunk = unpack( 'a4type/Vlength', $chunk_header );
+                $found = in_array( $chunk['type'], $types, true );
+                fseek( $handle, $chunk['length'] + ( $chunk['length'] & 1 ), SEEK_CUR );
+            }
+        }
+
+        fclose( $handle );
+
+        return $found;
     }
 
     /**
@@ -410,33 +843,6 @@ class BNOG_Image_Processor {
         }
 
         return $editor->get_size();
-    }
-
-    /**
-     * Check if an image needs processing (resize/compress).
-     *
-     * @param string $file_path Path to the image file.
-     * @return bool
-     */
-    public function needs_processing( $file_path ) {
-        if ( ! $this->is_processable_image( $file_path ) ) {
-            return false;
-        }
-
-        $dimensions = $this->get_dimensions( $file_path );
-
-        if ( false === $dimensions ) {
-            return false;
-        }
-
-        $config     = bunny_net_offload_gelform()->get_config();
-        $max_width  = isset( $config['max_width'] ) ? $config['max_width'] : 2048;
-        $max_height = isset( $config['max_height'] ) ? $config['max_height'] : 2048;
-
-        return (
-            $dimensions['width'] > $max_width ||
-            $dimensions['height'] > $max_height
-        );
     }
 
     /**
