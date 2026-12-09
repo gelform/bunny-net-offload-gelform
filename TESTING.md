@@ -56,6 +56,7 @@ Extend `BNOG_Unit_Test_Case` (`tests/includes/class-bnog-unit-test-case.php`), n
 | `tests/test-cdn-purge.php` | `BNOG_Test_CDN_Purge` | Delete and re-sync purge the edge cache (v1.0.22 regression) |
 | `tests/test-image-processor.php` | `BNOG_Test_Image_Processor` | PNG transparency detection, image processing errors, MIME type detection |
 | `tests/test-media-handler.php` | `BNOG_Test_Media_Handler` | Queue management, content reference updates, time budget |
+| `tests/test-resize-resync.php` | `BNOG_Test_Resize_Resync` | "Resize and Compress Files" end to end (button, queue, resize, upload, purge) against an in-memory storage zone and edge cache |
 | `tests/test-url-rewriter.php` | `BNOG_Test_URL_Rewriter` | CDN URL rewriting, custom domain, CDN-unavailable fallback, Beaver Builder exclusions |
 
 Not yet covered: `BNOG_Bunny_Auth` (OAuth flow, encryption), `BNOG_Admin` AJAX handlers,
