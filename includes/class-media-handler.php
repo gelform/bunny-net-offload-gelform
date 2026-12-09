@@ -140,8 +140,8 @@ class BNOG_Media_Handler {
      *
      * @param array  $metadata      Attachment metadata.
      * @param int    $attachment_id Attachment ID.
-     * @param string $context       'create' when all metadata was generated, 'update' when
-     *                              core only added missing sizes.
+     * @param string $context       'create' from wp_generate_attachment_metadata(), 'update'
+     *                              from wp_update_image_subsizes() and the REST finalize endpoint.
      * @return array Modified metadata.
      */
     public function process_thumbnails( $metadata, $attachment_id, $context = 'create' ) {
@@ -167,11 +167,18 @@ class BNOG_Media_Handler {
             return $metadata;
         }
 
-        // Regenerating a synced attachment (thumbnail regeneration, in-place file
-        // replacement) overwrites objects at the same remote paths, so the edge cache
-        // must be purged afterwards. Not for 'update': that only adds new files, and
-        // WP 7.1+ fires it right after 'create' for uploads processed in the browser.
-        $needs_purge = 'update' !== $context && get_post_meta( $attachment_id, '_bnog_synced', true );
+        // Regenerating an attachment that is already on the CDN (thumbnail regeneration,
+        // in-place file replacement) overwrites objects at the same remote paths, so the
+        // edge cache must be purged afterwards. Not for 'update': it normally just adds
+        // missing sizes, and WP 7.1+ fires it right after 'create' for uploads processed
+        // in the browser. Known gap: wp_update_image_subsizes() rebuilds every size when
+        // the stored metadata was empty, but has already saved the new metadata by the
+        // time this filter runs, so that case can't be told apart here.
+        //
+        // _bnog_synced alone isn't enough: it stays unset when the main file failed to
+        // upload but some sizes succeeded, so also look for _bnog_cdn_url(_{size}).
+        $cdn_meta    = preg_grep( '/^_bnog_(synced$|cdn_url)/', array_keys( (array) get_post_meta( $attachment_id ) ) );
+        $needs_purge = 'update' !== $context && ! empty( $cdn_meta );
         $uploaded    = false;
 
         // Upload main file.
@@ -295,6 +302,10 @@ class BNOG_Media_Handler {
     private function purge_attachment_cache( $main_file, $metadata ) {
         $source = ! empty( $metadata['original_image'] ) ? $metadata['original_image'] : basename( $main_file );
         $stem   = pathinfo( $source, PATHINFO_FILENAME );
+
+        // Regenerating without scaling drops original_image but keeps photo-scaled.jpg
+        // as the main file, while the sizes are still named after photo.jpg.
+        $stem = preg_replace( '/^(.+?)(-scaled|-rotated)+$/', '$1', $stem );
 
         if ( '' === $stem ) {
             return;

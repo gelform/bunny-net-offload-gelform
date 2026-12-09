@@ -125,6 +125,74 @@ class BNOG_Test_Regenerate_Purge extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * Upload as -scaled, then regenerate without scaling. Core drops original_image
+	 * from the metadata but leaves photo-scaled.jpg as the attached file.
+	 *
+	 * @return int Attachment ID.
+	 */
+	private function create_attachment_no_longer_scaled() {
+		$threshold = function () {
+			return 400;
+		};
+
+		add_filter( 'big_image_size_threshold', $threshold );
+		$attachment_id = $this->create_attachment();
+		$this->generate_metadata( $attachment_id );
+		remove_filter( 'big_image_size_threshold', $threshold );
+
+		$metadata = $this->generate_metadata( $attachment_id );
+
+		$this->assertArrayNotHasKey( 'original_image', $metadata );
+		$this->assertStringEndsWith( '/regen-photo-scaled.jpg', get_attached_file( $attachment_id ) );
+
+		return $attachment_id;
+	}
+
+	public function test_regenerating_without_scaling_still_purges_original_stem() {
+		$this->create_attachment_no_longer_scaled();
+
+		$this->assertContains( self::STORAGE . 'regen-photo-150x150.jpg', $this->requested_urls( 'PUT' ) );
+		$this->assertSame( array( self::CDN . 'regen-photo*' ), $this->purged_urls() );
+	}
+
+	public function test_deleting_attachment_no_longer_scaled_purges_original_stem() {
+		$attachment_id       = $this->create_attachment_no_longer_scaled();
+		$this->http_requests = array();
+
+		wp_delete_attachment( $attachment_id, true );
+
+		$this->assertContains( self::STORAGE . 'regen-photo-150x150.jpg', $this->requested_urls( 'DELETE' ) );
+		$this->assertSame( array( self::CDN . 'regen-photo*' ), $this->purged_urls() );
+	}
+
+	public function test_deleting_rotated_image_without_original_image_purges_original_stem() {
+		$attachment_id = $this->create_attachment( 'regen-photo-rotated.jpg' );
+
+		wp_delete_attachment( $attachment_id, true );
+
+		$this->assertSame( array( self::CDN . 'regen-photo*' ), $this->purged_urls() );
+	}
+
+	/**
+	 * _bnog_synced is only set when the main file uploads, but sizes uploaded
+	 * without it are on the CDN too.
+	 */
+	public function test_regenerating_purges_when_only_sizes_were_uploaded_before() {
+		$attachment_id            = $this->create_attachment();
+		$this->http_response_code = function ( $url ) {
+			return self::STORAGE . 'regen-photo.jpg' === $url ? 401 : 200;
+		};
+		$this->generate_metadata( $attachment_id );
+		$this->assertEmpty( $this->purged_urls() );
+		$this->assertEmpty( get_post_meta( $attachment_id, '_bnog_synced', true ) );
+
+		$this->http_response_code = 200;
+		$this->generate_metadata( $attachment_id );
+
+		$this->assertSame( array( self::CDN . 'regen-photo*' ), $this->purged_urls() );
+	}
+
+	/**
 	 * The sizes that did upload were overwritten, so the edge is stale for them.
 	 */
 	public function test_purges_when_only_some_uploads_succeed() {
