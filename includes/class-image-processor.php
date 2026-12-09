@@ -34,6 +34,19 @@ class BNOG_Image_Processor {
     );
 
     /**
+     * Share of the file size that re-encoding must save to replace an image within the limits.
+     *
+     * Keeps repeated runs from degrading an image: re-encoding at the same quality
+     * again saves up to about 3% for JPEG, but well over 10% for low-quality WebP.
+     *
+     * @var array
+     */
+    const MIN_SAVING = array(
+        'image/jpeg' => 0.10,
+        'image/webp' => 0.25,
+    );
+
+    /**
      * Check if a file is an image that we can process.
      *
      * @param string $file_path Path to the file.
@@ -112,6 +125,11 @@ class BNOG_Image_Processor {
 
         $options = wp_parse_args( $options, $defaults );
 
+        // Saving an animated WebP would keep only its first frame.
+        if ( $this->webp_has_chunk( $file_path, array( 'ANIM', 'ANMF' ) ) ) {
+            return $file_path;
+        }
+
         // Load the image editor.
         $editor = wp_get_image_editor( $file_path );
 
@@ -123,14 +141,28 @@ class BNOG_Image_Processor {
         // Get original dimensions.
         $original_size = $editor->get_size();
 
+        // Saving can drop the EXIF orientation tag, so the pixels must be rotated instead.
+        // Same filter as WP_Image_Editor::maybe_exif_rotate(), which does the rotating.
+        $orientation = $this->get_exif_orientation( $file_path );
+        $rotate_to   = (int) apply_filters( 'wp_image_maybe_exif_rotate', $orientation, $file_path );
+
+        // Orientations 5-8 swap width and height. The limits apply to the upright image,
+        // but resizing comes first because rotating at full size needs far more memory.
+        $max_width  = $rotate_to >= 5 ? $options['max_height'] : $options['max_width'];
+        $max_height = $rotate_to >= 5 ? $options['max_width'] : $options['max_height'];
+
         // Check if resizing is needed.
         $needs_resize = (
-            $original_size['width'] > $options['max_width'] ||
-            $original_size['height'] > $options['max_height']
+            $original_size['width'] > $max_width ||
+            $original_size['height'] > $max_height
         );
 
         if ( $needs_resize ) {
-            $result = $editor->resize( $options['max_width'], $options['max_height'], false );
+            $result = $editor->resize( $max_width, $max_height, false );
+
+            if ( ! is_wp_error( $result ) && $rotate_to > 1 ) {
+                $result = $editor->maybe_exif_rotate();
+            }
 
             if ( is_wp_error( $result ) ) {
                 bunny_net_offload_gelform()->log( 'Failed to resize image: ' . $result->get_error_message(), 'error' );
@@ -201,7 +233,164 @@ class BNOG_Image_Processor {
             return $output_file;
         }
 
+        // Within the limits: compress only. Skip if an orientation tag would be lost without rotating.
+        if ( 1 === $orientation || $rotate_to > 1 ) {
+            $this->compress( $editor, $file_path, $mime_type, $rotate_to > 1 );
+        }
+
         return $file_path;
+    }
+
+    /**
+     * Re-encode a JPEG or WebP at the editor's quality, keeping the result only if it is meaningfully smaller.
+     *
+     * On any failure the original file stays in place.
+     *
+     * @param WP_Image_Editor $editor    Editor with the image loaded and its quality set.
+     * @param string          $file_path Path to the image file.
+     * @param string          $mime_type MIME type of the image.
+     * @param bool            $rotate    Whether to apply the EXIF orientation.
+     */
+    private function compress( $editor, $file_path, $mime_type, $rotate ) {
+        // Skip other types, and files whose content doesn't match their extension.
+        if ( ! isset( self::MIN_SAVING[ $mime_type ] ) || wp_get_image_mime( $file_path ) !== $mime_type ) {
+            return;
+        }
+
+        // Leave lossless WebP alone, and WebP with EXIF: WordPress can't apply its orientation.
+        if ( $this->webp_has_chunk( $file_path, array( 'VP8L', 'EXIF' ) ) ) {
+            return;
+        }
+
+        // Write beside the original so the final rename is atomic.
+        $extension = strtolower( pathinfo( $file_path, PATHINFO_EXTENSION ) );
+        $temp_file = dirname( $file_path ) . '/' . uniqid( 'bnog_' ) . '.' . $extension;
+
+        // Keep the format even if the site maps JPEG to another type for new sizes.
+        add_filter( 'image_editor_output_format', '__return_empty_array', PHP_INT_MAX );
+
+        try {
+            $result = $rotate ? $editor->maybe_exif_rotate() : true;
+
+            if ( ! is_wp_error( $result ) ) {
+                $result = $editor->save( $temp_file, $mime_type );
+            }
+
+            if ( is_wp_error( $result ) ) {
+                bunny_net_offload_gelform()->log( 'Failed to compress image: ' . $result->get_error_message(), 'warning' );
+                return;
+            }
+
+            clearstatcache();
+
+            if ( ! $this->is_complete_image( $temp_file, $mime_type ) ) {
+                bunny_net_offload_gelform()->log( sprintf( 'Failed to compress image: incomplete output for %s', $file_path ), 'warning' );
+                return;
+            }
+
+            $old_size = filesize( $file_path );
+            $new_size = filesize( $temp_file );
+
+            if ( $new_size > $old_size * ( 1 - self::MIN_SAVING[ $mime_type ] ) ) {
+                return;
+            }
+
+            if ( rename( $temp_file, $file_path ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
+                bunny_net_offload_gelform()->log( sprintf( 'Image compressed: %s (%d -> %d bytes)', $file_path, $old_size, $new_size ), 'info' );
+            }
+        } catch ( Throwable $e ) {
+            bunny_net_offload_gelform()->log( 'Failed to compress image: ' . $e->getMessage(), 'warning' );
+        } finally {
+            remove_filter( 'image_editor_output_format', '__return_empty_array', PHP_INT_MAX );
+
+            if ( file_exists( $temp_file ) ) {
+                wp_delete_file( $temp_file );
+            }
+        }
+    }
+
+    /**
+     * Check that an encoded JPEG or WebP was written to the end.
+     *
+     * GD can report success for a truncated file (e.g. when the disk is full),
+     * which would then look like a good saving.
+     *
+     * @param string $file_path Path to the image file.
+     * @param string $mime_type MIME type of the image.
+     * @return bool
+     */
+    private function is_complete_image( $file_path, $mime_type ) {
+        $size = file_exists( $file_path ) ? filesize( $file_path ) : 0;
+
+        if ( $size < 12 ) {
+            return false;
+        }
+
+        // phpcs:disable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+        if ( 'image/webp' === $mime_type ) {
+            // The RIFF header holds the file size, less its own 8 bytes.
+            $header = unpack( 'a4riff/Vlength', file_get_contents( $file_path, false, null, 0, 8 ) );
+            return 'RIFF' === $header['riff'] && $header['length'] + 8 === $size;
+        }
+
+        // A JPEG ends with an end-of-image marker.
+        return "\xFF\xD9" === file_get_contents( $file_path, false, null, $size - 2 );
+        // phpcs:enable
+    }
+
+    /**
+     * Get the EXIF orientation of a JPEG.
+     *
+     * @param string $file_path Path to the image file.
+     * @return int Orientation (1-8, 1 = upright or not tagged), or 0 if there may be a tag but it can't be read.
+     */
+    private function get_exif_orientation( $file_path ) {
+        if ( 'image/jpeg' !== wp_get_image_mime( $file_path ) ) {
+            return 1;
+        }
+
+        if ( ! is_callable( 'exif_read_data' ) ) {
+            // EXIF is stored in an APP1 segment.
+            $segments = array();
+            @getimagesize( $file_path, $segments ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+            return isset( $segments['APP1'] ) ? 0 : 1;
+        }
+
+        $exif        = @exif_read_data( $file_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+        $orientation = isset( $exif['Orientation'] ) ? (int) $exif['Orientation'] : 1;
+
+        return $orientation >= 1 && $orientation <= 8 ? $orientation : 1;
+    }
+
+    /**
+     * Check if a file is a WebP containing any of the given chunk types.
+     *
+     * @param string $file_path Path to the image file.
+     * @param array  $types     Four-character chunk types.
+     * @return bool
+     */
+    private function webp_has_chunk( $file_path, $types ) {
+        $handle = fopen( $file_path, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+
+        if ( ! $handle ) {
+            return false;
+        }
+
+        $found  = false;
+        $header = (string) fread( $handle, 12 );
+
+        if ( 'RIFF' === substr( $header, 0, 4 ) && 'WEBP' === substr( $header, 8, 4 ) ) {
+            // Each chunk has a 4-byte type, a 4-byte length, and data padded to an even length.
+            while ( ! $found && 8 === strlen( $chunk_header = (string) fread( $handle, 8 ) ) ) {
+                $chunk = unpack( 'a4type/Vlength', $chunk_header );
+                $found = in_array( $chunk['type'], $types, true );
+                fseek( $handle, $chunk['length'] + ( $chunk['length'] & 1 ), SEEK_CUR );
+            }
+        }
+
+        fclose( $handle );
+
+        return $found;
     }
 
     /**
