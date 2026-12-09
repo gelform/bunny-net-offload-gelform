@@ -20,6 +20,17 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * Call the private update_content_references() for files directly in uploads.
+	 *
+	 * @param string $old_name Old filename.
+	 * @param string $new_name New filename.
+	 */
+	private function update_content_references( $old_name, $new_name ) {
+		$dir = wp_get_upload_dir()['basedir'] . '/';
+		$this->invoke_private( $this->handler, 'update_content_references', $dir . $old_name, $dir . $new_name );
+	}
+
+	/**
 	 * Test adding an attachment to the sync queue.
 	 */
 	public function test_add_to_queue() {
@@ -76,13 +87,13 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 	public function test_update_content_references_in_post_content() {
 		// Create a post with content referencing an image filename.
 		$post_id = self::factory()->post->create( array(
-			'post_content' => '<img src="https://example.com/uploads/photo.png" />',
+			'post_content' => '<img src="https://example.org/wp-content/uploads/photo.png" />',
 		) );
 
 		// Prime the post cache, as a real page load would, so a stale cache shows up.
 		get_post( $post_id );
 
-		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
+		$this->update_content_references( 'photo.png', 'photo.jpg' );
 
 		$post = get_post( $post_id );
 		$this->assertStringContainsString( 'photo.jpg', $post->post_content );
@@ -94,12 +105,12 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 	 */
 	public function test_update_content_references_in_scalar_postmeta() {
 		$post_id = self::factory()->post->create();
-		update_post_meta( $post_id, 'custom_image_url', 'https://example.com/uploads/photo.png' );
+		update_post_meta( $post_id, 'custom_image_url', 'https://example.org/wp-content/uploads/photo.png' );
 
 		// Prime the meta cache, as a real page load would, so a stale cache shows up.
 		get_post_meta( $post_id, 'custom_image_url', true );
 
-		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
+		$this->update_content_references( 'photo.png', 'photo.jpg' );
 
 		$meta = get_post_meta( $post_id, 'custom_image_url', true );
 		$this->assertStringContainsString( 'photo.jpg', $meta );
@@ -110,11 +121,11 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 	 */
 	public function test_update_content_references_preserves_backslashes_in_meta() {
 		$post_id = self::factory()->post->create();
-		update_post_meta( $post_id, 'custom_path', wp_slash( 'C:\\uploads\\photo.png' ) );
+		update_post_meta( $post_id, 'custom_path', wp_slash( 'C:\\dir https:\\/\\/example.org\\/wp-content\\/uploads\\/photo.png' ) );
 
-		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
+		$this->update_content_references( 'photo.png', 'photo.jpg' );
 
-		$this->assertSame( 'C:\\uploads\\photo.jpg', get_post_meta( $post_id, 'custom_path', true ) );
+		$this->assertSame( 'C:\\dir https:\\/\\/example.org\\/wp-content\\/uploads\\/photo.jpg', get_post_meta( $post_id, 'custom_path', true ) );
 	}
 
 	/**
@@ -125,13 +136,13 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 
 		// Store a serialized array containing the filename.
 		$data = array(
-			'url'    => 'https://example.com/uploads/photo.png',
+			'url'    => 'https://example.org/wp-content/uploads/photo.png',
 			'width'  => 800,
 			'height' => 600,
 		);
 		update_post_meta( $post_id, 'builder_settings', $data );
 
-		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
+		$this->update_content_references( 'photo.png', 'photo.jpg' );
 
 		// The serialized meta should be untouched (skipped by the safe update).
 		$meta = get_post_meta( $post_id, 'builder_settings', true );
@@ -146,9 +157,9 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 	 */
 	public function test_update_content_references_skips_bnog_meta() {
 		$post_id = self::factory()->post->create();
-		update_post_meta( $post_id, '_bnog_cdn_url', 'https://cdn.example.com/photo.png' );
+		update_post_meta( $post_id, '_bnog_cdn_url', 'https://example.org/wp-content/uploads/photo.png' );
 
-		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.jpg' );
+		$this->update_content_references( 'photo.png', 'photo.jpg' );
 
 		// Plugin's own meta should not be modified.
 		$meta = get_post_meta( $post_id, '_bnog_cdn_url', true );
@@ -160,10 +171,10 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 	 */
 	public function test_update_content_references_same_name_noop() {
 		$post_id = self::factory()->post->create( array(
-			'post_content' => '<img src="photo.png" />',
+			'post_content' => '<img src="https://example.org/wp-content/uploads/photo.png" />',
 		) );
 
-		$this->invoke_private( $this->handler, 'update_content_references', 'photo.png', 'photo.png' );
+		$this->update_content_references( 'photo.png', 'photo.png' );
 
 		$post = get_post( $post_id );
 		$this->assertStringContainsString( 'photo.png', $post->post_content );
