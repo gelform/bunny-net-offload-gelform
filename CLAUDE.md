@@ -36,8 +36,8 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 
 ### v1.0.22 - Purge edge cache when an attachment is deleted
 - Bug: `handle_delete()` removed files from Bunny storage but never purged the pull zone's edge cache. Deleting an attachment and re-uploading a file with the same name (same CDN URL) kept serving the old cached file until TTL expiry. Seen on pausetab.com with a re-compressed OG image.
-- `handle_delete()` now purges each file's CDN URL (async) after deleting it from storage, for attachments that were synced. Purge failures are logged and don't block deletion.
-- `handle_delete()` now also deletes (and purges) `original_image` — the pre-scaling original that sync uploads but delete previously orphaned.
+- New private `purge_attachment_cache()` in `class-media-handler.php`: one async wildcard purge per attachment on the filename stem (`…/2026/12/photo*`), covering the main file, `-scaled`, and every size. May over-purge siblings sharing the stem (only a cache miss). Failures are logged by `request()` (WP_DEBUG only) and never block.
+- Called from `handle_delete()` after the storage deletes, and from `sync_attachment()` when re-syncing an already-synced attachment (Resize & re-sync overwrites the same remote paths).
 - `BNOG_Bunny_API::purge_url()` was broken and unused: it sent a JSON body, which Bunny rejects ("must contain at least one and no more than 50 URLs"). It now sends `POST /purge?url=<rawurlencoded>&async=true|false`, with a new `$async` parameter.
 
 ### v1.0.21 - Refresh button preserves active tab

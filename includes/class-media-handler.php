@@ -228,42 +228,25 @@ class BNOG_Media_Handler {
             return;
         }
 
-        $storage    = bunny_net_offload_gelform()->storage;
-        $upload_dir = dirname( $main_file );
-        $was_synced = (bool) get_post_meta( $attachment_id, '_bnog_synced', true );
+        // Delete main file from CDN.
+        $remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $main_file );
+        bunny_net_offload_gelform()->storage->delete( $remote_path );
 
-        // Main file, thumbnails, and the pre-scaling original (uploaded by sync).
-        $files = array( $main_file );
-
+        // Delete thumbnails from CDN.
         if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
+            $upload_dir = dirname( $main_file );
+
             foreach ( $metadata['sizes'] as $size_data ) {
-                $files[] = $upload_dir . '/' . $size_data['file'];
+                $thumb_file        = $upload_dir . '/' . $size_data['file'];
+                $thumb_remote_path = bunny_net_offload_gelform()->storage->path_to_remote_path( $thumb_file );
+                bunny_net_offload_gelform()->storage->delete( $thumb_remote_path );
             }
         }
 
-        if ( ! empty( $metadata['original_image'] ) ) {
-            $files[] = $upload_dir . '/' . $metadata['original_image'];
-        }
-
-        foreach ( array_unique( $files ) as $file ) {
-            $remote_path = $storage->path_to_remote_path( $file );
-            $storage->delete( $remote_path );
-
-            // Deleting from storage doesn't clear the pull zone's edge cache.
-            // Without a purge, a new upload with the same filename (common after
-            // delete + re-upload) is served as the old cached file until TTL expiry.
-            if ( $was_synced ) {
-                $cdn_url = $storage->get_cdn_url( $remote_path );
-
-                if ( $cdn_url ) {
-                    $purged = bunny_net_offload_gelform()->api->purge_url( $cdn_url, true );
-
-                    if ( is_wp_error( $purged ) ) {
-                        bunny_net_offload_gelform()->log( sprintf( 'Failed to purge %s: %s', $cdn_url, $purged->get_error_message() ), 'error' );
-                    }
-                }
-            }
-        }
+        // Deleting from storage doesn't clear the pull zone's edge cache. Without
+        // a purge, a new upload with the same filename (common after delete +
+        // re-upload) is served as the old cached file until TTL expiry.
+        $this->purge_attachment_cache( $main_file, $metadata );
 
         // Clean up post meta.
         delete_post_meta( $attachment_id, '_bnog_cdn_url' );
@@ -278,6 +261,36 @@ class BNOG_Media_Handler {
                 $wpdb->esc_like( '_bnog_cdn_url_' ) . '%'
             )
         );
+    }
+
+    /**
+     * Purge every CDN URL belonging to an attachment from the pull zone's edge cache.
+     *
+     * Uses one wildcard purge on the filename stem (e.g. ".../2026/12/photo*"),
+     * which covers the main file, -scaled, every -WxH size, and a PNG-to-JPEG
+     * renamed copy. It may also purge unrelated files sharing the stem
+     * (photo-banner.jpg); that only costs a cache miss. One async call per
+     * attachment keeps bulk deletes from blocking on hundreds of API requests.
+     * Failures are logged by the API class (WP_DEBUG only) and never block.
+     *
+     * @param string $main_file Local path of the attachment's main file.
+     * @param array  $metadata  Attachment metadata.
+     */
+    private function purge_attachment_cache( $main_file, $metadata ) {
+        $source = ! empty( $metadata['original_image'] ) ? $metadata['original_image'] : basename( $main_file );
+        $stem   = pathinfo( $source, PATHINFO_FILENAME );
+
+        if ( '' === $stem ) {
+            return;
+        }
+
+        $storage     = bunny_net_offload_gelform()->storage;
+        $remote_stem = $storage->path_to_remote_path( dirname( $main_file ) . '/' . $stem );
+        $cdn_url     = $storage->get_cdn_url( $remote_stem );
+
+        if ( $cdn_url ) {
+            bunny_net_offload_gelform()->api->purge_url( $cdn_url . '*', true );
+        }
     }
 
     /**
@@ -621,6 +634,10 @@ class BNOG_Media_Handler {
             return true;
         }
 
+        // A re-sync (e.g. Resize & re-sync) overwrites objects at the same remote
+        // paths, so the edge cache must be purged afterwards.
+        $was_synced = (bool) get_post_meta( $attachment_id, '_bnog_synced', true );
+
         // Process image if resize option is enabled.
         if ( $resize_before_sync && bunny_net_offload_gelform()->image_processor->is_processable_image( $main_file ) ) {
             $processed = bunny_net_offload_gelform()->image_processor->process( $main_file );
@@ -730,6 +747,10 @@ class BNOG_Media_Handler {
         // Save updated metadata if thumbnails were resized.
         if ( $metadata_updated ) {
             wp_update_attachment_metadata( $attachment_id, $metadata );
+        }
+
+        if ( $was_synced ) {
+            $this->purge_attachment_cache( $main_file, $metadata );
         }
 
         // Delete local files if keep_local_files is disabled.
