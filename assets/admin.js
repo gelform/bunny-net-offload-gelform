@@ -445,11 +445,19 @@
                     $spinner.removeClass('is-active');
 
                     if (response.success) {
-                        $message.text(bnogAdmin.strings.resizeCompressQueued).addClass('success');
-                        // Reload page to show sync progress UI
+                        $message.text(response.data.message || bnogAdmin.strings.resizeCompressQueued);
+
+                        // Nothing was queued, so there is no progress to show
+                        if (!response.data.total) {
+                            $btn.prop('disabled', false);
+                            return;
+                        }
+
+                        $message.addClass('success');
+                        // Reload page to show sync progress UI (later if there is a skipped count to read)
                         setTimeout(function() {
                             window.location.reload();
-                        }, 1500);
+                        }, response.data.skipped ? 5000 : 1500);
                     } else {
                         $message.text(response.data.message || bnogAdmin.strings.error).addClass('error');
                         $btn.prop('disabled', false);

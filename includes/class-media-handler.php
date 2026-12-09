@@ -59,7 +59,7 @@ class BNOG_Media_Handler {
         add_action( 'add_attachment', array( $this, 'process_attachment' ), 10, 1 );
 
         // Process intermediate sizes.
-        add_filter( 'wp_generate_attachment_metadata', array( $this, 'process_thumbnails' ), 10, 2 );
+        add_filter( 'wp_generate_attachment_metadata', array( $this, 'process_thumbnails' ), 10, 3 );
 
         // Handle attachment deletion.
         add_action( 'delete_attachment', array( $this, 'handle_delete' ), 10, 1 );
@@ -159,11 +159,13 @@ class BNOG_Media_Handler {
     /**
      * Process thumbnails after they're generated.
      *
-     * @param array $metadata     Attachment metadata.
-     * @param int   $attachment_id Attachment ID.
+     * @param array  $metadata      Attachment metadata.
+     * @param int    $attachment_id Attachment ID.
+     * @param string $context       'create' from wp_generate_attachment_metadata(), 'update'
+     *                              from wp_update_image_subsizes() and the REST finalize endpoint.
      * @return array Modified metadata.
      */
-    public function process_thumbnails( $metadata, $attachment_id ) {
+    public function process_thumbnails( $metadata, $attachment_id, $context = 'create' ) {
         // Skip if not configured.
         if ( ! bunny_net_offload_gelform()->is_configured() ) {
             return $metadata;
@@ -186,6 +188,19 @@ class BNOG_Media_Handler {
             return $metadata;
         }
 
+        // Regenerating an attachment that is already on the CDN (thumbnail regeneration,
+        // in-place file replacement) overwrites objects at the same remote paths, so the
+        // edge cache must be purged afterwards. Not for 'update': it normally just adds
+        // missing sizes, and WP 7.1+ fires it right after 'create' for uploads processed
+        // in the browser. Known gap: wp_update_image_subsizes() rebuilds every size when
+        // the stored metadata was empty, but has already saved the new metadata by the
+        // time this filter runs, so that case can't be told apart here.
+        //
+        // _bnog_synced alone isn't enough: it stays unset when the main file failed to
+        // upload but some sizes succeeded, so also look for _bnog_cdn_url(_{size}).
+        $cdn_meta    = preg_grep( '/^_bnog_(synced$|cdn_url)/', array_keys( (array) get_post_meta( $attachment_id ) ) );
+        $needs_purge = 'update' !== $context && ! empty( $cdn_meta );
+        $uploaded    = false;
         $keep_local_files = ! empty( $config['keep_local_files'] );
         $uploaded_files   = array();
         $upload_failed    = false;
@@ -195,6 +210,7 @@ class BNOG_Media_Handler {
         $cdn_url     = bunny_net_offload_gelform()->storage->upload( $main_file, $remote_path );
 
         if ( ! is_wp_error( $cdn_url ) ) {
+            $uploaded = true;
             update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
             $uploaded_files[] = $main_file;
         } else {
@@ -217,12 +233,18 @@ class BNOG_Media_Handler {
                 $thumb_cdn_url     = bunny_net_offload_gelform()->storage->upload( $thumb_file, $thumb_remote_path );
 
                 if ( ! is_wp_error( $thumb_cdn_url ) ) {
+                    $uploaded = true;
                     update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
                     $uploaded_files[] = $thumb_file;
                 } else {
                     $upload_failed = true;
                 }
             }
+        }
+
+        // Purge even if some uploads failed: the others were still overwritten.
+        if ( $needs_purge && $uploaded ) {
+            $this->purge_attachment_cache( $main_file, $metadata );
         }
 
         // The main file is not on the CDN, or local files are going to be deleted but
@@ -316,6 +338,10 @@ class BNOG_Media_Handler {
     private function purge_attachment_cache( $main_file, $metadata ) {
         $source = ! empty( $metadata['original_image'] ) ? $metadata['original_image'] : basename( $main_file );
         $stem   = pathinfo( $source, PATHINFO_FILENAME );
+
+        // Regenerating without scaling drops original_image but keeps photo-scaled.jpg
+        // as the main file, while the sizes are still named after photo.jpg.
+        $stem = preg_replace( '/^(.+?)(-scaled|-rotated)+$/', '$1', $stem );
 
         if ( '' === $stem ) {
             return;
@@ -754,6 +780,11 @@ class BNOG_Media_Handler {
         $main_file = get_attached_file( $attachment_id );
 
         if ( ! $main_file || ! file_exists( $main_file ) ) {
+            // Already on the CDN with its local copy removed: nothing to do, and not a missing file.
+            if ( get_post_meta( $attachment_id, '_bnog_synced', true ) && get_post_meta( $attachment_id, '_bnog_cdn_url', true ) ) {
+                return 'skipped';
+            }
+
             // Mark as synced anyway so it doesn't keep showing as "waiting to sync".
             // The file doesn't exist locally, so there's nothing to sync.
             update_post_meta( $attachment_id, '_bnog_synced', true );
@@ -828,12 +859,30 @@ class BNOG_Media_Handler {
         $metadata         = wp_get_attachment_metadata( $attachment_id );
         $metadata_updated = false;
         $thumb_files      = array();
+        $synced_files     = array(); // Original size filename => first size name and its CDN URL.
         $upload_error     = null;
 
         if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
             $upload_dir = dirname( $main_file );
 
             foreach ( $metadata['sizes'] as $size_name => $size_data ) {
+                // Sizes with the same dimensions share one file. Reuse the first one's
+                // result: a converted PNG no longer exists under its old name.
+                if ( isset( $synced_files[ $size_data['file'] ] ) ) {
+                    list( $first_size, $thumb_cdn_url ) = $synced_files[ $size_data['file'] ];
+
+                    foreach ( array( 'file', 'mime-type', 'width', 'height' ) as $key ) {
+                        if ( isset( $metadata['sizes'][ $first_size ][ $key ] ) ) {
+                            $metadata['sizes'][ $size_name ][ $key ] = $metadata['sizes'][ $first_size ][ $key ];
+                        }
+                    }
+
+                    if ( ! is_wp_error( $thumb_cdn_url ) ) {
+                        update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
+                    }
+                    continue;
+                }
+
                 $thumb_file = $upload_dir . '/' . $size_data['file'];
 
                 if ( ! file_exists( $thumb_file ) ) {
@@ -881,6 +930,8 @@ class BNOG_Media_Handler {
                     // for a file converted just now, or in the failed sync being retried.
                     $upload_error = $thumb_cdn_url;
                 }
+
+                $synced_files[ $size_data['file'] ] = array( $size_name, $thumb_cdn_url );
             }
         }
 
