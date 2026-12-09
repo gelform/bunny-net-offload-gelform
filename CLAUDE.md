@@ -23,7 +23,7 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 
 ### Key Settings
 - `sync_all_files` - When enabled, syncs all file types; when disabled, only images (`image/*`)
-- `keep_local_files` - Whether to keep files locally after CDN upload. When off, local files are deleted only once the main file and every thumbnail are on the CDN; `original_image` (the full-size original of a `-scaled` image) is never uploaded or deleted. Known gaps with this off are listed under v1.0.23
+- `keep_local_files` - Whether to keep files locally after CDN upload. When off, local files are deleted only once the main file and every thumbnail are on the CDN; `original_image` (the full-size original of a `-scaled` image) is never uploaded or deleted. Known gaps are listed under v1.0.24
 - `auto_updates` - Custom auto-update toggle (WordPress native doesn't work for GitHub plugins)
 
 ## Testing
@@ -35,7 +35,24 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **UIlicious E2E tests**: `tests/uilicious/*.test.js` — run via UIlicious dashboard
 - **Testing guide**: See `TESTING.md` for setup, manual checklists, and CI info
 
-## Recent Changes (v1.0.12 - v1.0.23)
+## Recent Changes (v1.0.12 - v1.0.24)
+
+### v1.0.24 - Sync queue robustness, uploads without local files
+- **Missing queue job (#34):** `ensure_queue_scheduled()` on `init` restores the recurring `bnog_process_queue` event. Core drops it when cron runs while the plugin isn't loaded (unknown `every_minute` schedule), and updates don't run `activate()`. A sync left with `running` true resumes by itself.
+- **Killed and overlapping runs (#31):** `process_queue()` holds a MySQL lock (`GET_LOCK`) and records the current item as `in_flight` in `bnog_sync_status`. An item left there means PHP was killed; that counts as an attempt only if it was the first item of its run. `sync_id` tells syncs apart, so a run never writes results into a newer sync.
+- **Delete Local Files (#31):** rechecks `_bnog_synced` right before deleting, and continues after a killed batch.
+- **New uploads with `keep_local_files` off (#32):** the queue leaves an attachment alone until `_bnog_wait_until`. Browser-processed uploads (WP 7.1+) are offloaded at finalize, or by the one-off `bnog_finish_browser_upload` event if that never comes. Sizes of any file type are uploaded, including PDF previews and animated GIF videos and posters.
+- **Originals from the browser (#32):** the main file uploaded before the browser replaces it is remembered in `_bnog_early_upload` and removed from the CDN once replaced. It can contain the photo's location.
+- **Shared files (#32):** `handle_delete()` keeps CDN files that another attachment uses (WPML, Polylang). If that query fails, everything counts as in use.
+- **Custom CDN domain (#35):** every save emptied it because of a broken regex.
+- **Known issues, not fixed yet:**
+  - Files stranded by earlier versions with `keep_local_files` off are not repaired: they are marked synced.
+  - With `keep_local_files` on, a thumbnail that fails to upload on an image's first sync is not retried: the image is marked synced.
+  - If PHP is killed while a PNG-to-JPEG conversion updates references, the remaining ones keep pointing at the deleted PNG.
+  - Resizing writes over the original in place, so a kill during the write can leave a damaged file that is then uploaded.
+  - Resizing with GD still drops metadata and colour profiles.
+  - A new upload can take the name of an offloaded PDF preview or GIF poster and overwrite it on the CDN.
+  - Purges use the b-cdn.net hostname. Whether that clears files cached under a custom domain is unverified.
 
 ### v1.0.23 - Data loss, sync queue and PNG-to-JPEG fixes
 - **CDN folder deletion (#33):** deleting an attachment with an image size without a filename sent a DELETE for its whole month's folder, which Bunny deletes recursively. Such sizes are skipped, and `BNOG_Bunny_Storage::delete()` refuses any path that could be a folder. Keep that check when changing delete code.
@@ -47,14 +64,6 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **Compression (#28):** JPEG and WebP within the size limits are re-encoded if that saves at least 10% / 25%. Metadata and colour profile must survive, otherwise the file is left alone. Resizing now rotates photos by their EXIF orientation, and PNG-to-JPEG uses the configured JPEG quality.
 - **Regenerated thumbnails (#25):** `process_thumbnails()` purges the edge cache when the attachment was already on the CDN. The purge stem drops `-scaled` / `-rotated`.
 - **Resize and Compress Files (#24):** queues only images that have a local file and reports how many were skipped.
-- **Known issues, not fixed yet:**
-  - With `keep_local_files` off: WP 7.1+ browser-processed uploads never get their thumbnails onto the CDN, and a large image's original can be uploaded and deleted; new AVIF and PDF uploads miss their sizes; media imported with old dates can lose its sizes if a sync is running; a second attachment sharing a file can't sync after the first.
-  - An attachment that kills PHP (memory, timeout) stays first in the queue and blocks it, because attempts are recorded only after `sync_attachment()` returns.
-  - With `keep_local_files` on, a thumbnail that fails to upload on an image's first sync is not retried: the image is marked synced.
-  - If PHP is killed while a PNG-to-JPEG conversion updates references, the remaining ones keep pointing at the deleted PNG.
-  - Deleting one of several attachments that share a file (WPML, Polylang) deletes the CDN files the others use.
-  - Resizing writes over the original in place, so a kill during the write can leave a damaged file that is then uploaded.
-  - Resizing with GD still drops metadata and colour profiles.
 
 ### v1.0.22 - Purge edge cache when an attachment is deleted
 - Bug: `handle_delete()` removed files from Bunny storage but never purged the pull zone's edge cache. Deleting an attachment and re-uploading a file with the same name (same CDN URL) kept serving the old cached file until TTL expiry. Seen on pausetab.com with a re-compressed OG image.
