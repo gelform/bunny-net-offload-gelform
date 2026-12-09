@@ -141,7 +141,10 @@ class BNOG_Media_Handler {
         $ext  = false === $dot ? '' : substr( $filename, $dot );
         $name = false === $dot ? $filename : substr( $filename, 0, $dot );
 
-        if ( '' === $name ) {
+        // Core always numbers names like photo-300x200 and photo-scaled. One without a
+        // number was restored by the REST API while it adds a size to an existing
+        // attachment (WP 7.1+), so the name already belongs to that attachment.
+        if ( '' === $name || preg_match( '/-(?:\d+x\d+|scaled|rotated)$/', $name ) ) {
             return $filename;
         }
 
@@ -156,7 +159,7 @@ class BNOG_Media_Handler {
 
         // The next numbers must be free on disk too.
         $files = is_dir( $dir ) ? scandir( $dir ) : array();
-        $taken = $this->reserve_filenames( (array) $files, $taken );
+        $taken = $this->reserve_filenames( (array) $files, $stem, $taken );
 
         do {
             $number = (int) $number + 1;
@@ -169,7 +172,10 @@ class BNOG_Media_Handler {
     /**
      * Get the filenames used by attachments in a folder that could clash with a name.
      *
-     * One query covers every numbered variant of the name.
+     * Covers every numbered variant of the name at once. PDF previews
+     * (report-pdf.jpg for report.pdf) are deliberately not looked up: core asks for
+     * that name again whenever it regenerates the preview, without saying for which
+     * attachment, so the PDF would clash with itself and be renamed each time.
      *
      * @param string $subdir Folder relative to uploads, with trailing slash (empty for uploads itself).
      * @param string $stem   Filename without number and extension.
@@ -178,31 +184,18 @@ class BNOG_Media_Handler {
     private function get_attachment_filenames( $subdir, $stem ) {
         global $wpdb;
 
-        // A name like photo-300x200-1 or report-pdf can be a generated size of
-        // photo.jpg or report.pdf, recorded only in that attachment's metadata.
-        // Other names can be told from the main file, so skip the metadata for them.
-        $root          = preg_replace( '/-(?:\d+x\d+(?:-\d+)?|pdf)$/i', '', $stem );
-        $path          = $wpdb->esc_like( $subdir . $root );
-        $metadata_col  = '';
-        $metadata_join = '';
-
-        if ( $root !== $stem ) {
-            $metadata_col  = ', md.meta_value AS metadata';
-            $metadata_join = $wpdb->prepare(
-                "LEFT JOIN {$wpdb->postmeta} md ON md.post_id = pm.post_id AND md.meta_key = '_wp_attachment_metadata' AND md.meta_value LIKE %s",
-                '%"' . $wpdb->esc_like( $stem ) . '%'
-            );
-        }
+        // photo-300x200 can be a generated size of photo.jpg.
+        $root = preg_replace( '/-\d+x\d+(?:-\d+)?$/', '', $stem );
+        $path = $wpdb->esc_like( $subdir . $root );
 
         // Joining posts ignores meta left behind by deleted attachments. Any status
         // counts: a trashed attachment still owns its files.
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
         $rows = $wpdb->get_results(
-            "SELECT pm.meta_value AS file{$metadata_col} FROM {$wpdb->postmeta} pm
-            INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'attachment'
-            {$metadata_join} " .
             $wpdb->prepare(
-                "WHERE pm.meta_key = '_wp_attached_file' AND ( pm.meta_value = %s OR pm.meta_value LIKE %s OR pm.meta_value LIKE %s )",
+                "SELECT pm.post_id, pm.meta_value FROM {$wpdb->postmeta} pm
+                INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'attachment'
+                WHERE pm.meta_key = '_wp_attached_file' AND ( pm.meta_value = %s OR pm.meta_value LIKE %s OR pm.meta_value LIKE %s )",
                 $subdir . $root,
                 $path . '.%',
                 $path . '-%'
@@ -212,22 +205,57 @@ class BNOG_Media_Handler {
         $files = array();
 
         foreach ( (array) $rows as $row ) {
-            $file = substr( $row->file, strlen( $subdir ) );
+            $file = substr( $row->meta_value, strlen( $subdir ) );
 
             // Skip files in subfolders.
-            if ( false !== strpos( $file, '/' ) ) {
-                continue;
-            }
-
-            $files[]  = $file;
-            $metadata = empty( $row->metadata ) ? array() : maybe_unserialize( $row->metadata );
-
-            if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
-                $files = array_merge( $files, array_column( $metadata['sizes'], 'file' ) );
+            if ( false === strpos( $file, '/' ) ) {
+                $files[ (int) $row->post_id ] = $file;
             }
         }
 
-        return $this->reserve_filenames( $files );
+        $taken = $this->reserve_filenames( $files, $stem );
+
+        // The main file doesn't tell every name: after PNG-to-JPEG conversion,
+        // photo.jpg can still have a photo-300x300.png size or a photo.png original.
+        // Read in chunks, since a common name can match much of a large library.
+        foreach ( array_chunk( array_keys( $files ), 1000 ) as $post_ids ) {
+            $ids_sql = implode( ',', $post_ids );
+
+            // $ids_sql is integers only, cast above.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+            $values = $wpdb->get_col(
+                $wpdb->prepare(
+                    "SELECT meta_value FROM {$wpdb->postmeta}
+                    WHERE post_id IN ({$ids_sql}) AND meta_key IN ( '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ) AND meta_value LIKE %s",
+                    '%"' . $wpdb->esc_like( $stem ) . '%'
+                )
+            );
+
+            $names = array();
+
+            foreach ( $values as $value ) {
+                $value = maybe_unserialize( $value );
+
+                if ( ! is_array( $value ) ) {
+                    continue;
+                }
+
+                // Backup sizes are a plain list of sizes; metadata keeps them under 'sizes'.
+                $sizes = isset( $value['sizes'] ) && is_array( $value['sizes'] ) ? $value['sizes'] : $value;
+
+                foreach ( array_column( $sizes, 'file' ) as $name ) {
+                    $names[] = $name;
+                }
+
+                if ( ! empty( $value['original_image'] ) ) {
+                    $names[] = $value['original_image'];
+                }
+            }
+
+            $taken = $this->reserve_filenames( array_filter( $names, 'is_string' ), $stem, $taken );
+        }
+
+        return $taken;
     }
 
     /**
@@ -238,16 +266,22 @@ class BNOG_Media_Handler {
      * generated files could otherwise overwrite them.
      *
      * @param string[] $files Filenames.
+     * @param string   $stem  Only keep this name and its numbered variants, in any extension.
      * @param array    $taken Lookup to add to.
      * @return array Lowercase filenames as keys.
      */
-    private function reserve_filenames( $files, $taken = array() ) {
+    private function reserve_filenames( $files, $stem, $taken = array() ) {
+        $variant = '/^' . preg_quote( strtolower( $stem ), '/' ) . '(?:-\d+)?(?:\.[^.]+)?$/';
+
         foreach ( $files as $file ) {
             $file = strtolower( $file );
 
             do {
-                $taken[ $file ] = true;
-                $file           = preg_replace( '/-(?:\d+x\d+|scaled|rotated|e\d{13})(\.[^.]+)$/', '$1', $file, 1, $count );
+                if ( preg_match( $variant, $file ) ) {
+                    $taken[ $file ] = true;
+                }
+
+                $file = preg_replace( '/-(?:\d+x\d+|scaled|rotated|e\d{13})(\.[^.]+)$/', '$1', $file, 1, $count );
             } while ( $count );
         }
 

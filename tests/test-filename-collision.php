@@ -10,6 +10,33 @@
  * @package BunnyNetOffloadGelform
  */
 
+require_once ABSPATH . WPINC . '/class-wp-image-editor.php';
+require_once ABSPATH . WPINC . '/class-wp-image-editor-gd.php';
+
+/**
+ * Image editor that "renders" any PDF as a test photo, so PDF previews can be
+ * tested without Imagick and Ghostscript.
+ */
+class BNOG_Fake_PDF_Editor extends WP_Image_Editor_GD {
+
+	public static function supports_mime_type( $mime_type ) {
+		return 'application/pdf' === $mime_type || parent::supports_mime_type( $mime_type );
+	}
+
+	public function load() {
+		$file = $this->file;
+
+		if ( '.pdf' === substr( $file, -4 ) ) {
+			$this->file = DIR_TESTDATA . '/images/canola.jpg';
+		}
+
+		$loaded     = parent::load();
+		$this->file = $file;
+
+		return $loaded;
+	}
+}
+
 class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 
 	/**
@@ -70,9 +97,10 @@ class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 	}
 
 	public function test_second_upload_does_not_overwrite_offloaded_attachment() {
-		$first  = $this->upload( 'photo.jpg' );
+		$first = $this->upload( 'photo.jpg' );
 		$this->assertFileDoesNotExist( get_attached_file( $first ) );
-		$second = $this->upload( 'photo.jpg' );
+		$first_puts = $this->requested_urls( 'PUT' );
+		$second     = $this->upload( 'photo.jpg' );
 
 		$this->assertSame( 'photo.jpg', basename( get_attached_file( $first ) ) );
 		$this->assertSame( 'photo-1.jpg', basename( get_attached_file( $second ) ) );
@@ -83,7 +111,9 @@ class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 
 		// Deleting one attachment leaves the other's objects alone.
 		wp_delete_attachment( $second, true );
-		$this->assertEmpty( $this->requested_urls( 'DELETE', '/photo.jpg' ) );
+		$this->assertGreaterThan( 1, count( $first_puts ), 'The first upload should include sizes.' );
+		$this->assertNotEmpty( $this->requested_urls( 'DELETE' ) );
+		$this->assertEmpty( array_intersect( $this->requested_urls( 'DELETE' ), $first_puts ) );
 	}
 
 	public function test_name_is_reused_after_the_attachment_is_deleted() {
@@ -154,14 +184,161 @@ class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * Names stored only in attachment metadata: a size converted from PNG, and a PDF preview.
+	 * Names that can't be told from the main file.
+	 *
+	 * @dataProvider data_metadata_names
+	 *
+	 * @param string $main     Main file of the offloaded attachment.
+	 * @param array  $metadata Its metadata.
+	 * @param string $name     Requested name.
+	 * @param string $expected Name that should be given.
 	 */
-	public function test_generated_size_names_are_taken() {
-		$this->create_offloaded( '2026/12/photo.jpg', array( 'sizes' => array( 'medium' => array( 'file' => 'photo-300x200-1.jpg' ) ) ) );
-		$this->create_offloaded( '2026/12/report.pdf', array( 'sizes' => array( 'full' => array( 'file' => 'report-pdf.jpg' ) ) ) );
+	public function test_names_in_metadata_are_taken( $main, $metadata, $name, $expected ) {
+		$this->create_offloaded( '2026/12/' . $main, $metadata );
 
-		$this->assertSame( 'photo-300x200-2.jpg', wp_unique_filename( $this->dir, 'photo-300x200.jpg' ) );
-		$this->assertSame( 'report-pdf-1.jpg', wp_unique_filename( $this->dir, 'report-pdf.jpg' ) );
+		$this->assertSame( $expected, wp_unique_filename( $this->dir, $name ) );
+	}
+
+	public function data_metadata_names() {
+		$sizes = function ( $file ) {
+			return array( 'sizes' => array( 'medium' => array( 'file' => $file ) ) );
+		};
+
+		return array(
+			'size left as PNG after conversion'    => array( 'photo.jpg', $sizes( 'photo-300x300.png' ), 'photo.png', 'photo-1.png' ),
+			'size of a numbered main file'         => array( 'photo-1.jpg', $sizes( 'photo-300x300.jpg' ), 'photo.jpg', 'photo-2.jpg' ),
+			'size converted from PNG'              => array( 'photo.jpg', $sizes( 'photo-300x200-1.jpg' ), 'photo-300x200.jpg', 'photo-300x200-2.jpg' ),
+			'original of a converted -scaled file' => array( 'big-scaled-1.jpg', array( 'original_image' => 'big.png' ), 'big.png', 'big-1.png' ),
+		);
+	}
+
+	/**
+	 * An edited PNG that was then converted keeps its original only in the backup sizes.
+	 */
+	public function test_backup_names_are_taken() {
+		$attachment_id = $this->create_offloaded( '2026/12/photo-e1765300000123.jpg' );
+		update_post_meta( $attachment_id, '_wp_attachment_backup_sizes', array( 'full-orig' => array( 'file' => 'photo.png' ) ) );
+
+		$this->assertSame( 'photo-1.png', wp_unique_filename( $this->dir, 'photo.png' ) );
+	}
+
+	/**
+	 * Regenerate an attachment's sizes like `wp media regenerate`: delete the old
+	 * size files, then generate while the old metadata is still stored.
+	 *
+	 * @param int $attachment_id Attachment ID.
+	 * @return string[] Size filenames.
+	 */
+	private function regenerate( $attachment_id ) {
+		$file = get_attached_file( $attachment_id );
+
+		foreach ( $this->size_files( $attachment_id ) as $size_file ) {
+			wp_delete_file( dirname( $file ) . '/' . $size_file );
+		}
+
+		wp_update_attachment_metadata( $attachment_id, wp_generate_attachment_metadata( $attachment_id, $file ) );
+
+		return $this->size_files( $attachment_id );
+	}
+
+	/**
+	 * Size filenames of an attachment, keyed by size name.
+	 *
+	 * @param int $attachment_id Attachment ID.
+	 * @return string[]
+	 */
+	private function size_files( $attachment_id ) {
+		return wp_list_pluck( wp_get_attachment_metadata( $attachment_id )['sizes'], 'file' );
+	}
+
+	/**
+	 * @dataProvider data_sync_all_files
+	 *
+	 * @param bool $sync_all Whether PDFs are synced to the CDN.
+	 */
+	public function test_pdf_preview_names_are_stable_across_regeneration( $sync_all ) {
+		$this->configure_plugin( array( 'sync_all_files' => $sync_all ) );
+		add_filter(
+			'wp_image_editors',
+			function () {
+				return array( 'BNOG_Fake_PDF_Editor' );
+			}
+		);
+		file_put_contents( $this->dir . '/report.pdf', '%PDF-1.4' );
+		$attachment_id = self::factory()->attachment->create_object( '2026/12/report.pdf', 0, array( 'post_mime_type' => 'application/pdf' ) );
+		wp_update_attachment_metadata( $attachment_id, wp_generate_attachment_metadata( $attachment_id, $this->dir . '/report.pdf' ) );
+
+		$files = $this->size_files( $attachment_id );
+		$this->assertSame( 'report-pdf.jpg', $files['full'] );
+		$this->assertSame( $sync_all, (bool) get_post_meta( $attachment_id, '_bnog_synced', true ) );
+
+		$this->assertSame( $files, $this->regenerate( $attachment_id ) );
+		$this->assertSame( $files, $this->regenerate( $attachment_id ) );
+	}
+
+	public function data_sync_all_files() {
+		return array(
+			'local'  => array( false ),
+			'synced' => array( true ),
+		);
+	}
+
+	/**
+	 * A transparent PNG whose cropped thumbnail is opaque: re-sync converts only the thumbnail.
+	 */
+	public function test_converted_names_are_stable_across_regeneration_and_resync() {
+		$this->configure_plugin( array( 'convert_png_to_jpg' => true ) );
+		$image = imagecreatetruecolor( 900, 300 );
+		imagealphablending( $image, false );
+		imagesavealpha( $image, true );
+		imagefill( $image, 0, 0, imagecolorallocatealpha( $image, 255, 0, 0, 0 ) );
+		imagefilledrectangle( $image, 0, 0, 200, 299, imagecolorallocatealpha( $image, 0, 0, 0, 127 ) );
+		imagepng( $image, $this->dir . '/logo.png' );
+		if ( PHP_VERSION_ID < 80000 ) { imagedestroy( $image ); } // No-op (and deprecated) since PHP 8.0.
+
+		$attachment_id = self::factory()->attachment->create_object( '2026/12/logo.png', 0, array( 'post_mime_type' => 'image/png' ) );
+		wp_update_attachment_metadata( $attachment_id, wp_generate_attachment_metadata( $attachment_id, $this->dir . '/logo.png' ) );
+		$handler   = bunny_net_offload_gelform()->media_handler;
+		$generated = $this->size_files( $attachment_id );
+
+		$this->assertTrue( $handler->sync_attachment( $attachment_id, true ) );
+		$converted = $this->size_files( $attachment_id );
+		$this->assertSame( 'logo-150x150-1.jpg', $converted['thumbnail'] );
+		$this->assertSame( 'logo-300x100.png', $converted['medium'] );
+
+		$this->assertSame( $generated, $this->regenerate( $attachment_id ) );
+		$this->assertTrue( $handler->sync_attachment( $attachment_id, true ) );
+		$this->assertSame( $converted, $this->size_files( $attachment_id ) );
+		$this->assertSame( 'logo.png', basename( get_attached_file( $attachment_id ) ) );
+	}
+
+	/**
+	 * WordPress 7.1+ uploads sizes made in the browser one by one for an existing
+	 * attachment, and drops the number wp_unique_filename() adds to their names.
+	 */
+	public function test_size_sideloaded_for_its_own_attachment_keeps_its_name() {
+		if ( ! method_exists( 'WP_REST_Attachments_Controller', 'sideload_item' ) ) {
+			$this->markTestSkipped( 'Needs the REST sideload endpoint.' );
+		}
+
+		$attachment_id = $this->create_offloaded( '2026/12/photo.jpg', array( 'sizes' => array( 'medium' => array( 'file' => 'photo-300x225.jpg' ) ) ) );
+		$editor        = wp_get_image_editor( DIR_TESTDATA . '/images/canola.jpg' );
+		$editor->resize( 300, 300 );
+		$size = $editor->save( get_temp_dir() . 'bnog-sideload.jpg' );
+
+		$request = new WP_REST_Request( 'POST', "/wp/v2/media/{$attachment_id}/sideload" );
+		$request->set_param( 'id', $attachment_id );
+		$request->set_param( 'image_size', 'medium' );
+		$request->set_param( 'convert_format', false );
+		$request->set_header( 'Content-Type', 'image/jpeg' );
+		$request->set_header( 'Content-Disposition', 'attachment; filename=photo-300x225.jpg' );
+		$request->set_body( file_get_contents( $size['path'] ) );
+		unlink( $size['path'] );
+
+		$response = ( new WP_REST_Attachments_Controller( 'attachment' ) )->sideload_item( $request );
+
+		$this->assertNotWPError( $response );
+		$this->assertSame( 'photo-300x225.jpg', $response->get_data()['file'] );
 	}
 
 	/**
@@ -226,7 +403,7 @@ class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 		$this->assertSame( 'photo.jpg', wp_unique_filename( $this->dir, 'photo.jpg' ) );
 	}
 
-	public function test_runs_one_query_however_many_names_are_taken() {
+	public function test_query_count_does_not_grow_with_taken_names() {
 		global $wpdb;
 		$this->create_offloaded( '2026/12/photo.jpg' );
 		for ( $i = 1; $i <= 20; $i++ ) {
@@ -235,6 +412,6 @@ class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 
 		$queries = $wpdb->num_queries;
 		$this->assertSame( 'photo-21.jpg', wp_unique_filename( $this->dir, 'photo.jpg' ) );
-		$this->assertSame( 1, $wpdb->num_queries - $queries );
+		$this->assertSame( 2, $wpdb->num_queries - $queries );
 	}
 }
