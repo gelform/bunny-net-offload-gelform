@@ -49,19 +49,11 @@ class BNOG_Media_Handler {
     const NEW_IMAGE_WAIT = 600;
 
     /**
-     * Option holding the expiry time of the lock that keeps queue runs from overlapping.
-     *
-     * @var string
-     */
-    const LOCK_OPTION = 'bnog_queue_lock';
-
-    /**
-     * How long the lock lasts unless renewed, in seconds. It is renewed before each file,
-     * and uploading one takes at most about 4 minutes: 4 tries of 60 seconds.
+     * How many errors in a row pause the sync.
      *
      * @var int
      */
-    const LOCK_TIME = 300;
+    const MAX_ERRORS = 50;
 
     /**
      * Regex: a path separator in a stored reference, also JSON-escaped (\/) or URL-encoded (%2F).
@@ -76,13 +68,6 @@ class BNOG_Media_Handler {
      * @var string
      */
     const REFERENCE_HYPHEN = '(?:-|\\\\u002[Dd])';
-
-    /**
-     * Value of the queue lock held by this request, or an empty string.
-     *
-     * @var string
-     */
-    private $queue_lock = '';
 
     /**
      * Constructor.
@@ -619,110 +604,66 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Move attachment to the end of the upload queue, in one write so it can't get lost.
+     * Move attachment to the end or the front of the upload queue, if it is still queued.
      *
-     * @param int $attachment_id Attachment ID.
-     * @return bool False if it is no longer queued, e.g. after a Stop.
+     * @param int  $attachment_id Attachment ID.
+     * @param bool $to_front      Whether to move it to the front.
      */
-    private function move_to_end_of_queue( $attachment_id ) {
+    private function move_in_queue( $attachment_id, $to_front = false ) {
         $queue = $this->get_fresh_option( self::QUEUE_OPTION );
-        $rest  = array_diff( $queue, array( $attachment_id ) );
+        $item  = array( $attachment_id );
+        $rest  = array_diff( $queue, $item );
 
-        if ( count( $rest ) === count( $queue ) ) {
-            return false;
+        // Not if a Stop emptied the queue.
+        if ( count( $rest ) < count( $queue ) ) {
+            update_option( self::QUEUE_OPTION, $to_front ? array_merge( $item, $rest ) : array_merge( $rest, $item ), false );
         }
-
-        $rest[] = $attachment_id;
-        update_option( self::QUEUE_OPTION, array_values( $rest ), false );
-
-        return true;
     }
 
     /**
-     * Take the queue lock, unless another run holds it.
+     * Get the name of the lock that keeps queue runs from overlapping.
      *
-     * Uses the options table directly: only the database can tell which of two
-     * simultaneous requests was first.
+     * MySQL locks are shared by the whole server, so the name must be unique to this site.
      *
-     * @return bool
+     * @return string At most 64 characters.
      */
-    private function acquire_queue_lock() {
+    private function get_queue_lock_name() {
         global $wpdb;
 
-        $lock = $this->get_new_lock_value();
-
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $inserted = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", self::LOCK_OPTION, $lock ) );
-
-        if ( $inserted ) {
-            $this->queue_lock = $lock;
-            return true;
-        }
-
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $current = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::LOCK_OPTION ) );
-
-        // An expired lock was left behind by a run that was killed.
-        return null !== $current && (float) $current < microtime( true ) && $this->replace_queue_lock( $current );
+        return 'bnog_queue_' . md5( DB_NAME . '|' . $wpdb->prefix );
     }
 
     /**
-     * Replace a lock with a new one, unless another run did so first.
+     * Take the queue lock, or check that this request still has it.
      *
-     * @param string $old_lock Current lock value: this request's own, or an expired one.
-     * @return bool
+     * MySQL frees the lock when the connection ends, so a killed run can't leave it
+     * behind. wpdb may also have reconnected during a long upload: then take it again.
+     *
+     * @return bool False if another run has the lock.
      */
-    private function replace_queue_lock( $old_lock ) {
+    private function hold_queue_lock() {
         global $wpdb;
 
-        $lock = $this->get_new_lock_value();
-
+        $name       = $this->get_queue_lock_name();
+        $suppressed = $wpdb->suppress_errors();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $replaced = $wpdb->update(
-            $wpdb->options,
-            array( 'option_value' => $lock ),
-            array(
-                'option_name'  => self::LOCK_OPTION,
-                'option_value' => $old_lock,
-            )
-        );
+        $held = $wpdb->get_var( $wpdb->prepare( 'SELECT IF( IS_USED_LOCK( %s ) = CONNECTION_ID(), 1, GET_LOCK( %s, 0 ) )', $name, $name ) );
+        $wpdb->suppress_errors( $suppressed );
 
-        if ( ! $replaced ) {
-            return false;
-        }
-
-        $this->queue_lock = $lock;
-        return true;
+        // NULL: this database doesn't support locks, so do without.
+        return null === $held || 1 === (int) $held;
     }
 
     /**
-     * Release the queue lock if this request still holds it.
+     * Release the queue lock, if this request has it.
      */
     private function release_queue_lock() {
         global $wpdb;
 
-        if ( '' === $this->queue_lock ) {
-            return;
-        }
-
+        $suppressed = $wpdb->suppress_errors();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $wpdb->delete(
-            $wpdb->options,
-            array(
-                'option_name'  => self::LOCK_OPTION,
-                'option_value' => $this->queue_lock,
-            )
-        );
-        $this->queue_lock = '';
-    }
-
-    /**
-     * Get a lock value: its expiry time, in microseconds so that it also identifies its owner.
-     *
-     * @return string
-     */
-    private function get_new_lock_value() {
-        return sprintf( '%.6F', microtime( true ) + self::LOCK_TIME );
+        $wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK( %s )', $this->get_queue_lock_name() ) );
+        $wpdb->suppress_errors( $suppressed );
     }
 
     /**
@@ -821,7 +762,7 @@ class BNOG_Media_Handler {
         }
 
         // WordPress starts the next cron run after a minute, even if this one is still busy.
-        if ( ! $this->acquire_queue_lock() ) {
+        if ( ! $this->hold_queue_lock() ) {
             if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
                 // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
                 error_log( '[Bunny.net Offload] process_queue: another run is still busy, skipping.' );
@@ -829,7 +770,7 @@ class BNOG_Media_Handler {
             return;
         }
 
-        // A fatal error skips "finally" but usually not this. If it does, the lock expires.
+        // A fatal error skips "finally", and a persistent connection would then keep the lock.
         register_shutdown_function(
             function () {
                 $this->release_queue_lock();
@@ -850,6 +791,10 @@ class BNOG_Media_Handler {
      * @param float $time_budget Seconds available, counted from then.
      */
     private function process_queue_items( $start_time, $time_budget ) {
+        if ( ! $this->recover_interrupted_item() ) {
+            return;
+        }
+
         $tried   = 0;
         $handled = array();
 
@@ -884,8 +829,8 @@ class BNOG_Media_Handler {
                     return;
                 }
 
-                // Another run took over because this one was stuck for too long.
-                if ( ! $this->replace_queue_lock( $this->queue_lock ) ) {
+                // The connection was lost and another run has started since.
+                if ( ! $this->hold_queue_lock() ) {
                     return;
                 }
 
@@ -896,96 +841,56 @@ class BNOG_Media_Handler {
                     continue;
                 }
 
-                // Move the item to the back and count the attempt before trying: if it kills
-                // PHP (memory or time limit), nothing after sync_attachment() runs.
-                if ( ! $this->move_to_end_of_queue( $attachment_id ) ) {
-                    continue;
-                }
-
                 $status = $this->get_fresh_option( self::STATUS_OPTION );
                 if ( empty( $status['running'] ) ) {
                     return;
                 }
 
-                $attempts = isset( $status['attempts'][ $attachment_id ] ) ? $status['attempts'][ $attachment_id ] : 0;
+                // Note what is being synced, for the next run in case this one is killed.
+                $in_flight = array(
+                    'id'    => $attachment_id,
+                    'first' => 0 === $tried,
+                    'token' => wp_generate_uuid4(),
+                );
 
-                // A normal last attempt ends below, so this one was killed.
-                if ( $attempts >= self::MAX_ATTEMPTS ) {
-                    update_option( self::STATUS_OPTION, $this->give_up( $status, $attachment_id ), false );
-                    $this->remove_from_queue( $attachment_id );
-                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-                    error_log( sprintf( '[Bunny.net Offload] Gave up on attachment %d: PHP stopped while syncing it, probably at its memory or time limit.', $attachment_id ) );
-                    continue;
-                }
-
-                $status['attempts'][ $attachment_id ] = $attempts + 1;
+                $status['in_flight'] = $in_flight;
                 update_option( self::STATUS_OPTION, $status, false );
                 ++$tried;
 
                 $result = $this->sync_attachment( $attachment_id, ! empty( $status['resize_before_sync'] ) );
 
-                // Only remove from queue if sync succeeded.
-                if ( ! is_wp_error( $result ) ) {
-                    $this->remove_from_queue( $attachment_id );
-
-                    if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
-                        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-                        error_log( sprintf( '[Bunny.net Offload] Synced attachment %d OK.', $attachment_id ) );
-                    }
-                } else {
+                if ( is_wp_error( $result ) ) {
                     // Log the error (always, not gated on WP_DEBUG).
                     // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
                     error_log( sprintf( '[Bunny.net Offload] Failed to sync attachment %d: %s', $attachment_id, $result->get_error_message() ) );
+                } elseif ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+                    error_log( sprintf( '[Bunny.net Offload] Synced attachment %d OK.', $attachment_id ) );
                 }
 
-                // Stopped during the upload: write nothing back.
+                // Write nothing back if the sync was stopped during the upload, if a new one
+                // was started (which replaces the status), or if another run took over.
                 $status = $this->get_fresh_option( self::STATUS_OPTION );
-                if ( empty( $status['running'] ) ) {
+                if ( empty( $status['running'] ) || ! isset( $status['in_flight'] ) || $status['in_flight'] !== $in_flight ) {
                     return;
                 }
 
-                if ( ! is_wp_error( $result ) ) {
-                    unset( $status['attempts'][ $attachment_id ] );
-
-                    // Only an upload proves that Bunny works, not a skipped file.
-                    if ( true === $result ) {
-                        $status['errors'] = 0;
+                if ( is_wp_error( $result ) ) {
+                    if ( ! $this->record_failure( $status, $attachment_id ) ) {
+                        return;
                     }
-
-                    update_option( self::STATUS_OPTION, $status, false );
                     continue;
                 }
 
-                // Give up after a few attempts, so one bad file can't keep the sync
-                // running. It stays unsynced, so the next sync tries it again.
-                // (Read again: a Stop and new Start during the upload reset the attempts.)
-                $attempts = isset( $status['attempts'][ $attachment_id ] ) ? $status['attempts'][ $attachment_id ] : 0;
-                $give_up  = $attempts >= self::MAX_ATTEMPTS;
+                unset( $status['in_flight'], $status['attempts'][ $attachment_id ] );
 
-                if ( $give_up ) {
-                    $status = $this->give_up( $status, $attachment_id );
-                }
-
-                // Track error count. If we've had too many consecutive errors, pause sync.
-                $status['errors'] = isset( $status['errors'] ) ? $status['errors'] + 1 : 1;
-
-                if ( $status['errors'] >= 50 ) {
-                    $status['running']       = false;
-                    $status['paused_reason'] = __( 'Sync paused due to too many errors. Check your file types and CDN configuration.', 'bunny-net-offload-gelform' );
+                // Only an upload proves that Bunny works, not a skipped file.
+                if ( true === $result ) {
+                    $status['errors'] = 0;
                 }
 
                 update_option( self::STATUS_OPTION, $status, false );
-
-                // Otherwise it waits at the end of the queue for the next run.
-                if ( $give_up ) {
-                    $this->remove_from_queue( $attachment_id );
-                }
-
-                if ( empty( $status['running'] ) ) {
-                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-                    error_log( '[Bunny.net Offload] Sync paused: 50+ errors.' );
-                    return;
-                }
+                $this->remove_from_queue( $attachment_id );
             }
 
             if ( empty( $this->get_fresh_option( self::QUEUE_OPTION ) ) ) {
@@ -1000,17 +905,77 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Record in the sync status that the sync gave up on an attachment.
+     * Deal with the item that the previous run was syncing when PHP was killed, if any.
      *
-     * @param array $status        Sync status.
-     * @param int   $attachment_id Attachment ID.
-     * @return array Updated sync status.
+     * Only call this while holding the queue lock: otherwise that run may still be busy.
+     *
+     * @return bool Whether the sync continues.
      */
-    private function give_up( $status, $attachment_id ) {
-        unset( $status['attempts'][ $attachment_id ] );
-        $status['gave_up'] = isset( $status['gave_up'] ) ? $status['gave_up'] + 1 : 1;
+    private function recover_interrupted_item() {
+        $status = $this->get_fresh_option( self::STATUS_OPTION );
 
-        return $status;
+        if ( empty( $status['running'] ) || empty( $status['in_flight'] ) ) {
+            return ! empty( $status['running'] );
+        }
+
+        $attachment_id = $status['in_flight']['id'];
+
+        if ( $status['in_flight']['first'] ) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+            error_log( sprintf( '[Bunny.net Offload] PHP was stopped while syncing attachment %d, probably at its memory or time limit.', $attachment_id ) );
+            return $this->record_failure( $status, $attachment_id );
+        }
+
+        // Earlier items may have used up the time or memory: try it first, with a fresh request.
+        $this->move_in_queue( $attachment_id, true );
+        unset( $status['in_flight'] );
+        update_option( self::STATUS_OPTION, $status, false );
+
+        return true;
+    }
+
+    /**
+     * Count a failed attempt, and move the item to the end of the queue or give up on it.
+     *
+     * @param array $status        Current sync status.
+     * @param int   $attachment_id Attachment ID.
+     * @return bool Whether the sync continues. False if there were too many errors in a row.
+     */
+    private function record_failure( $status, $attachment_id ) {
+        unset( $status['in_flight'] );
+
+        // Give up after a few attempts, so one bad file can't keep the sync
+        // running. It stays unsynced, so the next sync tries it again.
+        $attempts = isset( $status['attempts'][ $attachment_id ] ) ? $status['attempts'][ $attachment_id ] + 1 : 1;
+        $give_up  = $attempts >= self::MAX_ATTEMPTS;
+
+        if ( $give_up ) {
+            unset( $status['attempts'][ $attachment_id ] );
+            $status['gave_up'] = isset( $status['gave_up'] ) ? $status['gave_up'] + 1 : 1;
+        } else {
+            $status['attempts'][ $attachment_id ] = $attempts;
+        }
+
+        // Track error count. If we've had too many consecutive errors, pause sync.
+        $status['errors'] = isset( $status['errors'] ) ? $status['errors'] + 1 : 1;
+        $pause            = $status['errors'] >= self::MAX_ERRORS;
+
+        if ( $pause ) {
+            $status['running']       = false;
+            $status['paused_reason'] = __( 'Sync paused due to too many errors. Check your file types and CDN configuration, and whether your server\'s PHP memory or time limit is too low for your files.', 'bunny-net-offload-gelform' );
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+            error_log( sprintf( '[Bunny.net Offload] Sync paused: %d errors in a row.', $status['errors'] ) );
+        }
+
+        update_option( self::STATUS_OPTION, $status, false );
+
+        if ( $give_up ) {
+            $this->remove_from_queue( $attachment_id );
+        } else {
+            $this->move_in_queue( $attachment_id );
+        }
+
+        return ! $pause;
     }
 
     /**
@@ -1041,29 +1006,29 @@ class BNOG_Media_Handler {
      * Deletes local files that are verified to exist on CDN.
      */
     public function process_delete_local_queue() {
-        $queue = get_option( 'bnog_delete_local_queue', array() );
+        $queue = $this->get_fresh_option( 'bnog_delete_local_queue' );
 
         if ( empty( $queue ) ) {
-            // Clear running status when queue is empty.
-            $status = get_option( 'bnog_delete_local_status', array() );
-            if ( ! empty( $status['running'] ) ) {
-                $status['running'] = false;
-                update_option( 'bnog_delete_local_status', $status );
-            }
+            $this->finish_delete_local();
             return;
+        }
+
+        // Schedule the next batch first, so the job goes on even if this one is killed.
+        if ( ! wp_next_scheduled( 'bnog_process_delete_local_queue' ) ) {
+            wp_schedule_single_event( time() + 1, 'bnog_process_delete_local_queue' );
         }
 
         // Process in batches of 10.
         $batch = array_slice( $queue, 0, 10 );
 
         foreach ( $batch as $attachment_id ) {
-            $result = $this->delete_local_attachment_files( $attachment_id );
-
-            // Remove from queue regardless of result.
+            // Remove from queue regardless of result, and first: it must not kill every batch.
             $this->remove_from_delete_local_queue( $attachment_id );
 
+            $result = $this->delete_local_attachment_files( $attachment_id );
+
             // Update status.
-            $status = get_option( 'bnog_delete_local_status', array() );
+            $status = $this->get_fresh_option( 'bnog_delete_local_status' );
             $status['processed'] = isset( $status['processed'] ) ? $status['processed'] + 1 : 1;
 
             if ( true === $result ) {
@@ -1074,21 +1039,40 @@ class BNOG_Media_Handler {
                 $status['errors'] = isset( $status['errors'] ) ? $status['errors'] + 1 : 1;
             }
 
-            update_option( 'bnog_delete_local_status', $status );
+            update_option( 'bnog_delete_local_status', $status, false );
         }
 
-        // Check if queue is now empty.
-        $remaining_queue = get_option( 'bnog_delete_local_queue', array() );
-        if ( empty( $remaining_queue ) ) {
-            $status = get_option( 'bnog_delete_local_status', array() );
-            $status['running'] = false;
-            update_option( 'bnog_delete_local_status', $status );
-        } else {
-            // Schedule next batch (only if not already scheduled).
-            if ( ! wp_next_scheduled( 'bnog_process_delete_local_queue' ) ) {
-                wp_schedule_single_event( time() + 1, 'bnog_process_delete_local_queue' );
-            }
+        if ( empty( $this->get_fresh_option( 'bnog_delete_local_queue' ) ) ) {
+            wp_clear_scheduled_hook( 'bnog_process_delete_local_queue' );
+            $this->finish_delete_local();
         }
+    }
+
+    /**
+     * Mark the delete local files job as no longer running.
+     */
+    private function finish_delete_local() {
+        $status = $this->get_fresh_option( 'bnog_delete_local_status' );
+
+        if ( ! empty( $status['running'] ) ) {
+            $status['running'] = false;
+            update_option( 'bnog_delete_local_status', $status, false );
+        }
+    }
+
+    /**
+     * Whether the delete local files job is in progress.
+     *
+     * Without a scheduled batch it was interrupted, and has to be started again.
+     *
+     * @return bool
+     */
+    public function is_deleting_local_files() {
+        $status = get_option( 'bnog_delete_local_status', array() );
+
+        return ! empty( $status['running'] )
+            && ! empty( get_option( 'bnog_delete_local_queue', array() ) )
+            && wp_next_scheduled( 'bnog_process_delete_local_queue' );
     }
 
     /**
@@ -1097,9 +1081,9 @@ class BNOG_Media_Handler {
      * @param int $attachment_id Attachment ID.
      */
     private function remove_from_delete_local_queue( $attachment_id ) {
-        $queue = get_option( 'bnog_delete_local_queue', array() );
+        $queue = $this->get_fresh_option( 'bnog_delete_local_queue' );
         $queue = array_diff( $queue, array( $attachment_id ) );
-        update_option( 'bnog_delete_local_queue', array_values( $queue ) );
+        update_option( 'bnog_delete_local_queue', array_values( $queue ), false );
     }
 
     /**
@@ -1303,11 +1287,6 @@ class BNOG_Media_Handler {
 
                 if ( ! file_exists( $thumb_file ) ) {
                     continue;
-                }
-
-                // An image with many sizes can take longer than the lock lasts.
-                if ( '' !== $this->queue_lock ) {
-                    $this->replace_queue_lock( $this->queue_lock );
                 }
 
                 // Track thumbnail files for potential deletion.

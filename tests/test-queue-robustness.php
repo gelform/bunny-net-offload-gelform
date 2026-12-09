@@ -11,14 +11,19 @@
 
 class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 
-	const LOCK_OPTION = 'bnog_queue_lock';
-
 	/**
 	 * Uploads subfolder holding the test files.
 	 *
 	 * @var string
 	 */
 	private $dir;
+
+	/**
+	 * Second database connection, standing in for another request.
+	 *
+	 * @var wpdb|null
+	 */
+	private $other_db;
 
 	public function set_up() {
 		parent::set_up();
@@ -31,6 +36,10 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 	public function tear_down() {
 		array_map( 'unlink', glob( $this->dir . '/robust*' ) );
 		unset( $_POST['nonce'] );
+		if ( $this->other_db ) {
+			$this->other_db->close(); // Also frees its lock.
+			$this->other_db = null;
+		}
 		parent::tear_down();
 	}
 
@@ -116,33 +125,16 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * Write the lock row as another process would.
+	 * Call a MySQL lock function with the name of the queue lock, as another request would.
 	 *
-	 * @param float $expires Expiry timestamp.
-	 * @return string Lock value.
-	 */
-	private function write_lock( $expires ) {
-		global $wpdb;
-		$value = sprintf( '%.6F', $expires );
-		$wpdb->replace(
-			$wpdb->options,
-			array(
-				'option_name'  => self::LOCK_OPTION,
-				'option_value' => $value,
-				'autoload'     => 'no',
-			)
-		);
-		return $value;
-	}
-
-	/**
-	 * Read the lock row.
-	 *
+	 * @param string $function SQL function call, with %s for the lock name.
 	 * @return string|null
 	 */
-	private function read_lock() {
-		global $wpdb;
-		return $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::LOCK_OPTION ) );
+	private function other_request( $function ) {
+		if ( ! $this->other_db ) {
+			$this->other_db = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		}
+		return $this->other_db->get_var( $this->other_db->prepare( "SELECT $function", $this->invoke_private( $this->handler(), 'get_queue_lock_name' ) ) );
 	}
 
 	/**
@@ -166,15 +158,13 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 		$this->start_sync( array( $bad, $good ) );
 		$this->kill_uploads_of( '/^robust-bad/' );
 
-		$this->assertFalse( $this->run_cron() );
-		$this->assertSame( array( $good, $bad ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
-
-		for ( $run = 2; $run <= 6; $run++ ) {
+		for ( $run = 1; $run <= 8; $run++ ) {
 			$this->run_cron();
 		}
 
 		$this->assertCount( 1, $this->requested_urls( 'PUT', 'robust-good' ) );
-		$this->assertCount( BNOG_Media_Handler::MAX_ATTEMPTS, $this->requested_urls( 'PUT', 'robust-bad' ) );
+		// Killed first in its run 3 times, and once behind robust-good, which isn't held against it.
+		$this->assertCount( BNOG_Media_Handler::MAX_ATTEMPTS + 1, $this->requested_urls( 'PUT', 'robust-bad' ) );
 		$this->assertSame( array(), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
 
 		$status = get_option( 'bnog_sync_status' );
@@ -184,10 +174,102 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 		$this->assertSame( 1, $this->handler()->get_unsynced_count() );
 	}
 
+	/**
+	 * With time for one file per run, each run is killed on its second one. Those files
+	 * are healthy, so none may be given up on.
+	 */
+	public function test_files_killed_behind_a_slow_one_are_not_given_up_on() {
+		$ids = array();
+		for ( $i = 0; $i < 16; $i++ ) {
+			$ids[] = $this->create_image( "robust-$i.jpg" );
+		}
+		$this->start_sync( $ids );
+
+		$uploads                  = 0;
+		$this->http_response_code = function () use ( &$uploads ) {
+			if ( ++$uploads > 1 ) {
+				throw new Error( 'killed' );
+			}
+			return 200;
+		};
+
+		for ( $run = 1; $run <= 16; $run++ ) {
+			$uploads = 0;
+			$this->run_cron();
+		}
+
+		$status = get_option( 'bnog_sync_status' );
+		$this->assertFalse( $status['running'] );
+		$this->assertArrayNotHasKey( 'gave_up', $status );
+		$this->assertSame( 0, $status['errors'] );
+		$this->assertSame( 0, $this->handler()->get_unsynced_count() );
+	}
+
+	/**
+	 * If every file kills PHP, the sync must pause like it does for upload errors.
+	 */
+	public function test_killed_runs_count_towards_the_pause() {
+		$this->start_sync( array( $this->create_image( 'robust-1.jpg' ), $this->create_image( 'robust-2.jpg' ) ) );
+		$status           = get_option( 'bnog_sync_status' );
+		$status['errors'] = BNOG_Media_Handler::MAX_ERRORS - 2;
+		update_option( 'bnog_sync_status', $status );
+		$this->kill_uploads_of( '/^robust/' );
+
+		$this->run_cron();
+		$this->run_cron();
+		$this->assertSame( BNOG_Media_Handler::MAX_ERRORS - 1, get_option( 'bnog_sync_status' )['errors'] );
+		$this->assertCount( 2, $this->requested_urls( 'PUT' ) );
+
+		// The second kill reaches the limit: this run pauses before trying another file.
+		$this->assertTrue( $this->run_cron() );
+		$this->assertCount( 2, $this->requested_urls( 'PUT' ) );
+
+		$status = get_option( 'bnog_sync_status' );
+		$this->assertFalse( $status['running'] );
+		$this->assertStringContainsString( 'memory or time limit', $status['paused_reason'] );
+	}
+
+	/**
+	 * The upload that was under way when the new sync started used to take the image
+	 * off the new queue, so it was never resized.
+	 *
+	 * @testWith [200]
+	 *           [403]
+	 *
+	 * @param int $code HTTP status of the upload.
+	 */
+	public function test_sync_restarted_during_an_upload_is_left_alone( $code ) {
+		$id         = $this->create_image( 'robust.jpg' );
+		$new_status = array(
+			'running'            => true,
+			'errors'             => 7,
+			'resize_before_sync' => true,
+		);
+		$this->configure_plugin( array( 'max_width' => 300, 'max_height' => 300 ) );
+		$this->start_sync( array( $id ) );
+
+		$this->http_response_code = function () use ( $id, $code, $new_status ) {
+			update_option( 'bnog_sync_status', $new_status );
+			update_option( BNOG_Media_Handler::QUEUE_OPTION, array( $id ) );
+			return $code;
+		};
+		$this->run_cron();
+
+		$this->assertSame( array( $id ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertSame( $new_status, get_option( 'bnog_sync_status' ) );
+
+		$this->http_response_code = 200;
+		$this->run_cron();
+
+		$this->assertSame( 300, wp_getimagesize( $this->dir . '/robust.jpg' )[0] );
+		$this->assertFalse( get_option( 'bnog_sync_status' )['running'] );
+	}
+
 	public function test_success_after_a_killed_attempt_clears_the_attempts() {
 		$id = $this->create_image( 'robust.jpg' );
 		$this->start_sync( array( $id ) );
 		$this->kill_uploads_of( '/^robust/' );
+		$this->run_cron();
 		$this->run_cron();
 		$this->assertSame( array( $id => 1 ), get_option( 'bnog_sync_status' )['attempts'] );
 
@@ -230,95 +312,141 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 	/**
 	 * Overlapping runs tried the same file several times at once, using up its attempts.
 	 */
-	public function test_overlapping_run_does_nothing() {
-		$first  = $this->create_image( 'robust-1.jpg' );
-		$second = $this->create_image( 'robust-2.jpg' );
-		$this->start_sync( array( $first, $second ) );
-
-		$nested                   = false;
-		$this->http_response_code = function () use ( &$nested ) {
-			if ( ! $nested ) {
-				$nested = true;
-				$this->handler()->process_queue();
-				$nested = false;
-			}
-			return 403;
-		};
-
-		$this->run_cron();
-
-		$this->assertCount( 2, $this->requested_urls( 'PUT' ) );
-		$this->assertSame( 2, get_option( 'bnog_sync_status' )['errors'] );
-		$this->assertSame(
-			array(
-				$first  => 1,
-				$second => 1,
-			),
-			get_option( 'bnog_sync_status' )['attempts']
-		);
-		$this->assertNull( $this->read_lock(), 'The lock must be released.' );
-	}
-
-	public function test_lock_of_a_killed_run_expires() {
+	public function test_run_does_nothing_while_another_is_busy() {
 		$this->start_sync( array( $this->create_image( 'robust.jpg' ) ) );
+		$status = get_option( 'bnog_sync_status' );
 
-		$lock = $this->write_lock( microtime( true ) + 60 );
+		$this->assertSame( '1', $this->other_request( 'GET_LOCK( %s, 0 )' ) );
 		$this->run_cron();
 		$this->assertEmpty( $this->requested_urls( 'PUT' ) );
-		$this->assertSame( $lock, $this->read_lock() );
+		$this->assertSame( $status, get_option( 'bnog_sync_status' ) );
 
-		$this->write_lock( microtime( true ) - 1 );
+		$this->other_request( 'RELEASE_LOCK( %s )' );
 		$this->run_cron();
 		$this->assertCount( 1, $this->requested_urls( 'PUT' ) );
-		$this->assertNull( $this->read_lock() );
+	}
+
+	public function test_lock_is_held_during_an_upload_and_released_afterwards() {
+		$this->start_sync( array( $this->create_image( 'robust.jpg' ) ) );
+
+		$free                     = array();
+		$this->http_response_code = function () use ( &$free ) {
+			$free[] = $this->other_request( 'IS_FREE_LOCK( %s )' );
+			throw new Error( 'killed' );
+		};
+
+		$this->assertFalse( $this->run_cron() );
+		$this->assertSame( array( '0' ), $free );
+		$this->assertSame( '1', $this->other_request( 'IS_FREE_LOCK( %s )' ) );
+	}
+
+	public function data_lost_lock() {
+		return array(
+			'still free'           => array( false, 2 ),
+			'taken by another run' => array( true, 1 ),
+		);
 	}
 
 	/**
-	 * A run that outlived its lock must leave the queue, and the lock, to the run that took over.
+	 * If wpdb reconnects during a long upload, MySQL has freed the lock.
+	 *
+	 * @dataProvider data_lost_lock
+	 *
+	 * @param bool $taken   Whether another run takes the lock.
+	 * @param int  $uploads Expected number of uploads.
 	 */
-	public function test_run_stops_when_another_run_took_over_its_lock() {
+	public function test_lock_lost_during_an_upload( $taken, $uploads ) {
 		$this->start_sync( array( $this->create_image( 'robust-1.jpg' ), $this->create_image( 'robust-2.jpg' ) ) );
 
-		$lock                     = '';
-		$this->http_response_code = function () use ( &$lock ) {
-			$lock = $this->write_lock( microtime( true ) + 1000 );
+		$free_at_second           = null;
+		$this->http_response_code = function ( $url ) use ( $taken, &$free_at_second ) {
+			if ( 'robust-2.jpg' === basename( $url ) ) {
+				$free_at_second = $this->other_request( 'IS_FREE_LOCK( %s )' );
+				return 200;
+			}
+
+			$this->invoke_private( $this->handler(), 'release_queue_lock' );
+			if ( $taken ) {
+				$this->other_request( 'GET_LOCK( %s, 0 )' );
+			}
 			return 200;
 		};
 
 		$this->run_cron();
 
-		$this->assertCount( 1, $this->requested_urls( 'PUT' ) );
-		$this->assertSame( $lock, $this->read_lock() );
+		$this->assertCount( $uploads, $this->requested_urls( 'PUT' ) );
+		$this->assertSame( $taken ? null : '0', $free_at_second );
 	}
 
 	/**
-	 * An image with many sizes can take longer to upload than the lock lasts.
+	 * Some database setups don't support GET_LOCK().
+	 *
+	 * @testWith ["NULL"]
+	 *           ["bnog_no_such_function()"]
+	 *
+	 * @param string $sql What the lock query is replaced with.
 	 */
-	public function test_lock_is_renewed_for_each_file() {
-		$id = $this->create_image( 'robust.jpg' );
-		copy( $this->dir . '/robust.jpg', $this->dir . '/robust-150x150.jpg' );
-		copy( $this->dir . '/robust.jpg', $this->dir . '/robust-300x200.jpg' );
-		wp_update_attachment_metadata(
-			$id,
-			array(
-				'file'  => '2026/12/robust.jpg',
-				'sizes' => array(
-					'thumbnail' => array( 'file' => 'robust-150x150.jpg' ),
-					'medium'    => array( 'file' => 'robust-300x200.jpg' ),
-				),
-			)
-		);
-		$this->start_sync( array( $id ) );
+	public function test_queue_runs_without_lock_support( $sql ) {
+		$this->start_sync( array( $this->create_image( 'robust.jpg' ) ) );
 
-		$locks                    = array();
-		$this->http_response_code = function () use ( &$locks ) {
-			$locks[] = $this->read_lock();
-			return 200;
+		$replace = function ( $query ) use ( $sql ) {
+			return preg_match( '/(GET|RELEASE)_LOCK/', $query ) ? "SELECT $sql" : $query;
 		};
-
+		add_filter( 'query', $replace );
 		$this->run_cron();
+		remove_filter( 'query', $replace );
 
-		$this->assertCount( 3, array_unique( array_filter( $locks ) ) );
+		$this->assertCount( 1, $this->requested_urls( 'PUT' ) );
+		$this->assertFalse( get_option( 'bnog_sync_status' )['running'] );
+	}
+
+	/**
+	 * Kill a real PHP process during an upload. That runs no cleanup code at all.
+	 */
+	public function test_killed_process_does_not_block_the_next_run() {
+		if ( '\\' === DIRECTORY_SEPARATOR || ! function_exists( 'proc_open' ) ) {
+			$this->markTestSkipped( 'Needs proc_open() and signals.' );
+		}
+
+		$this->start_sync( array( $this->create_image( 'robust.jpg' ) ) );
+
+		$log     = wp_tempnam( 'robust-log' );
+		$process = proc_open(
+			'exec ' . escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( __DIR__ . '/includes/busy-queue-run.php' ) . ' ' . escapeshellarg( $this->dir . '/robust.jpg' ),
+			array(
+				1 => array( 'pipe', 'w' ),
+				2 => array( 'file', $log, 'w' ),
+			),
+			$pipes
+		);
+
+		try {
+			stream_set_blocking( $pipes[1], false );
+			$output   = '';
+			$deadline = microtime( true ) + 30;
+			while ( false === strpos( $output, 'UPLOADING' ) && ! feof( $pipes[1] ) && microtime( true ) < $deadline ) {
+				$output .= stream_get_contents( $pipes[1] );
+				usleep( 20000 );
+			}
+			$this->assertStringContainsString( 'UPLOADING', $output, file_get_contents( $log ) );
+
+			$this->run_cron();
+			$this->assertEmpty( $this->requested_urls( 'PUT' ), 'The other process is still busy.' );
+		} finally {
+			proc_terminate( $process, 9 );
+			fclose( $pipes[1] );
+			proc_close( $process );
+			unlink( $log );
+		}
+
+		// MySQL needs a moment to notice that the connection is gone.
+		$deadline = microtime( true ) + 10;
+		do {
+			usleep( 20000 );
+			$this->run_cron();
+		} while ( ! $this->requested_urls( 'PUT' ) && microtime( true ) < $deadline );
+
+		$this->assertCount( 1, $this->requested_urls( 'PUT' ) );
 	}
 
 	/**
@@ -476,5 +604,65 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 		$this->assertStringContainsString( 'no local copies', $response['data']['message'] );
 		$this->assertEmpty( get_option( 'bnog_delete_local_queue' ) );
 		$this->assertFalse( wp_next_scheduled( 'bnog_process_delete_local_queue' ) );
+	}
+
+	/**
+	 * The next batch used to be scheduled at the end, so a killed batch ended the job
+	 * while it still counted as running, and the button refused to start it again.
+	 */
+	public function test_delete_local_files_continues_after_a_killed_batch() {
+		$ids = array();
+		foreach ( array( 'bad', 'missing', 'good' ) as $name ) {
+			$id = $this->create_image( "robust-$name.jpg" );
+			update_post_meta( $id, '_bnog_synced', true );
+			$ids[] = $id;
+		}
+		$this->click_delete_local();
+
+		// Cron unschedules an event before running it.
+		wp_clear_scheduled_hook( 'bnog_process_delete_local_queue' );
+		$this->http_response_code = function ( $url ) {
+			if ( 'robust-bad.jpg' === basename( $url ) ) {
+				throw new Error( 'killed' );
+			}
+			return 'robust-missing.jpg' === basename( $url ) ? 404 : 200;
+		};
+
+		try {
+			$this->handler()->process_delete_local_queue();
+			$this->fail( 'The batch should have been killed.' );
+		} catch ( Error $e ) {
+			$this->assertSame( 'killed', $e->getMessage() );
+		}
+
+		$this->assertNotFalse( wp_next_scheduled( 'bnog_process_delete_local_queue' ) );
+		$this->assertSame( array( $ids[1], $ids[2] ), get_option( 'bnog_delete_local_queue' ) );
+
+		wp_clear_scheduled_hook( 'bnog_process_delete_local_queue' );
+		$this->handler()->process_delete_local_queue();
+
+		$this->assertFileExists( $this->dir . '/robust-bad.jpg', 'Never verified.' );
+		$this->assertFileExists( $this->dir . '/robust-missing.jpg', 'Not on the CDN.' );
+		$this->assertFileDoesNotExist( $this->dir . '/robust-good.jpg' );
+		$this->assertFalse( get_option( 'bnog_delete_local_status' )['running'] );
+		$this->assertFalse( wp_next_scheduled( 'bnog_process_delete_local_queue' ) );
+	}
+
+	public function test_interrupted_delete_local_job_can_be_started_again() {
+		$this->configure_plugin( array( 'storage_region' => 'DE', 'keep_local_files' => false ) );
+		$id = $this->create_image( 'robust.jpg' );
+		update_post_meta( $id, '_bnog_synced', true );
+		$button = 'id="bnog-delete-local-btn"';
+
+		$this->assertTrue( $this->click_delete_local()['success'] );
+		$this->assertStringNotContainsString( $button, $this->render_settings() );
+		$this->assertFalse( $this->click_delete_local()['success'], 'Already in progress.' );
+
+		// Marked as running, but nothing will continue it.
+		wp_clear_scheduled_hook( 'bnog_process_delete_local_queue' );
+
+		$this->assertStringContainsString( $button, $this->render_settings() );
+		$this->assertTrue( $this->click_delete_local()['success'] );
+		$this->assertNotFalse( wp_next_scheduled( 'bnog_process_delete_local_queue' ) );
 	}
 }
