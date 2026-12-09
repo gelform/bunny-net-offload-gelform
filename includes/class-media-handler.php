@@ -701,11 +701,29 @@ class BNOG_Media_Handler {
         $metadata         = wp_get_attachment_metadata( $attachment_id );
         $metadata_updated = false;
         $thumb_files      = array();
+        $synced_files     = array(); // Original size filename => first size name and its CDN URL.
 
         if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
             $upload_dir = dirname( $main_file );
 
             foreach ( $metadata['sizes'] as $size_name => $size_data ) {
+                // Sizes with the same dimensions share one file. Reuse the first one's
+                // result: a converted PNG no longer exists under its old name.
+                if ( isset( $synced_files[ $size_data['file'] ] ) ) {
+                    list( $first_size, $thumb_cdn_url ) = $synced_files[ $size_data['file'] ];
+
+                    foreach ( array( 'file', 'mime-type', 'width', 'height' ) as $key ) {
+                        if ( isset( $metadata['sizes'][ $first_size ][ $key ] ) ) {
+                            $metadata['sizes'][ $size_name ][ $key ] = $metadata['sizes'][ $first_size ][ $key ];
+                        }
+                    }
+
+                    if ( ! is_wp_error( $thumb_cdn_url ) ) {
+                        update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
+                    }
+                    continue;
+                }
+
                 $thumb_file = $upload_dir . '/' . $size_data['file'];
 
                 if ( ! file_exists( $thumb_file ) ) {
@@ -746,6 +764,8 @@ class BNOG_Media_Handler {
                 if ( ! is_wp_error( $thumb_cdn_url ) ) {
                     update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
                 }
+
+                $synced_files[ $size_data['file'] ] = array( $size_name, $thumb_cdn_url );
             }
         }
 
