@@ -57,6 +57,15 @@ class BNOG_Media_Handler {
     const WAIT_META = '_bnog_wait_until';
 
     /**
+     * Post meta: name of the main file uploaded before the browser finished processing it.
+     * If another main file replaces it, it must not stay on the CDN: it is the unprocessed
+     * original, possibly with the location where a photo was taken.
+     *
+     * @var string
+     */
+    const EARLY_UPLOAD_META = '_bnog_early_upload';
+
+    /**
      * Metadata keys naming the video an animated GIF was converted to in the browser, and
      * its poster image (WP 7.1+). Their URLs are built from the folder of the GIF's URL.
      *
@@ -343,36 +352,58 @@ class BNOG_Media_Handler {
     private function get_filenames_used_elsewhere( $attachment_id, $names ) {
         global $wpdb;
 
+        $names  = array_values( $names );
         $folder = dirname( get_post_meta( $attachment_id, '_wp_attached_file', true ) );
         $prefix = '.' === $folder ? '' : $folder . '/';
-        $where  = array();
-        $values = array( $attachment_id, $wpdb->esc_like( $prefix ) . '%' );
 
+        // The folder can hold tens of thousands of attachments, and comparing their metadata
+        // by Unicode rules takes seconds. Compare bytes instead, unless the database uses
+        // another charset and so stores other bytes than PHP has.
+        $same_bytes = 0 === strpos( (string) $wpdb->charset, 'utf8' ) && 0 === strpos( (string) $wpdb->get_col_charset( $wpdb->postmeta, 'meta_value' ), 'utf8' );
+        $value      = $same_bytes ? 'CAST( m.meta_value AS BINARY )' : 'm.meta_value';
+
+        // What all names start with rules out most rows at once. Not half a character,
+        // which would make the query invalid.
+        $start = $names[0];
         foreach ( $names as $name ) {
-            $where[]  = 'm.meta_value = %s OR m.meta_value LIKE %s';
-            $values[] = $prefix . $name;
-            $values[] = '%"' . $wpdb->esc_like( $name ) . '"%';
+            while ( 0 !== strpos( $name, $start ) || ! preg_match( '//u', $start ) ) {
+                $start = (string) substr( $start, 0, -1 );
+                if ( '' === $start ) {
+                    break 2;
+                }
+            }
+        }
+
+        // _wp_attached_file is a plain path. The other two are serialized, with names in quotes.
+        $paths = array();
+        $likes = array();
+        foreach ( $names as $name ) {
+            $paths[] = $prefix . $name;
+            $likes[] = '%"' . $wpdb->esc_like( $name ) . '"%';
         }
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        $rows = $wpdb->get_results(
+        $result = $wpdb->query(
             $wpdb->prepare(
                 "SELECT f.meta_value AS attached_file, m.meta_key, m.meta_value FROM {$wpdb->postmeta} f
                 INNER JOIN {$wpdb->posts} p ON p.ID = f.post_id AND p.post_type = 'attachment'
                 INNER JOIN {$wpdb->postmeta} m ON m.post_id = f.post_id AND m.meta_key IN ( '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_backup_sizes' )
-                WHERE f.meta_key = '_wp_attached_file' AND f.post_id <> %d AND f.meta_value LIKE %s AND ( " . implode( ' OR ', $where ) . ' )',
-                $values
+                WHERE f.meta_key = '_wp_attached_file' AND f.post_id <> %d AND f.meta_value LIKE %s
+                AND ( {$value} IN ( " . implode( ', ', array_fill( 0, count( $paths ), '%s' ) ) . " )
+                    OR ( {$value} LIKE %s AND ( " . implode( ' OR ', array_fill( 0, count( $likes ), "{$value} LIKE %s" ) ) . ' ) ) )',
+                array_merge( array( $attachment_id, $wpdb->esc_like( $prefix ) . '%' ), $paths, array( '%"' . $wpdb->esc_like( $start ) . '%' ), $likes )
             )
         );
 
-        // Callers delete what is unused, so assume the worst if the query failed.
-        if ( $wpdb->last_error ) {
+        // Callers delete what is unused, so assume the worst if the query failed. get_results()
+        // can't tell: it returns an empty array then too.
+        if ( false === $result ) {
             return $names;
         }
 
         $used = array();
 
-        foreach ( $rows as $row ) {
+        foreach ( $wpdb->last_result as $row ) {
             // The same name in a subfolder is another file.
             if ( dirname( $row->attached_file ) !== $folder ) {
                 continue;
@@ -561,6 +592,7 @@ class BNOG_Media_Handler {
 
             if ( $offload ) {
                 wp_schedule_single_event( time() + self::NEW_IMAGE_WAIT, 'bnog_finish_browser_upload', array( $attachment_id ) );
+                update_post_meta( $attachment_id, self::EARLY_UPLOAD_META, wp_slash( wp_basename( $main_file ) ) );
 
                 $cdn_url = $storage->upload( $main_file, $storage->path_to_remote_path( $main_file ) );
                 if ( ! is_wp_error( $cdn_url ) ) {
@@ -590,24 +622,48 @@ class BNOG_Media_Handler {
         // _bnog_synced alone isn't enough: it stays unset when the main file failed to
         // upload but some sizes succeeded, so also look for _bnog_cdn_url(_{size}).
         $cdn_meta = preg_grep( '/^_bnog_(synced$|cdn_url)/', array_keys( (array) get_post_meta( $attachment_id ) ) );
-        $original = isset( $metadata['original_image'] ) ? $metadata['original_image'] : '';
-
-        // The browser replaced the main file uploaded above with a scaled or rotated one.
-        $original_uploaded = 'update' === $context && $original && wp_basename( $cdn_url ) === $original
-            && ! get_post_meta( $attachment_id, '_bnog_synced', true );
 
         $result = $this->upload_attachment_files( $attachment_id, $metadata, 'update' !== $context && ! empty( $cdn_meta ) );
 
-        // Originals don't belong on the CDN, but never delete the only copy or another attachment's file.
-        $original_file = dirname( $main_file ) . '/' . $original;
-        if ( true === $result && $original_uploaded && $main_file !== $original_file && file_exists( $original_file )
-            && ! $this->get_filenames_used_elsewhere( $attachment_id, array( $original ) )
-        ) {
-            $storage->delete( $storage->path_to_remote_path( $original_file ) );
-            bunny_net_offload_gelform()->api->purge_url( $cdn_url, true );
+        // The browser is done and kept the main file.
+        if ( true === $result && wp_basename( $main_file ) === get_post_meta( $attachment_id, self::EARLY_UPLOAD_META, true ) ) {
+            delete_post_meta( $attachment_id, self::EARLY_UPLOAD_META );
         }
 
         return $metadata;
+    }
+
+    /**
+     * Once another main file is on the CDN, remove the one uploaded before the browser replaced it.
+     *
+     * If that isn't possible now, it is done when the attachment is deleted.
+     *
+     * @param int    $attachment_id Attachment ID.
+     * @param string $main_file     Path of the main file that was uploaded.
+     */
+    private function remove_early_upload( $attachment_id, $main_file ) {
+        $name = get_post_meta( $attachment_id, self::EARLY_UPLOAD_META, true );
+        $file = dirname( $main_file ) . '/' . $name;
+
+        // Never delete the only copy.
+        if ( ! $name || $file === $main_file || ! file_exists( $file ) ) {
+            return;
+        }
+
+        // It was replaced by editing the image, which can be undone, or another attachment uses it.
+        if ( in_array( $name, $this->get_filenames_in_metadata( get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true ) ), true )
+            || $this->get_filenames_used_elsewhere( $attachment_id, array( $name ) )
+        ) {
+            return;
+        }
+
+        $storage     = bunny_net_offload_gelform()->storage;
+        $remote_path = $storage->path_to_remote_path( $file );
+
+        if ( ! is_wp_error( $storage->delete( $remote_path ) ) ) {
+            bunny_net_offload_gelform()->api->purge_url( $storage->get_cdn_url( $remote_path ), true );
+            delete_post_meta( $attachment_id, self::EARLY_UPLOAD_META );
+        }
     }
 
     /**
@@ -645,6 +701,7 @@ class BNOG_Media_Handler {
             if ( ! is_wp_error( $cdn_url ) ) {
                 update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
                 $uploaded_files[] = $main_file;
+                $this->remove_early_upload( $attachment_id, $main_file );
             } else {
                 $upload_error = $cdn_url;
                 bunny_net_offload_gelform()->log( 'Failed to upload main file: ' . $cdn_url->get_error_message(), 'error' );
@@ -813,8 +870,15 @@ class BNOG_Media_Handler {
             $cdn_url   = get_post_meta( $from_id, $meta_key, true );
             $size_name = substr( $meta_key, strlen( '_bnog_cdn_url_' ) );
 
-            // The other attachment can have its own file for a size.
-            if ( ! empty( $metadata['sizes'][ $size_name ]['file'] ) && wp_basename( $cdn_url ) !== $metadata['sizes'][ $size_name ]['file'] ) {
+            if ( '_bnog_cdn_url' === $meta_key ) {
+                $file = wp_basename( get_post_meta( $to_id, '_wp_attached_file', true ) );
+            } else {
+                $file = empty( $metadata['sizes'][ $size_name ]['file'] ) ? '' : $metadata['sizes'][ $size_name ]['file'];
+            }
+
+            // The other attachment can have its own file for a size, and the main file's URL
+            // is outdated while the browser is replacing it.
+            if ( $file && wp_basename( $cdn_url ) !== $file ) {
                 continue;
             }
 
@@ -851,8 +915,9 @@ class BNOG_Media_Handler {
 
         // Sizes without a filename are left out: their path would be the whole folder,
         // which Bunny deletes with everything in it.
+        $early = get_post_meta( $attachment_id, self::EARLY_UPLOAD_META, true );
         $names = array_column( $this->add_companions_to_sizes( $metadata )['sizes'], 'file' );
-        $names = array_unique( array_filter( array_merge( array( wp_basename( $main_file ) ), $names ) ) );
+        $names = array_unique( array_filter( array_merge( array( wp_basename( $main_file ), $early ), $names ) ) );
 
         // The CDN may hold the only copy of files another attachment still uses. They are
         // deleted with the last one.
@@ -868,6 +933,12 @@ class BNOG_Media_Handler {
         // re-upload) is served as the old cached file until TTL expiry.
         if ( $names ) {
             $this->purge_attachment_cache( $main_file, $metadata );
+        }
+
+        // That purge goes by the current name, such as photo-rotated-1*.
+        if ( $early && wp_basename( $main_file ) !== $early && in_array( $early, $names, true ) ) {
+            $storage = bunny_net_offload_gelform()->storage;
+            bunny_net_offload_gelform()->api->purge_url( $storage->get_cdn_url( $storage->path_to_remote_path( dirname( $main_file ) . '/' . $early ) ), true );
         }
 
         // Clean up post meta.
@@ -1449,6 +1520,7 @@ class BNOG_Media_Handler {
         }
 
         update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
+        $this->remove_early_upload( $attachment_id, $main_file );
 
         // Sync thumbnails.
         $metadata         = wp_get_attachment_metadata( $attachment_id );

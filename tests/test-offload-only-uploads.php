@@ -303,47 +303,122 @@ class BNOG_Test_Offload_Only_Uploads extends BNOG_Unit_Test_Case {
 		$this->assertSame( array(), $this->local_files() );
 		$this->assertEmpty( $this->remote_files( 'DELETE' ) );
 		$this->assertEmpty( $this->purged_urls() );
+		$this->assertFalse( metadata_exists( 'post', $id, BNOG_Media_Handler::EARLY_UPLOAD_META ) );
 	}
 
-	public function data_reasons_to_keep_original_on_cdn() {
+	public function data_reasons_to_keep_early_upload() {
 		return array(
 			'another attachment uses it' => array( 'shared' ),
 			'no local copy'              => array( 'missing' ),
 			'scaled file not uploaded'   => array( 'failed' ),
-			'it is still the main file'  => array( 'main' ),
-			'synced before'              => array( 'synced' ),
-			'not from the browser'       => array( 'create' ),
+			'backup of edited image'     => array( 'backup' ),
+			'not uploaded early'         => array( 'none' ),
 		);
 	}
 
 	/**
-	 * @dataProvider data_reasons_to_keep_original_on_cdn
+	 * @dataProvider data_reasons_to_keep_early_upload
 	 *
 	 * @param string $reason Reason.
 	 */
-	public function test_original_stays_on_cdn( $reason ) {
+	public function test_replaced_main_file_stays_on_cdn( $reason ) {
 		$this->configure( true );
-		$main = 'main' === $reason ? 'offload.jpg' : 'offload-scaled.jpg';
-		$id   = $this->create_attachment( $main );
+		$id = $this->create_attachment( 'offload-scaled.jpg' );
 		update_post_meta( $id, '_bnog_cdn_url', self::CDN . 'offload.jpg' );
 
+		if ( 'none' !== $reason ) {
+			update_post_meta( $id, BNOG_Media_Handler::EARLY_UPLOAD_META, 'offload.jpg' );
+		}
 		if ( 'missing' !== $reason ) {
 			file_put_contents( $this->dir . '/offload.jpg', 'original' );
 		}
 		if ( 'shared' === $reason ) {
 			self::factory()->attachment->create_object( '2026/12/offload.jpg', 0, array( 'post_mime_type' => 'image/jpeg' ) );
 		}
-		if ( 'synced' === $reason ) {
-			update_post_meta( $id, '_bnog_synced', true );
+		if ( 'backup' === $reason ) {
+			update_post_meta( $id, '_wp_attachment_backup_sizes', array( 'full-orig' => array( 'file' => 'offload.jpg' ) ) );
 		}
 		if ( 'failed' === $reason ) {
 			$this->http_response_code = 403;
 		}
 
-		$this->handler()->process_thumbnails( $this->metadata( $main ) + array( 'original_image' => 'offload.jpg' ), $id, 'create' === $reason ? 'create' : 'update' );
+		$this->handler()->process_thumbnails( $this->metadata( 'offload-scaled.jpg' ) + array( 'original_image' => 'offload.jpg' ), $id, 'update' );
 
-		$this->assertContains( $main, $this->remote_files() );
+		$this->assertContains( 'offload-scaled.jpg', $this->remote_files() );
 		$this->assertEmpty( $this->remote_files( 'DELETE' ) );
+
+		// Deleting the attachment only leaves what another one uses.
+		$this->http_response_code = 200;
+		$this->http_requests      = array();
+		wp_delete_attachment( $id, true );
+		$removed = in_array( 'offload.jpg', $this->remote_files( 'DELETE' ), true );
+		$this->assertSame( ! in_array( $reason, array( 'shared', 'none' ), true ), $removed );
+		$this->assertSame( $removed, in_array( self::CDN . 'offload.jpg', $this->purged_urls(), true ) );
+	}
+
+	/**
+	 * Portrait photos over 2560px are rotated and then scaled. Core then records the rotated
+	 * file as the original, and the uploaded one nowhere.
+	 */
+	public function test_original_of_rotated_and_scaled_upload_is_removed_from_cdn() {
+		$id    = $this->start_browser_upload( 3000 );
+		$sizes = array(
+			$this->rest( "/$id/sideload", array( 'image_size' => 'original' ), 'offload-rotated.jpg', 3000 ),
+			$this->rest( "/$id/sideload", array( 'image_size' => 'scaled' ), 'offload-scaled.jpg', 2560 ),
+		);
+		$this->rest( "/$id/finalize", array( 'sub_sizes' => $sizes ) );
+
+		$this->assertStringContainsString( 'rotated', wp_get_attachment_metadata( $id )['original_image'] );
+		$this->assertSame( array( 'offload.jpg' ), $this->remote_files( 'DELETE' ) );
+		$this->assertSame( array( self::CDN . 'offload.jpg' ), $this->purged_urls() );
+		$this->assertContains( 'offload.jpg', $this->local_files() );
+		$this->assertFalse( metadata_exists( 'post', $id, BNOG_Media_Handler::EARLY_UPLOAD_META ) );
+	}
+
+	/**
+	 * A translation made meanwhile must not get the URL of the file being removed.
+	 */
+	public function test_original_is_removed_from_cdn_when_deleted_before_finalize() {
+		$id = $this->start_browser_upload( 3000 );
+		$this->rest( "/$id/sideload", array( 'image_size' => 'original' ), 'offload-rotated.jpg', 3000 );
+		$this->rest( "/$id/sideload", array( 'image_size' => 'scaled' ), 'offload-scaled.jpg', 2560 );
+		$translation = self::factory()->attachment->create_object( get_post_meta( $id, '_wp_attached_file', true ), 0, array( 'post_mime_type' => 'image/jpeg' ) );
+
+		wp_delete_attachment( $id, true );
+
+		$this->assertSame( array( 'offload.jpg' ), $this->remote_files( 'DELETE' ) );
+		$this->assertContains( self::CDN . 'offload.jpg', $this->purged_urls() );
+		$this->assertSame( '', get_post_meta( $translation, '_bnog_cdn_url', true ) );
+	}
+
+	/**
+	 * Uploading the scaled file or removing the original can fail when finalizing.
+	 *
+	 * @testWith ["PUT"]
+	 *           ["DELETE"]
+	 *
+	 * @param string $method Requests that fail.
+	 */
+	public function test_original_is_removed_from_cdn_by_later_sync( $method ) {
+		$id                       = $this->start_browser_upload( 3000 );
+		$size                     = $this->rest( "/$id/sideload", array( 'image_size' => 'scaled' ), 'offload-scaled.jpg', 2560 );
+		$this->http_response_code = function ( $url, $args ) use ( $method ) {
+			return $method === $args['method'] ? 403 : 200;
+		};
+		$this->configure( true );
+		$this->rest( "/$id/finalize", array( 'sub_sizes' => array( $size ) ) );
+
+		$this->http_response_code = 200;
+		$this->http_requests      = array();
+		$this->assertTrue( $this->handler()->sync_attachment( $id ) );
+
+		$this->assertSame( array( 'offload.jpg' ), $this->remote_files( 'DELETE' ) );
+		$this->assertContains( self::CDN . 'offload.jpg', $this->purged_urls() );
+
+		// Nothing is left to remove with the attachment.
+		$this->http_requests = array();
+		wp_delete_attachment( $id, true );
+		$this->assertSame( array( 'offload-scaled.jpg' ), $this->remote_files( 'DELETE' ) );
 	}
 
 	/**
@@ -735,14 +810,65 @@ class BNOG_Test_Offload_Only_Uploads extends BNOG_Unit_Test_Case {
 		$this->assertSame( $used ? array( 'offload.jpg' ) : array( 'offload.jpg', 'offload-150x150.jpg' ), $this->remote_files( 'DELETE' ) );
 	}
 
-	public function test_nothing_is_deleted_from_cdn_if_other_attachments_cannot_be_checked() {
+	public function data_names() {
+		return array(
+			'common start'            => array( array( 'photo.jpg', 'photo-150x150.jpg' ), 'utf8mb4', true ),
+			'nothing in common'       => array( array( 'photo.jpg', 'other.jpg' ), 'utf8mb4', true ),
+			'characters LIKE escapes' => array( array( 'a_b%.jpg', 'a_b%-150x150.jpg' ), 'utf8mb4', true ),
+			// Both letters start with the same byte.
+			'half a character shared' => array( array( "\u{0444}.jpg", "\u{0445}.jpg" ), 'utf8mb4', true ),
+			'accents'                 => array( array( "caf\u{e9}.jpg", "caf\u{e9}-150x150.jpg" ), 'utf8mb4', true ),
+			'other database charset'  => array( array( "caf\u{e9}.jpg", "caf\u{e9}-150x150.jpg" ), 'latin1', false ),
+		);
+	}
+
+	/**
+	 * Names are found as main file and in serialized metadata, and compared as bytes
+	 * where possible: Unicode rules take seconds in a large folder.
+	 *
+	 * @dataProvider data_names
+	 *
+	 * @param string[] $names   Filenames.
+	 * @param string   $charset Database charset.
+	 * @param bool     $binary  Whether bytes are compared.
+	 */
+	public function test_names_used_elsewhere_are_found( $names, $charset, $binary ) {
+		global $wpdb;
+		$id       = self::factory()->attachment->create_object( '2026/12/mine.jpg', 0 );
+		$as_main  = self::factory()->attachment->create_object( '2026/12/' . $names[0], 0 );
+		$as_size  = self::factory()->attachment->create_object( '2026/12/unrelated.jpg', 0 );
+		$original = $wpdb->charset;
+		wp_update_attachment_metadata( $as_size, array( 'sizes' => array( 'thumbnail' => array( 'file' => $names[1] ) ) ) );
+
+		$wpdb->charset = $charset;
+		$used          = $this->invoke_private( $this->handler(), 'get_filenames_used_elsewhere', $id, array_merge( $names, array( $names[0] . '.unused' ) ) );
+		$query         = $wpdb->last_query;
+		$wpdb->charset = $original;
+
+		$this->assertSame( $names, array_values( $used ) );
+		$this->assertSame( $binary, false !== strpos( $query, 'AS BINARY' ) );
+	}
+
+	public function data_failing_queries() {
+		return array(
+			'database error' => array( 'SELECT broken FROM nowhere' ),
+			'not executed'   => array( '' ), // No error is recorded.
+		);
+	}
+
+	/**
+	 * @dataProvider data_failing_queries
+	 *
+	 * @param string $broken_query Query to run instead.
+	 */
+	public function test_nothing_is_deleted_from_cdn_if_other_attachments_cannot_be_checked( $broken_query ) {
 		global $wpdb;
 		$id = $this->create_attachment();
 
 		add_filter(
 			'query',
-			function ( $query ) {
-				return false !== strpos( $query, 'AS attached_file' ) ? 'SELECT broken FROM nowhere' : $query;
+			function ( $query ) use ( $broken_query ) {
+				return false !== strpos( $query, 'AS attached_file' ) ? $broken_query : $query;
 			}
 		);
 		$suppress = $wpdb->suppress_errors();
