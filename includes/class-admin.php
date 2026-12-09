@@ -1061,7 +1061,7 @@ class BNOG_Admin {
             wp_send_json_error( array( 'message' => __( 'A sync operation is already in progress. Please wait for it to complete.', 'bunny-net-offload-gelform' ) ) );
         }
 
-        // Get all image attachments (both synced and unsynced) that have local files.
+        // Get all image attachments (both synced and unsynced).
         global $wpdb;
 
         $attachments = $wpdb->get_col(
@@ -1079,6 +1079,35 @@ class BNOG_Admin {
                 array(
                     'message' => __( 'No image files found to process.', 'bunny-net-offload-gelform' ),
                     'total'   => 0,
+                )
+            );
+        }
+
+        // Images that exist only on the CDN can't be resized, so leave them out.
+        $image_count     = count( $attachments );
+        $attachments     = $this->filter_attachments_with_local_file( $attachments );
+        $skipped         = $image_count - count( $attachments );
+        $skipped_message = '';
+
+        if ( $skipped > 0 ) {
+            $skipped_message = ' ' . sprintf(
+                /* translators: %d: number of images */
+                _n(
+                    '%d image was skipped because it has no local copy.',
+                    '%d images were skipped because they have no local copy.',
+                    $skipped,
+                    'bunny-net-offload-gelform'
+                ),
+                $skipped
+            );
+        }
+
+        if ( empty( $attachments ) ) {
+            wp_send_json_success(
+                array(
+                    'message' => __( 'There is nothing to process.', 'bunny-net-offload-gelform' ) . $skipped_message,
+                    'total'   => 0,
+                    'skipped' => $skipped,
                 )
             );
         }
@@ -1111,12 +1140,47 @@ class BNOG_Admin {
         wp_send_json_success(
             array(
                 'message' => sprintf(
-                    /* translators: %d: number of files */
-                    __( 'Processing %d images. Files will be resized, compressed, and re-synced to CDN.', 'bunny-net-offload-gelform' ),
+                    /* translators: %d: number of images */
+                    _n(
+                        'Processing %d image. Files will be resized, compressed, and re-synced to CDN.',
+                        'Processing %d images. Files will be resized, compressed, and re-synced to CDN.',
+                        count( $attachments ),
+                        'bunny-net-offload-gelform'
+                    ),
                     count( $attachments )
-                ),
+                ) . $skipped_message,
                 'total'   => count( $attachments ),
+                'skipped' => $skipped,
             )
         );
+    }
+
+    /**
+     * Keep only the attachments whose main file exists on this server.
+     *
+     * Loads post meta in chunks to avoid one query per attachment, and drops
+     * each chunk from the cache again so large libraries don't exhaust memory.
+     *
+     * @param int[] $attachment_ids Attachment IDs.
+     * @return int[] IDs of attachments with a local main file.
+     */
+    private function filter_attachments_with_local_file( $attachment_ids ) {
+        $with_local_file = array();
+
+        foreach ( array_chunk( $attachment_ids, 500 ) as $chunk ) {
+            update_meta_cache( 'post', $chunk );
+
+            foreach ( $chunk as $attachment_id ) {
+                $file = get_attached_file( $attachment_id );
+
+                if ( $file && file_exists( $file ) ) {
+                    $with_local_file[] = $attachment_id;
+                }
+
+                wp_cache_delete( $attachment_id, 'post_meta' );
+            }
+        }
+
+        return $with_local_file;
     }
 }
