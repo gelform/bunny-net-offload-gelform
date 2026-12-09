@@ -271,6 +271,15 @@ class BNOG_Image_Processor {
         $extension = $convert ? 'jpg' : strtolower( pathinfo( $file_path, PATHINFO_EXTENSION ) );
         $size      = $editor->get_size();
 
+        // realpath() can fail for valid files, depending on the host.
+        if ( ! $target ) {
+            return new WP_Error( 'unresolved_link', sprintf( 'could not resolve the link %s', $file_path ) );
+        }
+
+        if ( ! wp_is_stream( $target ) && ! wp_is_writable( dirname( $target ) ) ) {
+            return new WP_Error( 'folder_not_writable', sprintf( 'the folder %s is not writable', dirname( $target ) ) );
+        }
+
         // Write beside the original so the final rename is atomic.
         $temp_file = $this->track_temp_file( dirname( $target ) . '/' . uniqid( 'bnog_' ) . '.' . $extension );
 
@@ -299,8 +308,16 @@ class BNOG_Image_Processor {
                 $filename = pathinfo( $file_path, PATHINFO_FILENAME ) . '.' . pathinfo( $temp_file, PATHINFO_EXTENSION );
 
                 // Pick the unique name only now, as nothing reserves it while the image is being written.
-                $output_file = $dir . '/' . ( $convert ? wp_unique_filename( $dir, $filename ) : $filename );
+                // wp_unique_filename() counts the original and its sizes as clashes when the site maps
+                // formats, so a resized image is only numbered if its name is really taken.
+                if ( $convert || $this->is_name_taken( $dir . '/' . $filename ) ) {
+                    $filename = wp_unique_filename( $dir, $filename );
+                }
+
+                $output_file = $dir . '/' . $filename;
                 $target      = $output_file;
+            } elseif ( file_exists( $target ) ) {
+                $this->copy_ownership( $target, $temp_file );
             }
 
             // Renaming would ignore that a file is read-only.
@@ -315,6 +332,59 @@ class BNOG_Image_Processor {
         } finally {
             $this->delete_temp_file();
         }
+    }
+
+    /**
+     * Check if a file exists, or existed before an attachment's local files were removed.
+     *
+     * @param string $file_path Path to the file.
+     * @return bool
+     */
+    private function is_name_taken( $file_path ) {
+        global $wpdb;
+
+        if ( file_exists( $file_path ) ) {
+            return true;
+        }
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        return (bool) $wpdb->get_var(
+            $wpdb->prepare(
+                "SELECT 1 FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value = %s LIMIT 1",
+                _wp_relative_upload_path( $file_path )
+            )
+        );
+    }
+
+    /**
+     * Give a new file the owner, group and permissions of the file it replaces, as far as allowed.
+     *
+     * Cron may run as another user than the site, which could then not read or change the file.
+     *
+     * @param string $original Path to the file being replaced.
+     * @param string $new_file Path to the new file.
+     */
+    private function copy_ownership( $original, $new_file ) {
+        $owner = fileowner( $original );
+        $group = filegroup( $original );
+
+        // Not chown() and chgrp(): those follow links, which is unsafe when run as root. Hosts may disable any of them.
+        // phpcs:disable WordPress.PHP.NoSilencedErrors.Discouraged
+        if ( filegroup( $new_file ) !== $group && function_exists( 'lchgrp' ) ) {
+            @lchgrp( $new_file, $group );
+        }
+
+        if ( fileowner( $new_file ) !== $owner && function_exists( 'lchown' ) ) {
+            @lchown( $new_file, $owner );
+        }
+
+        clearstatcache();
+
+        // For another owner or group, the same permissions could be too strict: keep those the editor took from the folder.
+        if ( fileowner( $new_file ) === $owner && filegroup( $new_file ) === $group ) {
+            @chmod( $new_file, fileperms( $original ) & 0777 );
+        }
+        // phpcs:enable
     }
 
     /**
