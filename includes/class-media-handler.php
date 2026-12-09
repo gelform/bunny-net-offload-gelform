@@ -55,6 +55,10 @@ class BNOG_Media_Handler {
         // Hook into upload process.
         add_filter( 'wp_handle_upload', array( $this, 'handle_upload' ), 10, 2 );
 
+        // Keep new uploads off filenames that exist only on the CDN. Runs late so
+        // it checks the name other plugins settled on.
+        add_filter( 'wp_unique_filename', array( $this, 'avoid_offloaded_filename' ), 99, 6 );
+
         // Hook into attachment creation.
         add_action( 'add_attachment', array( $this, 'process_attachment' ), 10, 1 );
 
@@ -122,6 +126,205 @@ class BNOG_Media_Handler {
         }
 
         return $upload;
+    }
+
+    /**
+     * Keep a new file from taking a name used by an existing attachment.
+     *
+     * wp_unique_filename() only looks at the disk, so it can't see attachments
+     * whose local files were removed after offloading. (The
+     * pre_wp_unique_filename_file_list filter doesn't help: core only compares
+     * that list with -WxH, -scaled and -rotated names, never the name itself.)
+     *
+     * @param string        $filename      Filename that is unique on disk.
+     * @param string        $ext           File extension (unused; $filename may have changed since).
+     * @param string        $dir           Directory path.
+     * @param callable|null $callback      Caller's own naming callback, if any.
+     * @param string[]      $alt_filenames Names in other formats core also checked, keyed by extension (WP 5.8.1+).
+     * @param int|string    $number        Number core added to the name, or an empty string (WP 5.8.1+).
+     * @return string Filename that is also unused by any attachment.
+     */
+    public function avoid_offloaded_filename( $filename, $ext, $dir, $callback = null, $alt_filenames = array(), $number = '' ) {
+        // Like core, leave the name to the caller when it supplies a callback.
+        if ( ! bunny_net_offload_gelform()->is_configured() || ( $callback && is_callable( $callback ) ) ) {
+            return $filename;
+        }
+
+        $base_dir = trailingslashit( wp_normalize_path( wp_get_upload_dir()['basedir'] ) );
+        $full_dir = trailingslashit( wp_normalize_path( $dir ) );
+
+        // Attachment paths are stored relative to uploads.
+        if ( 0 !== strpos( $full_dir, $base_dir ) ) {
+            return $filename;
+        }
+
+        $dot  = strrpos( $filename, '.' );
+        $ext  = false === $dot ? '' : substr( $filename, $dot );
+        $name = false === $dot ? $filename : substr( $filename, 0, $dot );
+
+        // Core always numbers names like photo-300x200 and photo-scaled. One without a
+        // number was restored by the REST API while it adds a size to an existing
+        // attachment (WP 7.1+), so the name already belongs to that attachment.
+        if ( '' === $name || preg_match( '/-(?:\d+x\d+|scaled|rotated)$/', $name ) ) {
+            return $filename;
+        }
+
+        // Continue core's numbering (photo-1 -> photo-2, not photo-1-1).
+        $stem       = '' === $number ? $name : preg_replace( '/-' . (int) $number . '$/', '', $name );
+        $extensions = array_unique( array_merge( array( $ext ), array_keys( (array) $alt_filenames ) ) );
+        $taken      = $this->get_attachment_filenames( substr( $full_dir, strlen( $base_dir ) ), $stem );
+
+        if ( ! $this->is_filename_taken( $name, $extensions, $taken ) ) {
+            return $filename;
+        }
+
+        // The next numbers must be free on disk too.
+        $files = is_dir( $dir ) ? scandir( $dir ) : array();
+        $taken = $this->reserve_filenames( (array) $files, $stem, $taken );
+
+        do {
+            $number = (int) $number + 1;
+            $name   = $stem . '-' . $number;
+        } while ( $this->is_filename_taken( $name, $extensions, $taken ) );
+
+        return $name . $ext;
+    }
+
+    /**
+     * Get the filenames used by attachments in a folder that could clash with a name.
+     *
+     * Covers every numbered variant of the name at once. PDF previews
+     * (report-pdf.jpg for report.pdf) are deliberately not looked up: core asks for
+     * that name again whenever it regenerates the preview, without saying for which
+     * attachment, so the PDF would clash with itself and be renamed each time.
+     *
+     * @param string $subdir Folder relative to uploads, with trailing slash (empty for uploads itself).
+     * @param string $stem   Filename without number and extension.
+     * @return array Lowercase filenames as keys.
+     */
+    private function get_attachment_filenames( $subdir, $stem ) {
+        global $wpdb;
+
+        // photo-300x200 can be a generated size of photo.jpg.
+        $root = preg_replace( '/-\d+x\d+(?:-\d+)?$/', '', $stem );
+        $path = $wpdb->esc_like( $subdir . $root );
+
+        // Joining posts ignores meta left behind by deleted attachments. Any status
+        // counts: a trashed attachment still owns its files.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT pm.post_id, pm.meta_value FROM {$wpdb->postmeta} pm
+                INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'attachment'
+                WHERE pm.meta_key = '_wp_attached_file' AND ( pm.meta_value = %s OR pm.meta_value LIKE %s OR pm.meta_value LIKE %s )",
+                $subdir . $root,
+                $path . '.%',
+                $path . '-%'
+            )
+        );
+
+        $files = array();
+
+        foreach ( (array) $rows as $row ) {
+            $file = substr( $row->meta_value, strlen( $subdir ) );
+
+            // Skip files in subfolders.
+            if ( false === strpos( $file, '/' ) ) {
+                $files[ (int) $row->post_id ] = $file;
+            }
+        }
+
+        $taken = $this->reserve_filenames( $files, $stem );
+
+        // The main file doesn't tell every name: after PNG-to-JPEG conversion,
+        // photo.jpg can still have a photo-300x300.png size or a photo.png original.
+        // Read in chunks, since a common name can match much of a large library.
+        foreach ( array_chunk( array_keys( $files ), 1000 ) as $post_ids ) {
+            $ids_sql = implode( ',', $post_ids );
+
+            // $ids_sql is integers only, cast above.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+            $values = $wpdb->get_col(
+                $wpdb->prepare(
+                    "SELECT meta_value FROM {$wpdb->postmeta}
+                    WHERE post_id IN ({$ids_sql}) AND meta_key IN ( '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ) AND meta_value LIKE %s",
+                    '%"' . $wpdb->esc_like( $stem ) . '%'
+                )
+            );
+
+            $names = array();
+
+            foreach ( $values as $value ) {
+                $value = maybe_unserialize( $value );
+
+                if ( ! is_array( $value ) ) {
+                    continue;
+                }
+
+                // Backup sizes are a plain list of sizes; metadata keeps them under 'sizes'.
+                $sizes = isset( $value['sizes'] ) && is_array( $value['sizes'] ) ? $value['sizes'] : $value;
+
+                foreach ( array_column( $sizes, 'file' ) as $name ) {
+                    $names[] = $name;
+                }
+
+                if ( ! empty( $value['original_image'] ) ) {
+                    $names[] = $value['original_image'];
+                }
+            }
+
+            $taken = $this->reserve_filenames( array_filter( $names, 'is_string' ), $stem, $taken );
+        }
+
+        return $taken;
+    }
+
+    /**
+     * Add filenames to a lookup of taken names.
+     *
+     * Also reserves the name each file derives from: photo-scaled.jpg, photo-300x200.jpg
+     * and photo-e1765300000123.jpg (edited) all reserve photo.jpg, whose own
+     * generated files could otherwise overwrite them.
+     *
+     * @param string[] $files Filenames.
+     * @param string   $stem  Only keep this name and its numbered variants, in any extension.
+     * @param array    $taken Lookup to add to.
+     * @return array Lowercase filenames as keys.
+     */
+    private function reserve_filenames( $files, $stem, $taken = array() ) {
+        $variant = '/^' . preg_quote( strtolower( $stem ), '/' ) . '(?:-\d+)?(?:\.[^.]+)?$/';
+
+        foreach ( $files as $file ) {
+            $file = strtolower( $file );
+
+            do {
+                if ( preg_match( $variant, $file ) ) {
+                    $taken[ $file ] = true;
+                }
+
+                $file = preg_replace( '/-(?:\d+x\d+|scaled|rotated|e\d{13})(\.[^.]+)$/', '$1', $file, 1, $count );
+            } while ( $count );
+        }
+
+        return $taken;
+    }
+
+    /**
+     * Check a name against a lookup of taken names, in every given extension.
+     *
+     * @param string   $name       Filename without extension.
+     * @param string[] $extensions Extensions, with leading dot.
+     * @param array    $taken      Lowercase filenames as keys.
+     * @return bool
+     */
+    private function is_filename_taken( $name, $extensions, $taken ) {
+        foreach ( $extensions as $extension ) {
+            if ( isset( $taken[ strtolower( $name . $extension ) ] ) ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
