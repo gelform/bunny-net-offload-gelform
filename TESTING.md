@@ -56,6 +56,26 @@ End-to-end UI tests located in `tests/uilicious/`. These test the admin settings
 
 ## Manual Testing Checklist
 
+### v1.0.22 Changes
+
+Check cache state with `curl -sI <cdn url> | grep -iE 'content-length|cdn-cache'`.
+
+- [ ] **Delete + re-upload serves the new file**
+  - Upload an image, sync it, request its CDN URL and one thumbnail URL until `cdn-cache: HIT`
+  - Delete the attachment, upload a modified file with the same filename, let it sync
+  - Main and thumbnail CDN URLs return the new `content-length` (`cdn-cache: MISS` on the first hit)
+- [ ] **Wildcard purge works** (the purge sends `…/photo*`)
+  - With `WP_DEBUG` on, the delete above logs no `API error` for `/purge`
+- [ ] **Resize & re-sync serves the new file**
+  - Sync an image, warm its CDN URL (`HIT`), run Resize & re-sync
+  - CDN URL returns the re-compressed `content-length`
+- [ ] **Bulk delete stays fast**
+  - Bulk-delete ~20 synced images from the Media Library list view → completes without timeout
+- [ ] **Purge failure doesn't block deletion**
+  - With an invalid API key, deleting an attachment still removes it from the Media Library
+- [ ] **`purge_url()` works directly**
+  - `wp eval 'var_dump(bunny_net_offload_gelform()->api->purge_url("<cdn url>"));'` returns an array, not a `WP_Error`
+
 ### v1.0.21 Changes
 
 - [ ] **Refresh Button Preserves Active Tab**

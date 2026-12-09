@@ -32,7 +32,13 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **UIlicious E2E tests**: `tests/uilicious/*.test.js` — run via UIlicious dashboard
 - **Testing guide**: See `TESTING.md` for setup, manual checklists, and CI info
 
-## Recent Changes (v1.0.12 - v1.0.21)
+## Recent Changes (v1.0.12 - v1.0.22)
+
+### v1.0.22 - Purge edge cache when an attachment is deleted
+- Bug: `handle_delete()` removed files from Bunny storage but never purged the pull zone's edge cache. Deleting an attachment and re-uploading a file with the same name (same CDN URL) kept serving the old cached file until TTL expiry. Seen on pausetab.com with a re-compressed OG image.
+- New private `purge_attachment_cache()` in `class-media-handler.php`: one async wildcard purge per attachment on the filename stem (`…/2026/12/photo*`), covering the main file, `-scaled`, and every size. May over-purge siblings sharing the stem (only a cache miss). Failures are logged by `request()` (WP_DEBUG only) and never block.
+- Called from `handle_delete()` after the storage deletes, and from `sync_attachment()` when re-syncing an already-synced attachment (Resize & re-sync overwrites the same remote paths).
+- `BNOG_Bunny_API::purge_url()` was broken and unused: it sent a JSON body, which Bunny rejects ("must contain at least one and no more than 50 URLs"). It now sends `POST /purge?url=<rawurlencoded>&async=true|false`, with a new `$async` parameter.
 
 ### v1.0.21 - Refresh button preserves active tab
 - The `<a class="bnog-refresh-btn">` link is server-rendered and its href is fixed at page-load time, so it didn't reflect tab changes made client-side via `history.replaceState`.
