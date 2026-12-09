@@ -125,6 +125,27 @@ class BNOG_Test_CDN_Folder_Safety extends BNOG_Unit_Test_Case {
 		$this->assertEmpty( $this->http_requests );
 	}
 
+	/**
+	 * Names WordPress allows must still be deleted.
+	 *
+	 * @dataProvider data_file_paths
+	 */
+	public function test_storage_deletes_files( $path ) {
+		$this->configure_plugin();
+
+		$this->assertTrue( bunny_net_offload_gelform()->storage->delete( $path ) );
+		$this->assertSame( array( 'https://storage.bunnycdn.com/test-zone/' . $path ), $this->requested_urls( 'DELETE' ) );
+	}
+
+	public function data_file_paths() {
+		return array(
+			'image'         => array( 'wp-content/uploads/2026/12/photo-150x150.jpg' ),
+			'several dots'  => array( 'wp-content/uploads/2026/12/photo..v1.2.jpg' ),
+			'dotted folder' => array( 'wp-content/uploads/example.com/photo.jpg' ),
+			'no folder'     => array( 'photo.jpg' ),
+		);
+	}
+
 	public function data_folder_paths() {
 		return array(
 			'zone root'            => array( '' ),
@@ -134,6 +155,10 @@ class BNOG_Test_CDN_Folder_Safety extends BNOG_Unit_Test_Case {
 			'dotted name'          => array( 'wp-content/uploads/example.com/' ),
 			'current folder'       => array( 'wp-content/uploads/2026/12/.' ),
 			'parent folder'        => array( 'wp-content/uploads/2026/12/..' ),
+			'fragment'             => array( 'wp-content/uploads/2026/12/#1-photo.jpg' ),
+			'query'                => array( 'wp-content/uploads/2026/12/?photo.jpg' ),
+			'path traversal'       => array( 'wp-content/uploads/2026/12/../photo.jpg' ),
+			'encoded traversal'    => array( 'wp-content/uploads/2026/12/%2e%2e/photo.jpg' ),
 		);
 	}
 }
