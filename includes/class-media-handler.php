@@ -967,6 +967,9 @@ class BNOG_Media_Handler {
             // The image is still there, e.g. as a translation, so references to the PNG must work.
             if ( $shared_id ) {
                 add_post_meta( $shared_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
+                if ( ! $record['kept'] ) {
+                    delete_post_meta( $shared_id, '_bnog_synced' ); // The next sync finishes it.
+                }
                 unset( $converted[ $key ] );
                 continue;
             }
@@ -1728,9 +1731,10 @@ class BNOG_Media_Handler {
      *
      * @param int  $attachment_id     Attachment ID.
      * @param bool $resize_before_sync Whether to resize/compress before syncing.
+     * @param bool $repeated           Internal. Whether this is the second pass after an interrupted conversion.
      * @return bool|string|WP_Error True on success, 'skipped' if there is no local file, WP_Error on failure.
      */
-    public function sync_attachment( $attachment_id, $resize_before_sync = false ) {
+    public function sync_attachment( $attachment_id, $resize_before_sync = false, $repeated = false ) {
         $main_file = get_attached_file( $attachment_id );
 
         if ( ! $main_file || ! file_exists( $main_file ) ) {
@@ -1778,7 +1782,7 @@ class BNOG_Media_Handler {
         // size are found by their main file, so finish that before converting sizes. And as that
         // may be what kills PHP, first upload everything as it is.
         $unfinished      = wp_list_filter( get_post_meta( $attachment_id, self::CONVERTED_PNG_META ), array( 'new' => wp_basename( $main_file ), 'kept' => false ) );
-        $resize_later    = $resize_before_sync && $unfinished;
+        $resize_later    = $resize_before_sync && $unfinished && ! $repeated;
         $reference_error = null;
         if ( $resize_later ) {
             $resize_before_sync = false;
@@ -1981,7 +1985,7 @@ class BNOG_Media_Handler {
         $upload_error    = $upload_error ? $upload_error : $reference_error;
 
         if ( $resize_later && ! $upload_error ) {
-            return $this->sync_attachment( $attachment_id, true );
+            return $this->sync_attachment( $attachment_id, true, true );
         }
 
         // After PNG-to-JPEG conversion, attachments sharing the file still have the old URLs.
@@ -2107,8 +2111,10 @@ class BNOG_Media_Handler {
                 continue;
             }
 
-            // Something still needs the PNG, such as a translation with another main file.
-            if ( ! $updated || $this->get_filenames_used_elsewhere( $attachment_id, array( $record['old'] ) ) ) {
+            // Something still needs the PNG, such as a translation with another main file, or
+            // "Restore image" after the image was edited.
+            $backups = $this->get_filenames_in_metadata( get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true ) );
+            if ( ! $updated || in_array( $record['old'], $backups, true ) || $this->get_filenames_used_elsewhere( $attachment_id, array( $record['old'] ) ) ) {
                 return $this->keep_png( $attachment_id, $record ) ? null : $error;
             }
 
@@ -2164,11 +2170,8 @@ class BNOG_Media_Handler {
                 $this->update_attachment_dimensions( $attachment_id, $new_file );
             }
 
-            $in_use = array_merge(
-                array( wp_basename( $main_file ) ),
-                $this->get_filenames_in_metadata( $metadata ),
-                $this->get_filenames_in_metadata( get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true ) )
-            );
+            $in_use  = array_merge( array( wp_basename( $main_file ) ), $this->get_filenames_in_metadata( $metadata ) );
+            $backups = $this->get_filenames_in_metadata( get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true ) );
 
             // PHP was killed before the attachment got the new name, or the PNG is gone or was
             // replaced since. Whatever is there now stays.
@@ -2182,7 +2185,7 @@ class BNOG_Media_Handler {
             }
 
             // The attachment may have got other files since. Then the PNG is the better one to refer to.
-            if ( ! in_array( $record['new'], $in_use, true ) ) {
+            if ( ! in_array( $record['new'], array_merge( $in_use, $backups ), true ) ) {
                 $this->keep_png( $attachment_id, $record );
                 continue;
             }

@@ -967,7 +967,95 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 		$this->assertSame( $renamed, ! file_exists( $this->dir . '/pnglast.png' ) );
 		$this->assert_local_files_exist( $posts, array( $id ) );
 		$this->assertSame( '2026/12/pnglast-e1.jpg', get_post_meta( $id, '_wp_attached_file', true ) );
+		$this->assert_kept( $id, $renamed ? 0 : 1 );
+	}
+
+	/**
+	 * After editing and restoring an image, its backup sizes still list the original files.
+	 *
+	 * @testWith [false]
+	 *           [true]
+	 *
+	 * @param bool $killed Whether PHP is killed during the conversion.
+	 */
+	public function test_png_in_own_backup_sizes_stays( $killed ) {
+		$posts = $this->create_posts();
+		$id    = $this->create_image();
+		update_post_meta(
+			$id,
+			'_wp_attachment_backup_sizes',
+			array(
+				'full-orig'      => array( 'file' => 'pnglast.png' ),
+				'thumbnail-orig' => array( 'file' => 'pnglast-10x10.png' ),
+			)
+		);
+		$this->start_sync( array( $id ) );
+		if ( $killed ) {
+			$this->assertFalse( $this->run_cron_killed_at( self::CONTENT_UPDATE, 2 ) );
+		}
+		$this->assertTrue( $this->run_cron() );
+
+		// The records survive the next sync, which uploads the PNGs again.
+		for ( $sync = 1; $sync <= 2; $sync++ ) {
+			$this->assert_kept( $id, 2 );
+			$this->assertStringNotContainsString( '.png', implode( ' ', $this->get_stored_references( $posts ) ) );
+			$this->assert_local_files_exist( $posts, array( $id ) );
+
+			$this->uploaded = array();
+			$this->start_sync( array( $id ), false );
+			$this->assertTrue( $this->run_cron() );
+		}
+
+		wp_delete_attachment( $id, true );
+		$this->assertSame( array(), glob( $this->dir . '/pnglast*' ) );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast-10x10.png' ) );
+	}
+
+	/**
+	 * The second pass after an interrupted conversion must not start a third.
+	 */
+	public function test_record_that_cannot_be_deleted_does_not_repeat_the_sync_forever() {
+		list( $id ) = $this->create_interrupted_conversion();
+		unlink( $this->dir . '/pnglast.png' ); // So the record is dropped.
+		$this->fail_query( '/^DELETE /' );
+		$uploads                  = 0;
+		$this->http_response_code = function ( $url, $args ) use ( &$uploads ) {
+			if ( 'PUT' === $args['method'] && '/pnglast.jpg' === substr( $url, -12 ) && ++$uploads > 5 ) {
+				throw new Error( 'killed' );
+			}
+			return 200;
+		};
+
+		bunny_net_offload_gelform()->media_handler->sync_attachment( $id, true );
+
+		$this->assertSame( 2, $uploads );
+	}
+
+	/**
+	 * A translation that counts as synced must be synced again to finish the work it takes over.
+	 */
+	public function test_unfinished_work_passes_to_the_translation() {
+		$posts = $this->create_posts();
+		$ids   = array( $this->create_image(), $this->create_image( false ) );
+		update_post_meta( $ids[1], '_bnog_synced', true );
+		$this->start_sync( array( $ids[0] ) );
+		$this->assertFalse( $this->run_cron_killed_at( self::CONTENT_UPDATE, 2 ) );
+
+		// Translation plugins keep the shared files.
+		add_filter( 'wp_delete_file', '__return_empty_string' );
+		wp_delete_attachment( $ids[0], true );
+		remove_filter( 'wp_delete_file', '__return_empty_string' );
+		$this->assertSame( '', get_post_meta( $ids[1], '_bnog_synced', true ) );
+
+		$this->start_sync( array( $ids[1] ), false );
+		$this->assertTrue( $this->run_cron() );
+
 		$this->assertSame( 0, $this->count_records() );
+		$this->assertSame( '1', get_post_meta( $ids[1], '_bnog_synced', true ) );
+		$this->assertFileDoesNotExist( $this->dir . '/pnglast.png' );
+		$this->assert_local_files_exist( $posts, array( $ids[1] ) );
+		$this->assert_visitors_get_files( $posts );
 	}
 
 	/**
