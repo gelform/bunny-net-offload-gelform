@@ -59,7 +59,7 @@ Extend `BNOG_Unit_Test_Case` (`tests/includes/class-bnog-unit-test-case.php`), n
 | `tests/test-custom-cdn-domain.php` | `BNOG_Test_Custom_CDN_Domain` | The settings form saves the custom CDN domain, and URLs use it |
 | `tests/test-filename-collision.php` | `BNOG_Test_Filename_Collision` | New uploads avoid filenames that exist only on the CDN |
 | `tests/test-http-isolation.php` | `BNOG_Test_HTTP_Isolation` | Tests can never send a request to a real host |
-| `tests/test-image-compression.php` | `BNOG_Test_Image_Compression` | Compression within the size limits, metadata and colour profiles, EXIF rotation (some cases need the Imagick extension; CI has it) |
+| `tests/test-image-compression.php` | `BNOG_Test_Image_Compression` | Compression within the size limits, replacing images only with complete files, metadata and colour profiles, EXIF rotation (some cases need the Imagick extension; CI has it) |
 | `tests/test-image-processor.php` | `BNOG_Test_Image_Processor` | PNG transparency detection, image processing errors, MIME type detection |
 | `tests/test-local-file-safety.php` | `BNOG_Test_Local_File_Safety` | No local file is deleted unless everything uploaded; retries, pausing and stopping the queue |
 | `tests/test-media-handler.php` | `BNOG_Test_Media_Handler` | Queue management, content reference updates, time budget |
@@ -69,6 +69,7 @@ Extend `BNOG_Unit_Test_Case` (`tests/includes/class-bnog-unit-test-case.php`), n
 | `tests/test-regenerate-purge.php` | `BNOG_Test_Regenerate_Purge` | Regenerating thumbnails purges the edge cache |
 | `tests/test-resize-missing-local.php` | `BNOG_Test_Resize_Missing_Local` | "Resize and Compress Files" skips images with no local file |
 | `tests/test-resize-resync.php` | `BNOG_Test_Resize_Resync` | "Resize and Compress Files" end to end (button, queue, resize, upload, purge) against an in-memory storage zone and edge cache |
+| `tests/test-retry-failed-sizes.php` | `BNOG_Test_Retry_Failed_Sizes` | Sizes that fail to upload are retried, and visitors get the local copy until then |
 | `tests/test-shared-sizes.php` | `BNOG_Test_Shared_Sizes` | Image sizes sharing one file all follow a PNG-to-JPEG conversion |
 | `tests/test-url-rewriter.php` | `BNOG_Test_URL_Rewriter` | CDN URL rewriting, custom domain, CDN-unavailable fallback, Beaver Builder exclusions |
 
@@ -94,6 +95,16 @@ End-to-end UI tests located in `tests/uilicious/`. These test the admin settings
 3. Run from UIlicious dashboard or CLI
 
 ## Manual Testing Checklist
+
+### v1.0.26 Changes
+
+Use a test site with a backup.
+
+- [ ] **A thumbnail that can't be uploaded**
+  - Make one thumbnail of an unsynced image unreadable (`chmod 000`) and sync → the Status tab reports the file, the image still counts as waiting, and the other sizes load from the CDN
+  - Make it readable again without syncing → pages show that size from the site itself
+  - Sync again → it loads from the CDN
+- [ ] **Resize and Compress** a photo over the size limit → it is smaller, opens normally, keeps its name and permissions, and no `bnog_*` file is left in its folder
 
 ### v1.0.25 Changes
 
