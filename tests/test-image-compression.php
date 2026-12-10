@@ -73,6 +73,7 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 	public function tear_down() {
 		array_map( 'unlink', glob( $this->dir . '/*' ) );
 		rmdir( $this->dir );
+		array_map( 'unlink', glob( wp_upload_dir()['path'] . '/bnog-{mapped,free}*', GLOB_BRACE ) );
 		parent::tear_down();
 	}
 
@@ -856,12 +857,414 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * Create an image in the test directory.
+	 *
+	 * @param string $name Filename; its extension sets the type.
+	 * @return string Path to the file.
+	 */
+	private function photo( $name ) {
+		$file  = $this->dir . '/' . $name;
+		$save  = 'image' . str_replace( 'jpg', 'jpeg', strtolower( pathinfo( $name, PATHINFO_EXTENSION ) ) );
+		$image = imagecreatefromjpeg( DIR_TESTDATA . '/images/canola.jpg' );
+		$save( $image, $file );
+		return $file;
+	}
+
+	public function data_resizable() {
+		$cases = array();
+		foreach ( $this->data_editors() as $name => $editor ) {
+			foreach ( array( 'jpg', 'JPG', 'png', 'gif', 'webp' ) as $extension ) {
+				$cases[ "$name $extension" ] = array( $editor[0], $extension );
+			}
+		}
+		return $cases;
+	}
+
+	/**
+	 * Resizing gives the same bytes as saving straight to the file, but in a new file with the same permissions.
+	 *
+	 * @dataProvider data_resizable
+	 */
+	public function test_resize_replaces_the_file_in_one_step( $class, $extension ) {
+		$this->use_editor( $class, wp_check_filetype( "photo.$extension" )['type'] );
+		$file = $this->photo( "photo.$extension" );
+		chmod( $file, 0600 );
+
+		$editor = wp_get_image_editor( $file );
+		$editor->resize( 300, 300 );
+		$editor->set_quality( 60 );
+		$expected = $editor->save( get_temp_dir() . uniqid( 'bnog_editor_' ) . ".$extension" )['path'];
+		$pixels   = md5_file( $expected );
+		$size     = getimagesize( $expected );
+		unlink( $expected );
+
+		// A handle on the original still reads the original: it was replaced, not overwritten.
+		$before = md5_file( $file );
+		$handle = fopen( $file, 'rb' );
+		$this->process(
+			$file,
+			array(
+				'max_width'    => 300,
+				'max_height'   => 300,
+				'jpeg_quality' => 60,
+				'webp_quality' => 60,
+			)
+		);
+		$this->assertSame( $before, md5( stream_get_contents( $handle ) ) );
+		fclose( $handle );
+
+		$after = getimagesize( $file );
+		$this->assertSame( array( 300, $size[1], $size['mime'] ), array( $after[0], $after[1], $after['mime'] ) );
+		$this->assertSame( 0600, fileperms( $file ) & 0777 );
+
+		// Imagick writes the time into PNG files.
+		if ( 'WP_Image_Editor_GD' === $class || 'png' !== $extension ) {
+			$this->assertSame( $pixels, md5_file( $file ) );
+		}
+	}
+
+	public function data_broken_saves() {
+		$cases = array();
+		foreach ( $this->data_broken_editors() as $name => $editor ) {
+			foreach ( array( 'jpg', 'png', 'gif', 'webp' ) as $extension ) {
+				$cases[ "$name, $extension" ] = array( $editor[0], $extension, array() );
+			}
+			$cases[ "$name, PNG to JPEG" ]         = array( $editor[0], 'png', array( 'convert_png_to_jpg' => true ) );
+			$cases[ "$name, PNG to JPEG, resized" ] = array( $editor[0], 'png', array( 'convert_png_to_jpg' => true, 'max_width' => 300 ) );
+		}
+		return $cases;
+	}
+
+	/**
+	 * A failed save leaves the original as it was, and nothing else.
+	 *
+	 * @dataProvider data_broken_saves
+	 */
+	public function test_failed_save_keeps_original( $editor, $extension, $config ) {
+		$this->use_editor( $editor, wp_check_filetype( "photo.$extension" )['type'] );
+		$this->configure_plugin( $config ? $config : array( 'max_width' => 300 ) );
+		$file   = $this->photo( "photo.$extension" );
+		$before = md5_file( $file );
+
+		$this->assertWPError( $this->processor->process( $file ) );
+		$this->assertSame( array( $file ), glob( $this->dir . '/*' ) );
+		$this->assertSame( $before, md5_file( $file ) );
+	}
+
+	public function test_result_with_wrong_type_or_dimensions_is_discarded() {
+		$this->use_editor( 'BNOG_Fixed_Output_Image_Editor' );
+		$file   = $this->photo( 'photo.jpg' );
+		$before = md5_file( $file );
+
+		ob_start();
+		imagepng( imagecreatetruecolor( 300, 225 ) );
+		$png  = ob_get_clean();
+		$jpeg = file_get_contents( DIR_TESTDATA . '/images/test-square-150.jpg' );
+
+		foreach ( array( $png, $jpeg ) as $output ) {
+			BNOG_Fixed_Output_Image_Editor::$output = $output;
+			$this->assertWPError( $this->processor->process( $file, array( 'max_width' => 300 ) ) );
+			$this->assertSame( array( $file ), glob( $this->dir . '/*' ) );
+			$this->assertSame( $before, md5_file( $file ) );
+		}
+	}
+
+	/**
+	 * A PNG can be cut between two chunks, which are then all complete.
+	 */
+	public function test_png_without_its_last_chunk_is_discarded() {
+		$this->use_editor( 'BNOG_Fixed_Output_Image_Editor', 'image/png' );
+		$file   = $this->photo( 'photo.png' );
+		$before = md5_file( $file );
+		ob_start();
+		imagepng( imagecreatetruecolor( 300, 225 ) );
+		$png = ob_get_clean();
+		$this->assertSame( 'IEND', substr( $png, -8, 4 ) );
+
+		BNOG_Fixed_Output_Image_Editor::$output = substr( $png, 0, -12 );
+		$this->assertWPError( $this->processor->process( $file, array( 'max_width' => 300 ) ) );
+		$this->assertSame( $before, md5_file( $file ) );
+
+		BNOG_Fixed_Output_Image_Editor::$output = $png;
+		$this->process( $file, array( 'max_width' => 300 ) );
+		$this->assertSame( md5( $png ), md5_file( $file ) );
+	}
+
+	/**
+	 * Cron may run as another user than the site. Only root can change the owner, so this tests the group.
+	 */
+	public function test_resize_keeps_group_and_permissions() {
+		if ( ! function_exists( 'posix_getgroups' ) ) {
+			$this->markTestSkipped( 'Needs the posix extension.' );
+		}
+
+		$file   = $this->photo( 'photo.jpg' );
+		$groups = array_diff( posix_getgroups(), array( filegroup( $file ) ) );
+		if ( ! $groups || ! @chgrp( $file, reset( $groups ) ) ) {
+			$this->markTestSkipped( 'This user has no other group.' );
+		}
+		chmod( $file, 0660 );
+
+		$this->process( $file, array( 'max_width' => 300 ) );
+
+		$this->assertSame( 300, getimagesize( $file )[0] );
+		$this->assertSame( reset( $groups ), filegroup( $file ) );
+		$this->assertSame( 0660, fileperms( $file ) & 0777 );
+	}
+
+	public function data_taken_names() {
+		return array(
+			'on disk'         => array( true ),
+			'only on the CDN' => array( false ),
+		);
+	}
+
+	/**
+	 * With JPEG mapped to WebP, resizing photo.jpg must not replace another attachment's photo.webp.
+	 *
+	 * @dataProvider data_taken_names
+	 */
+	public function test_mapped_resize_does_not_overwrite_another_image( $on_disk ) {
+		$this->use_editor( 'WP_Image_Editor_GD', 'image/webp' );
+		$this->configure_plugin( array( 'max_width' => 300 ) );
+		add_filter(
+			'image_editor_output_format',
+			function () {
+				return array( 'image/jpeg' => 'image/webp' );
+			}
+		);
+		$dir = wp_upload_dir()['path'];
+		$ids = array();
+
+		foreach ( array( 'bnog-mapped.jpg', 'bnog-mapped.webp', 'bnog-free.jpg' ) as $name ) {
+			$file = $this->photo( $name );
+			rename( $file, "$dir/$name" );
+			$ids[ $name ] = self::factory()->attachment->create_object( "$dir/$name", 0, array( 'post_mime_type' => wp_check_filetype( $name )['type'] ) );
+			wp_update_attachment_metadata( $ids[ $name ], array( 'file' => _wp_relative_upload_path( "$dir/$name" ) ) );
+		}
+		// A size of the image itself is no clash.
+		copy( DIR_TESTDATA . '/images/webp-lossy.webp', "$dir/bnog-free-150x150.webp" );
+		$other  = "$dir/bnog-mapped.webp";
+		$before = md5_file( $other );
+		if ( ! $on_disk ) {
+			unlink( $other );
+		}
+
+		// The second run finds an image within the limits.
+		foreach ( array( 1, 2 ) as $run ) {
+			foreach ( array( 'bnog-mapped.jpg' => 'bnog-mapped-1.webp', 'bnog-free.jpg' => 'bnog-free.webp' ) as $name => $expected ) {
+				$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $ids[ $name ], true ) );
+				$this->assertSame( "$dir/$expected", get_attached_file( $ids[ $name ] ) );
+				$this->assertSame( $expected, basename( wp_get_attachment_metadata( $ids[ $name ] )['file'] ) );
+				$this->assertStringEndsWith( "/$expected", get_post_meta( $ids[ $name ], '_bnog_cdn_url', true ) );
+				$this->assertSame( 300, wp_getimagesize( "$dir/$expected" )[0] );
+			}
+		}
+
+		$this->assertSame( $on_disk, file_exists( $other ) );
+		if ( $on_disk ) {
+			$this->assertSame( $before, md5_file( $other ) );
+		}
+	}
+
+	/**
+	 * A size whose new name is taken gets a number too.
+	 */
+	public function test_mapped_resize_of_a_size_does_not_overwrite_another_file() {
+		$this->use_editor( 'WP_Image_Editor_GD', 'image/webp' );
+		add_filter(
+			'image_editor_output_format',
+			function () {
+				return array( 'image/jpeg' => 'image/webp' );
+			}
+		);
+		$size  = $this->photo( 'photo-640x480.jpg' );
+		$other = $this->photo( 'photo-640x480.webp' );
+		$hash  = md5_file( $other );
+
+		$this->assertSame( $this->dir . '/photo-640x480-1.webp', $this->processor->process( $size, array( 'max_width' => 300 ) ) );
+		$this->assertSame( $hash, md5_file( $other ) );
+	}
+
+	/**
+	 * Without a target, the temporary file would go to the root of the disk.
+	 */
+	public function test_unresolvable_link_is_left_alone() {
+		$link = $this->dir . '/link.jpg';
+		symlink( $this->dir . '/missing.jpg', $link );
+		$editor = $this->createMock( 'WP_Image_Editor_GD' );
+		$editor->expects( $this->never() )->method( 'save' );
+
+		$result = $this->invoke_private( $this->processor, 'save_image', $editor, $link, 'image/jpeg' );
+		unlink( $link );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'unresolved_link', $result->get_error_code() );
+	}
+
+	public function test_folder_that_is_not_writable_is_reported() {
+		$file   = $this->photo( 'photo.jpg' );
+		$before = md5_file( $file );
+		chmod( $this->dir, 0555 );
+		if ( is_writable( $this->dir ) ) {
+			chmod( $this->dir, 0755 );
+			$this->markTestSkipped( 'This user can write to read-only folders.' );
+		}
+
+		$result = $this->processor->process( $file, array( 'max_width' => 300 ) );
+		chmod( $this->dir, 0755 );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'folder_not_writable', $result->get_error_code() );
+		$this->assertSame( $before, md5_file( $file ) );
+	}
+
+	/**
+	 * An editor may keep content that compress() leaves alone: that doesn't make a resized file incomplete.
+	 */
+	public function test_resize_accepts_any_jpeg_metadata() {
+		$this->use_editor( 'BNOG_Fixed_Output_Image_Editor' );
+		$file   = $this->photo( 'photo.jpg' );
+		$small  = imagescale( imagecreatefromjpeg( $file ), 300, 225 );
+		$output = $this->dir . '/small.jpg';
+		imagejpeg( $small, $output );
+
+		$segments = $this->segment( "\xE2", "MPF\0data" ) . $this->segment( "\xE1", "http://ns.adobe.com/xmp/extension/\0data" ) . $this->segment( "\xEB", 'data' );
+		BNOG_Fixed_Output_Image_Editor::$output = substr_replace( file_get_contents( $output ), $segments, 2, 0 );
+		unlink( $output );
+
+		$this->process( $file, array( 'max_width' => 300 ) );
+		$this->assertSame( md5( BNOG_Fixed_Output_Image_Editor::$output ), md5_file( $file ) );
+	}
+
+	/**
+	 * The canvas of a GIF can be larger than the image on it.
+	 *
+	 * @dataProvider data_editors
+	 */
+	public function test_resizes_gif_with_larger_canvas( $editor ) {
+		$this->use_editor( $editor, 'image/gif' );
+		$file = $this->photo( 'photo.gif' );
+		file_put_contents( $file, substr_replace( file_get_contents( $file ), pack( 'vv', 801, 777 ), 6, 4 ) );
+		$before = md5_file( $file );
+
+		$this->process( $file, array( 'max_width' => 300 ) );
+		$this->assertNotSame( $before, md5_file( $file ) );
+
+		if ( 'WP_Image_Editor_Imagick' === $editor ) {
+			$this->assertGreaterThan( 300, getimagesize( $file )[0], 'Imagick is expected to keep the canvas.' );
+		}
+	}
+
+	public function data_mapped_formats() {
+		$cases = array();
+		foreach ( $this->data_editors() as $name => $editor ) {
+			foreach ( array( 'webp', 'avif' ) as $format ) {
+				$cases[ "$name $format" ] = array( $editor[0], $format );
+			}
+		}
+		return $cases;
+	}
+
+	/**
+	 * A site-wide format mapping still applies to resized and converted images.
+	 *
+	 * @dataProvider data_mapped_formats
+	 */
+	public function test_resize_follows_output_format_mapping( $editor, $format ) {
+		$this->use_editor( $editor, "image/$format" );
+		$this->configure_plugin( array( 'convert_png_to_jpg' => true, 'max_width' => 300 ) );
+		add_filter(
+			'image_editor_output_format',
+			function () use ( $format ) {
+				return array( 'image/jpeg' => "image/$format" );
+			}
+		);
+		$jpeg   = $this->photo( 'photo.jpg' );
+		$before = md5_file( $jpeg );
+		$png    = $this->photo( 'drawing.png' );
+
+		$this->assertSame( $this->dir . "/photo.$format", $this->processor->process( $jpeg ) );
+		$this->assertSame( $this->dir . "/drawing.$format", $this->processor->process( $png ) );
+
+		$this->assertEqualsCanonicalizing( array( $this->dir . "/drawing.$format", $jpeg, $this->dir . "/photo.$format" ), glob( $this->dir . '/*' ) );
+		$this->assertSame( $before, md5_file( $jpeg ) );
+		$this->assertSame( "image/$format", wp_get_image_mime( $this->dir . "/photo.$format" ) );
+
+		// An incomplete file has the new extension too, and must be removed as well.
+		unlink( $this->dir . "/photo.$format" );
+		add_filter(
+			'image_make_intermediate_size',
+			function ( $file ) {
+				file_put_contents( $file, substr( file_get_contents( $file ), 0, -500 ) );
+				file_put_contents( $file . '.webp', 'made by another plugin' );
+				return $file;
+			}
+		);
+		$this->assertWPError( $this->processor->process( $jpeg ) );
+		$this->assertSame( array( $this->dir . "/drawing.$format", $jpeg ), glob( $this->dir . '/*' ) );
+	}
+
+	/**
+	 * Nothing reserves the name of a converted image while it is being written.
+	 */
+	public function test_conversion_never_overwrites_a_file_added_meanwhile() {
+		$this->use_editor( 'WP_Image_Editor_GD' );
+		$this->configure_plugin( array( 'convert_png_to_jpg' => true ) );
+		$png   = $this->photo( 'photo.png' );
+		$other = $this->dir . '/photo.jpg';
+		add_filter(
+			'image_make_intermediate_size',
+			function ( $file ) use ( $other ) {
+				file_put_contents( $other, 'another upload' );
+				return $file;
+			}
+		);
+
+		$this->assertSame( $this->dir . '/photo-1.jpg', $this->processor->process( $png ) );
+		$this->assertSame( 'another upload', file_get_contents( $other ) );
+		$this->assertFileDoesNotExist( $png );
+	}
+
+	public function test_resize_respects_read_only_file() {
+		$file = $this->photo( 'photo.jpg' );
+		chmod( $file, 0444 );
+		if ( is_writable( $file ) ) {
+			$this->markTestSkipped( 'This user can write to read-only files.' );
+		}
+		$before = md5_file( $file );
+
+		$this->assertWPError( $this->processor->process( $file, array( 'max_width' => 300 ) ) );
+		$this->assertSame( array( $file ), glob( $this->dir . '/*' ) );
+		$this->assertSame( $before, md5_file( $file ) );
+	}
+
+	public function test_resize_keeps_symlink() {
+		mkdir( $this->dir . '-target' );
+		$target = $this->dir . '-target/original.jpg';
+		rename( $this->photo( 'photo.jpg' ), $target );
+		$link = $this->dir . '/link.jpg';
+		symlink( $target, $link );
+
+		$this->process( $link, array( 'max_width' => 300 ) );
+
+		$this->assertTrue( is_link( $link ) );
+		$this->assertSame( 300, getimagesize( $target )[0] );
+		$this->assertSame( array( $target ), glob( $this->dir . '-target/*' ) );
+		unlink( $target );
+		rmdir( $this->dir . '-target' );
+	}
+
+	/**
 	 * A fatal error skips finally blocks, so only a shutdown function can clean up.
 	 *
 	 * Not tested by running out of memory: PHP 7.4 in CI then exits without running
 	 * any shutdown function, so the temporary file can be left behind.
+	 *
+	 * @testWith ["compress"]
+	 *           ["save_image"]
 	 */
-	public function test_temporary_file_is_removed_after_a_fatal_error() {
+	public function test_temporary_file_is_removed_after_a_fatal_error( $method ) {
 		$file   = $this->fixture( 'canola.jpg' );
 		$before = md5_file( $file );
 		$script = $this->dir . '/fatal.php';
@@ -872,9 +1275,11 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 			function wp_get_image_mime() { return "image/jpeg"; }
 			function wp_getimagesize( $file ) { return getimagesize( $file ); }
 			function wp_is_writable( $file ) { return is_writable( $file ); }
+			function wp_is_stream() { return false; }
 			function wp_delete_file( $file ) { unlink( $file ); }
 			function add_filter() {}
 			class Dying_Editor {
+				public function get_size() { return array( "width" => 1, "height" => 1 ); }
 				public function save( $file ) {
 					file_put_contents( $file, "partial" );
 					echo file_exists( $file ) ? "written" : "";
@@ -882,7 +1287,7 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 				}
 			}
 			require $argv[1];
-			$method = new ReflectionMethod( "BNOG_Image_Processor", "compress" );
+			$method = new ReflectionMethod( "BNOG_Image_Processor", $argv[3] );
 			if ( PHP_VERSION_ID < 80100 ) { $method->setAccessible( true ); }
 			$method->invoke( new BNOG_Image_Processor(), new Dying_Editor(), $argv[2], "image/jpeg" );
 			echo "survived";'
@@ -893,7 +1298,7 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 				' ',
 				array_map(
 					'escapeshellarg',
-					array( PHP_BINARY, '-d', 'display_errors=1', '-d', 'log_errors=0', $script, dirname( __DIR__ ) . '/includes/class-image-processor.php', $file )
+					array( PHP_BINARY, '-d', 'display_errors=1', '-d', 'log_errors=0', $script, dirname( __DIR__ ) . '/includes/class-image-processor.php', $file, $method )
 				)
 			) . ' 2>&1',
 			$lines,

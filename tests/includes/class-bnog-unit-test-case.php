@@ -151,5 +151,6 @@ abstract class BNOG_Unit_Test_Case extends WP_UnitTestCase {
 	 */
 	protected function reset_plugin_caches() {
 		bunny_net_offload_gelform()->url_rewriter->clear_availability_cache();
+		bunny_net_offload_gelform()->url_rewriter->clear_failed_files_cache();
 	}
 }
