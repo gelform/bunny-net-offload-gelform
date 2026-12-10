@@ -54,6 +54,13 @@ class BNOG_Image_Processor {
     private $temp_file = null;
 
     /**
+     * Folders already checked for old temporary files, as keys.
+     *
+     * @var array
+     */
+    private $cleaned_folders = array();
+
+    /**
      * Check if a file is an image that we can process.
      *
      * @param string $file_path Path to the file.
@@ -137,6 +144,8 @@ class BNOG_Image_Processor {
             return $file_path;
         }
 
+        $this->delete_old_temp_files( $file_path );
+
         // Load the image editor.
         $editor = wp_get_image_editor( $file_path );
 
@@ -167,6 +176,15 @@ class BNOG_Image_Processor {
         if ( $needs_resize ) {
             $result = $editor->resize( $max_width, $max_height, false );
 
+            // WordPress refuses to resize by 1px or less: treat the image as within the limits.
+            if ( is_wp_error( $result ) && 'error_getting_dimensions' === $result->get_error_code() ) {
+                list( $width, $height ) = wp_constrain_dimensions( $original_size['width'], $original_size['height'], $max_width, $max_height );
+
+                $needs_resize = ! wp_fuzzy_number_match( $width, $original_size['width'] ) || ! wp_fuzzy_number_match( $height, $original_size['height'] );
+            }
+        }
+
+        if ( $needs_resize ) {
             if ( ! is_wp_error( $result ) && $rotate_to > 1 ) {
                 $result = $editor->maybe_exif_rotate();
             }
@@ -523,6 +541,77 @@ class BNOG_Image_Processor {
         }
 
         $this->temp_file = '';
+    }
+
+    /**
+     * Delete temporary files that were left beside an image because PHP was killed.
+     *
+     * The folder holds the site's media, so anything in doubt stays.
+     *
+     * @param string $file_path Path to the image about to be processed.
+     */
+    private function delete_old_temp_files( $file_path ) {
+        global $wpdb;
+
+        $dir = dirname( $file_path );
+
+        // Listing a remote folder can be slow.
+        if ( isset( $this->cleaned_folders[ $dir ] ) || wp_is_stream( $dir ) ) {
+            return;
+        }
+
+        $this->cleaned_folders[ $dir ] = true;
+
+        $handle = @opendir( $dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+
+        if ( ! $handle ) {
+            return;
+        }
+
+        $files  = array();
+        $before = time() - DAY_IN_SECONDS;
+
+        while ( false !== ( $name = readdir( $handle ) ) ) {
+            // uniqid() is the time in hexadecimal: 8 digits for the seconds, 5 for the microseconds.
+            if ( ! preg_match( '/^bnog_([0-9a-f]{8})[0-9a-f]{5}\.(?:jpg|jpeg|jpe|png|gif|webp|avif)$/D', $name, $match ) || hexdec( $match[1] ) > $before ) {
+                continue;
+            }
+
+            $file = $dir . '/' . $name;
+
+            // The image itself may be a new upload with such a name, which has no attachment yet.
+            if ( wp_basename( $file_path ) !== $name && ! is_link( $file ) && is_file( $file ) && filemtime( $file ) < $before ) {
+                $files[ substr( $name, 0, 18 ) ][] = $file;
+            }
+        }
+
+        closedir( $handle );
+
+        if ( ! $files ) {
+            return;
+        }
+
+        // Someone may have added such a file to the Media Library. Not get_col(), which can't tell if the query failed.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $result = $wpdb->query(
+            $wpdb->prepare(
+                "SELECT meta_value FROM {$wpdb->postmeta} WHERE meta_key IN ( '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ) AND meta_value LIKE %s",
+                '%' . $wpdb->esc_like( 'bnog_' ) . '%'
+            )
+        );
+
+        if ( false === $result ) {
+            return;
+        }
+
+        $used = implode( "\n", wp_list_pluck( $wpdb->last_result, 'meta_value' ) );
+
+        foreach ( $files as $stem => $paths ) {
+            // Without the extension, to also keep the original of a resized or converted image.
+            if ( false === stripos( $used, $stem ) ) {
+                array_map( 'wp_delete_file', $paths );
+            }
+        }
     }
 
     /**

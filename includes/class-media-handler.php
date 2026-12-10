@@ -194,7 +194,7 @@ class BNOG_Media_Handler {
                 $old_basename   = basename( $old_file );
                 $new_basename   = basename( $processed );
                 $upload['url']  = str_replace( $old_basename, $new_basename, $upload['url'] );
-                $upload['type'] = 'image/jpeg';
+                $upload['type'] = wp_check_filetype( $processed, wp_get_mime_types() )['type'];
             }
         }
 
@@ -1764,7 +1764,8 @@ class BNOG_Media_Handler {
                     wp_update_post(
                         array(
                             'ID'             => $attachment_id,
-                            'post_mime_type' => 'image/jpeg',
+                            // Not always JPEG: the site may map formats (image_editor_output_format).
+                            'post_mime_type' => wp_check_filetype( $processed, wp_get_mime_types() )['type'],
                         )
                     );
 
@@ -1836,7 +1837,7 @@ class BNOG_Media_Handler {
                     // Update thumbnail dimensions and path in metadata if processed.
                     if ( ! is_wp_error( $processed ) ) {
                         $thumb_converted = $processed !== $thumb_file;
-                        $new_size_data   = $thumb_converted ? array( 'file' => basename( $processed ), 'mime-type' => 'image/jpeg' ) : array();
+                        $new_size_data   = $thumb_converted ? array( 'file' => basename( $processed ), 'mime-type' => wp_check_filetype( $processed, wp_get_mime_types() )['type'] ) : array();
 
                         $thumb_size = wp_getimagesize( $processed );
                         if ( $thumb_size ) {
@@ -2140,7 +2141,7 @@ class BNOG_Media_Handler {
         $old_basename = wp_basename( $old_relative );
         $new_size     = array(
             'file'      => wp_basename( $new_file ),
-            'mime-type' => 'image/jpeg',
+            'mime-type' => wp_check_filetype( $new_file, wp_get_mime_types() )['type'],
         );
 
         // The conversion may also have resized the image.
@@ -2158,7 +2159,7 @@ class BNOG_Media_Handler {
             if ( $row->meta_value === $old_relative ) {
                 update_attached_file( $shared_id, $new_file );
                 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-                $wpdb->update( $wpdb->posts, array( 'post_mime_type' => 'image/jpeg' ), array( 'ID' => $shared_id ), '%s', '%d' );
+                $wpdb->update( $wpdb->posts, array( 'post_mime_type' => $new_size['mime-type'] ), array( 'ID' => $shared_id ), '%s', '%d' );
                 clean_post_cache( $shared_id );
             }
 
