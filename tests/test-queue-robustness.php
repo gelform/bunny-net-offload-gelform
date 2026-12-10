@@ -678,7 +678,7 @@ class BNOG_Test_Queue_Robustness extends BNOG_Unit_Test_Case {
 		}
 		remove_action( 'edit_attachment', $kill );
 
-		$this->assertFileDoesNotExist( $this->dir . '/robust.png' );
+		$this->assertFileExists( $this->dir . '/robust.png' ); // References still need it.
 		$this->assertSame( '2026/12/robust.jpg', get_post_meta( $id, '_wp_attached_file', true ) );
 		$this->assertSame( '2026/12/robust.jpg', wp_get_attachment_metadata( $id )['file'] );
 	}

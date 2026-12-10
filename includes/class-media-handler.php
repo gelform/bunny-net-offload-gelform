@@ -81,6 +81,15 @@ class BNOG_Media_Handler {
     const FAILED_FILE_META = '_bnog_failed_file';
 
     /**
+     * Post meta, one row per file: a PNG converted to JPEG whose references are still being
+     * updated. Names of the 'old' and 'new' file, and the 'hash' of the old one. The PNG is
+     * deleted last, so nothing breaks if PHP is killed before that.
+     *
+     * @var string
+     */
+    const CONVERTED_PNG_META = '_bnog_converted_png';
+
+    /**
      * Error code added to a failed sync that did upload some files.
      *
      * @var string
@@ -765,6 +774,8 @@ class BNOG_Media_Handler {
         if ( ! is_wp_error( $cdn_url ) ) {
             $this->set_failed_files( $attachment_id, $failed_files );
         }
+
+        $upload_error = $upload_error ? $upload_error : $this->finish_conversions( $attachment_id );
 
         // Purge even if some uploads failed: the others were still overwritten.
         if ( $purge && $uploaded_files ) {
@@ -1737,9 +1748,20 @@ class BNOG_Media_Handler {
             delete_post_meta( $attachment_id, '_bnog_synced' );
         }
 
+        $process_options = array(
+            'on_png_converted' => function ( $png, $new_file ) use ( $attachment_id ) {
+                $record = array(
+                    'old'  => wp_basename( $png ),
+                    'new'  => wp_basename( $new_file ),
+                    'hash' => md5_file( $png ),
+                );
+                add_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
+            },
+        );
+
         // Process image if resize option is enabled.
         if ( $resize_before_sync && bunny_net_offload_gelform()->image_processor->is_processable_image( $main_file ) ) {
-            $processed = bunny_net_offload_gelform()->image_processor->process( $main_file );
+            $processed = bunny_net_offload_gelform()->image_processor->process( $main_file, $process_options );
 
             if ( is_wp_error( $processed ) ) {
                 bunny_net_offload_gelform()->log( 'Image processing failed during sync: ' . $processed->get_error_message(), 'warning' );
@@ -1769,7 +1791,7 @@ class BNOG_Media_Handler {
                     );
 
                     // Update references in post content across the database.
-                    $this->update_content_references( $main_file, $processed, $attachment_id );
+                    $this->replace_file( $main_file, $processed, $attachment_id );
 
                     $main_file = $processed;
                 }
@@ -1790,6 +1812,12 @@ class BNOG_Media_Handler {
 
         update_post_meta( $attachment_id, '_bnog_cdn_url', $cdn_url );
         $this->remove_early_upload( $attachment_id, $main_file );
+
+        // Attachments sharing a size are found by their main file, so that comes first. If it
+        // can't be finished now, upload the sizes as they are.
+        if ( $this->finish_conversions( $attachment_id, true ) ) {
+            $resize_before_sync = false;
+        }
 
         // Sync thumbnails.
         $metadata         = wp_get_attachment_metadata( $attachment_id );
@@ -1831,7 +1859,7 @@ class BNOG_Media_Handler {
 
                 // Process thumbnail if resize option is enabled.
                 if ( $resize_before_sync && bunny_net_offload_gelform()->image_processor->is_processable_image( $thumb_file ) ) {
-                    $processed = bunny_net_offload_gelform()->image_processor->process( $thumb_file );
+                    $processed = bunny_net_offload_gelform()->image_processor->process( $thumb_file, $process_options );
 
                     // Update thumbnail dimensions and path in metadata if processed.
                     if ( ! is_wp_error( $processed ) ) {
@@ -1856,9 +1884,9 @@ class BNOG_Media_Handler {
 
                         // If path changed (PNG to JPEG), update references and tracking.
                         if ( $thumb_converted ) {
-                            // The PNG is gone: save that now, in case PHP is killed during this loop.
+                            // Save this before the PNG is deleted, in case PHP is killed during this loop.
                             wp_update_attachment_metadata( $attachment_id, $metadata );
-                            $this->update_content_references( $thumb_file, $processed, $attachment_id );
+                            $this->replace_file( $thumb_file, $processed, $attachment_id );
 
                             $thumb_files   = array_diff( $thumb_files, array( $thumb_file ) );
                             $thumb_files[] = $processed;
@@ -1906,6 +1934,8 @@ class BNOG_Media_Handler {
         }
 
         $this->set_failed_files( $attachment_id, $failed_files );
+
+        $upload_error = $upload_error ? $upload_error : $this->finish_conversions( $attachment_id );
 
         // After PNG-to-JPEG conversion, attachments sharing the file still have the old URLs.
         foreach ( $this->get_attachments_sharing_file( $attachment_id ) as $shared_id ) {
@@ -2008,6 +2038,103 @@ class BNOG_Media_Handler {
     }
 
     /**
+     * Update the references to a file that got a new name, then delete it if it is a converted PNG.
+     *
+     * If the search for references fails, the record stays for finish_conversions().
+     *
+     * @param string $old_file      Old file path.
+     * @param string $new_file      New file path, in the same directory.
+     * @param int    $attachment_id Attachment the file belongs to, which already has the new name.
+     * @return bool Whether this is finished.
+     */
+    private function replace_file( $old_file, $new_file, $attachment_id ) {
+        $updated = $this->update_content_references( $old_file, $new_file, $attachment_id );
+
+        if ( null === $updated ) {
+            return false;
+        }
+
+        foreach ( get_post_meta( $attachment_id, self::CONVERTED_PNG_META ) as $record ) {
+            if ( wp_basename( $old_file ) !== $record['old'] || wp_basename( $new_file ) !== $record['new'] ) {
+                continue;
+            }
+
+            // Remove the record first. The other way round, a new upload could get the name of the
+            // deleted PNG and be taken for it.
+            if ( ! delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) ) ) {
+                return false;
+            }
+
+            // A reference that couldn't be changed still needs the PNG.
+            if ( $updated ) {
+                wp_delete_file( $old_file );
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Finish PNG-to-JPEG conversions that were interrupted while updating references.
+     *
+     * Runs after the upload: if this is what kills PHP, the new file is at least on the CDN.
+     *
+     * @param int  $attachment_id Attachment ID.
+     * @param bool $main_only     Optional. Only finish the conversion of the main file.
+     * @return WP_Error|null Error if there is still work left, so the attachment must not count as synced.
+     */
+    private function finish_conversions( $attachment_id, $main_only = false ) {
+        $error = null;
+
+        foreach ( get_post_meta( $attachment_id, self::CONVERTED_PNG_META ) as $record ) {
+            $main_file = get_attached_file( $attachment_id );
+            $old_file  = dirname( $main_file ) . '/' . $record['old'];
+            $new_file  = dirname( $main_file ) . '/' . $record['new'];
+
+            if ( $main_only && $main_file !== $new_file ) {
+                continue;
+            }
+
+            $metadata = wp_get_attachment_metadata( $attachment_id, true );
+            $in_use   = array_merge(
+                array( wp_basename( $main_file ) ),
+                $this->get_filenames_in_metadata( $metadata ),
+                $this->get_filenames_in_metadata( get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true ) )
+            );
+
+            // Nothing to finish if PHP was killed before the attachment got the new name, or if
+            // either file is gone or was replaced since. Whatever is there now stays. The new file
+            // may be only on the CDN, after syncing an attachment that shares it.
+            if ( in_array( $record['old'], $in_use, true )
+                || ! ( file_exists( $new_file ) || in_array( $record['new'], $in_use, true ) )
+                || ! is_readable( $old_file ) || md5_file( $old_file ) !== $record['hash']
+            ) {
+                delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
+                continue;
+            }
+
+            // PHP may have been killed between the updates of the attachment itself.
+            if ( $main_file === $new_file ) {
+                if ( ! empty( $metadata['file'] ) && wp_basename( $metadata['file'] ) === $record['old'] ) {
+                    $metadata['file'] = _wp_relative_upload_path( $new_file );
+                    wp_update_attachment_metadata( $attachment_id, $metadata );
+                }
+                if ( 'image/png' === get_post_mime_type( $attachment_id ) ) {
+                    $file_type = wp_check_filetype( $new_file, wp_get_mime_types() );
+                    wp_update_post( array( 'ID' => $attachment_id, 'post_mime_type' => $file_type['type'] ) );
+                }
+                $this->update_attachment_dimensions( $attachment_id, $new_file );
+            }
+
+            if ( ! $this->replace_file( $old_file, $new_file, $attachment_id ) ) {
+                $error = new WP_Error( 'references_not_updated', 'Could not update the references to a converted image.' );
+            }
+        }
+
+        return $error;
+    }
+
+    /**
      * Update references to a file when it is renamed (e.g. PNG to JPEG): in post content,
      * in post meta, and in the records of other attachments that share the file.
      *
@@ -2016,10 +2143,11 @@ class BNOG_Media_Handler {
      * @param string $old_file      Old file path, inside the uploads directory.
      * @param string $new_file      New file path, in the same directory.
      * @param int    $attachment_id Attachment the file belongs to. The caller updates its records.
+     * @return bool|null Whether all references were updated, or null if searching for them failed.
      */
     private function update_content_references( $old_file, $new_file, $attachment_id ) {
         if ( $old_file === $new_file ) {
-            return;
+            return true;
         }
 
         $upload_dir = wp_get_upload_dir();
@@ -2027,7 +2155,7 @@ class BNOG_Media_Handler {
         $old_file   = wp_normalize_path( $old_file );
 
         if ( 0 !== strpos( $old_file, $base_dir ) ) {
-            return;
+            return true;
         }
 
         global $wpdb;
@@ -2038,7 +2166,9 @@ class BNOG_Media_Handler {
         $new_relative = substr( $old_relative, 0, -strlen( $old_basename ) ) . $new_basename;
         $replacements = $this->get_reference_replacements( $old_relative, $new_basename );
 
-        $this->update_shared_attachments( $attachment_id, $old_relative, $new_file );
+        if ( ! $this->update_shared_attachments( $attachment_id, $old_relative, $new_file ) ) {
+            return null;
+        }
 
         // The LIKEs only narrow down the candidates; the patterns decide. Hyphens
         // become wildcards because they may be stored escaped.
@@ -2059,10 +2189,20 @@ class BNOG_Media_Handler {
             )
         );
         $updated  = 0;
+        $complete = true;
+
+        // get_col() returns an empty array if the query failed.
+        if ( $wpdb->last_error ) {
+            return null;
+        }
 
         foreach ( $post_ids as $post_id ) {
-            if ( $this->update_post_content_references( $post_id, $replacements ) ) {
+            $result = $this->update_post_content_references( $post_id, $replacements );
+
+            if ( $result ) {
                 ++$updated;
+            } elseif ( null === $result ) {
+                $complete = false;
             }
         }
 
@@ -2076,6 +2216,10 @@ class BNOG_Media_Handler {
                 array_merge( $likes, array( '_bnog_%' ) )
             )
         );
+
+        if ( $wpdb->last_error ) {
+            return null;
+        }
 
         foreach ( $meta_ids as $meta_id ) {
             // Read each value (unserialized) right before writing it. The metadata API
@@ -2102,24 +2246,29 @@ class BNOG_Media_Handler {
             // Goes through the metadata API: serializes, clears the meta cache,
             // and fires updated_post_meta. Unlike update_post_meta(), it does
             // not unslash, so the value is passed as-is.
-            update_metadata_by_mid( 'post', (int) $meta_id, $updated_string );
+            if ( ! update_metadata_by_mid( 'post', (int) $meta_id, $updated_string ) ) {
+                $complete = false;
+            }
         }
 
         if ( $updated && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
             error_log( sprintf( '[Bunny.net Offload] Updated %d post(s) referencing %s -> %s', $updated, $old_relative, $new_relative ) );
         }
+
+        return $complete;
     }
 
     /**
      * Update the records of other attachments that share a renamed file.
      *
      * Media translation plugins create one attachment per language, all pointing at
-     * the same main file and sizes. The old file is gone, so they must follow.
+     * the same main file and sizes. The old file will be deleted, so they must follow.
      *
      * @param int    $attachment_id Attachment being converted. Its own records are left to the caller.
      * @param string $old_relative  Old path of the main file or a size, relative to uploads.
      * @param string $new_file      New file path.
+     * @return bool False if searching for them failed.
      */
     private function update_shared_attachments( $attachment_id, $old_relative, $new_file ) {
         global $wpdb;
@@ -2136,6 +2285,10 @@ class BNOG_Media_Handler {
                 $main_files
             )
         );
+
+        if ( $wpdb->last_error ) {
+            return false;
+        }
 
         $old_basename = wp_basename( $old_relative );
         $new_size     = array(
@@ -2156,10 +2309,11 @@ class BNOG_Media_Handler {
             }
 
             if ( $row->meta_value === $old_relative ) {
-                update_attached_file( $shared_id, $new_file );
                 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
                 $wpdb->update( $wpdb->posts, array( 'post_mime_type' => 'image/jpeg' ), array( 'ID' => $shared_id ), '%s', '%d' );
                 clean_post_cache( $shared_id );
+                // Last: if PHP is killed before this, the next attempt finds the attachment by its old path.
+                update_attached_file( $shared_id, $new_file );
             }
 
             $metadata = wp_get_attachment_metadata( $shared_id, true );
@@ -2183,6 +2337,8 @@ class BNOG_Media_Handler {
                 wp_update_attachment_metadata( $shared_id, $new_metadata );
             }
         }
+
+        return true;
     }
 
     /**
@@ -2194,7 +2350,7 @@ class BNOG_Media_Handler {
      *
      * @param int     $post_id      Post ID.
      * @param array[] $replacements Replacements from get_reference_replacements().
-     * @return bool Whether the content was changed.
+     * @return bool|null Whether the content was changed, or null if that failed.
      */
     private function update_post_content_references( $post_id, $replacements ) {
         global $wpdb;
@@ -2239,7 +2395,7 @@ class BNOG_Media_Handler {
 
         bunny_net_offload_gelform()->log( sprintf( 'Could not update image references in post %d after converting a file.', $post_id ), 'error' );
 
-        return false;
+        return null;
     }
 
     /**
