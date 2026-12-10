@@ -608,8 +608,18 @@ class BNOG_Image_Processor {
 
         foreach ( $files as $stem => $paths ) {
             // Without the extension, to also keep the original of a resized or converted image.
-            if ( false === stripos( $used, $stem ) ) {
-                array_map( 'wp_delete_file', $paths );
+            if ( false !== stripos( $used, $stem ) ) {
+                continue;
+            }
+
+            foreach ( $paths as $file ) {
+                wp_delete_file( $file );
+                clearstatcache( true, $file );
+
+                // A filter can prevent the deletion.
+                if ( ! file_exists( $file ) ) {
+                    bunny_net_offload_gelform()->log( sprintf( 'Deleted old temporary file: %s', $file ), 'info' );
+                }
             }
         }
     }

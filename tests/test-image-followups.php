@@ -186,6 +186,35 @@ class BNOG_Test_Image_Followups extends BNOG_Unit_Test_Case {
 		$this->assertSame( array( $photo ), glob( $this->dir . '/*' ) );
 	}
 
+	/**
+	 * Only files that are really gone are logged.
+	 */
+	public function test_deleted_temporary_files_are_logged() {
+		$old     = 2 * DAY_IN_SECONDS;
+		$deleted = $this->leftover( $old, $old );
+		$vetoed  = $this->leftover( $old, $old );
+		add_filter(
+			'wp_delete_file',
+			function ( $file ) use ( $vetoed ) {
+				return $file === $vetoed ? '' : $file;
+			}
+		);
+		$photo    = $this->photo( 'photo.jpg' );
+		$log      = $this->dir . '/test.log';
+		$previous = ini_set( 'error_log', $log );
+
+		try {
+			$this->process( $photo, $this->limit( 300 ) );
+		} finally {
+			ini_set( 'error_log', (string) $previous );
+		}
+
+		$this->assertFileDoesNotExist( $deleted );
+		$this->assertFileExists( $vetoed );
+		$this->assertStringContainsString( "Deleted old temporary file: $deleted", file_get_contents( $log ) );
+		$this->assertStringNotContainsString( $vetoed, file_get_contents( $log ) );
+	}
+
 	public function test_anything_else_is_kept() {
 		$old  = 2 * DAY_IN_SECONDS;
 		$keep = array(
@@ -236,6 +265,10 @@ class BNOG_Test_Image_Followups extends BNOG_Unit_Test_Case {
 		$backup   = $this->leftover( $old, $old );
 		$unused   = $this->leftover( $old, $old );
 
+		// The attachment has the same name with another extension.
+		$converted = $this->leftover( $old, $old );
+		self::factory()->attachment->create_object( substr( $converted, 0, -3 ) . 'webp', 0, array( 'post_mime_type' => 'image/webp' ) );
+
 		self::factory()->attachment->create_object( $attached, 0, array( 'post_mime_type' => 'image/jpeg' ) );
 		$id = self::factory()->attachment->create_object( $this->photo( 'other.jpg' ), 0, array( 'post_mime_type' => 'image/jpeg' ) );
 		wp_update_attachment_metadata( $id, array( 'original_image' => basename( $original ), 'sizes' => array( 'large' => array( 'file' => basename( $size ) ) ) ) );
@@ -256,7 +289,7 @@ class BNOG_Test_Image_Followups extends BNOG_Unit_Test_Case {
 
 		$this->process( $photo, $this->limit( 300 ) );
 		$this->assertFileDoesNotExist( $unused );
-		foreach ( array( $attached, $original, $size, $backup ) as $file ) {
+		foreach ( array( $attached, $original, $size, $backup, $converted ) as $file ) {
 			$this->assertFileExists( $file );
 		}
 	}
@@ -291,15 +324,15 @@ class BNOG_Test_Image_Followups extends BNOG_Unit_Test_Case {
 
 		$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $ids[0], true ) );
 
-		$this->assertSame( $this->dir . "/photo.$to", get_attached_file( $ids[0] ) );
-		$this->assertSame( $new_type, get_post_mime_type( $ids[0] ) );
-		$this->assertSame( $new_type, wp_get_attachment_metadata( $ids[0] )['sizes']['medium']['mime-type'] );
+		$file = wp_get_attachment_metadata( $ids[0] )['sizes']['medium']['file'];
+		$this->assertSame( $to, pathinfo( $file, PATHINFO_EXTENSION ) );
 
-		// Whichever files the translation has, their types must be right.
 		foreach ( $ids as $id ) {
 			$medium = wp_get_attachment_metadata( $id )['sizes']['medium'];
-			$this->assertSame( wp_check_filetype( get_attached_file( $id ) )['type'], get_post_mime_type( $id ) );
-			$this->assertSame( wp_check_filetype( $medium['file'] )['type'], $medium['mime-type'] );
+			$this->assertSame( $this->dir . "/photo.$to", get_attached_file( $id ) );
+			$this->assertSame( $new_type, get_post_mime_type( $id ) );
+			$this->assertSame( $file, $medium['file'] );
+			$this->assertSame( $new_type, $medium['mime-type'] );
 		}
 		$this->assertSame( 'jpg' === $from, file_exists( $main ) );
 	}
