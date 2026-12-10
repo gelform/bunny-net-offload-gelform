@@ -73,6 +73,21 @@ class BNOG_Media_Handler {
     const EARLY_UPLOAD_META = '_bnog_early_upload';
 
     /**
+     * Post meta, one row per file: path in the uploads folder of a size that failed to
+     * upload. Visitors get the local copy until a sync succeeds, see BNOG_URL_Rewriter.
+     *
+     * @var string
+     */
+    const FAILED_FILE_META = '_bnog_failed_file';
+
+    /**
+     * Error code added to a failed sync that did upload some files.
+     *
+     * @var string
+     */
+    const PARTLY_UPLOADED = 'bnog_partly_uploaded';
+
+    /**
      * Metadata keys naming the video an animated GIF was converted to in the browser, and
      * its poster image (WP 7.1+). Their URLs are built from the folder of the GIF's URL.
      *
@@ -632,8 +647,8 @@ class BNOG_Media_Handler {
 
         $result = $this->upload_attachment_files( $attachment_id, $metadata, 'update' !== $context && ! empty( $cdn_meta ) );
 
-        // The browser is done and kept the main file.
-        if ( true === $result && wp_basename( $main_file ) === get_post_meta( $attachment_id, self::EARLY_UPLOAD_META, true ) ) {
+        // The browser is done and kept the main file. A failed size doesn't change that.
+        if ( 'skipped' !== $result && wp_basename( $main_file ) === get_post_meta( $attachment_id, self::EARLY_UPLOAD_META, true ) ) {
             delete_post_meta( $attachment_id, self::EARLY_UPLOAD_META );
         }
 
@@ -693,6 +708,7 @@ class BNOG_Media_Handler {
         $metadata         = $this->add_companions_to_sizes( $metadata );
         $cdn_urls         = array(); // Filename => CDN URL or WP_Error.
         $uploaded_files   = array();
+        $failed_files     = array();
         $upload_error     = null;
 
         if ( ! $has_main_file && ! $cdn_url ) {
@@ -738,9 +754,16 @@ class BNOG_Media_Handler {
             if ( ! is_wp_error( $thumb_cdn_url ) ) {
                 update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
                 $uploaded_files[] = $thumb_file;
-            } elseif ( ! $upload_error ) {
-                $upload_error = $thumb_cdn_url;
+            } else {
+                $failed_files[] = $thumb_file;
+                $upload_error   = $upload_error ? $upload_error : $thumb_cdn_url;
             }
+        }
+
+        // Not if the main file failed too: in an outage, regenerating all thumbnails would
+        // record every size of the library.
+        if ( ! is_wp_error( $cdn_url ) ) {
+            $this->set_failed_files( $attachment_id, $failed_files );
         }
 
         // Purge even if some uploads failed: the others were still overwritten.
@@ -748,11 +771,13 @@ class BNOG_Media_Handler {
             $this->purge_attachment_cache( $main_file, $metadata );
         }
 
-        // The main file is not on the CDN, or local files are going to be deleted but
-        // not all of them are on the CDN: keep them all and leave the attachment
+        // Not all files are on the CDN: keep the local ones and leave the attachment
         // unsynced, so the next sync uploads it again.
-        if ( is_wp_error( $cdn_url ) || ( $upload_error && ! $keep_local_files ) ) {
+        if ( $upload_error ) {
             delete_post_meta( $attachment_id, '_bnog_synced' );
+            if ( $uploaded_files ) {
+                $upload_error->add( self::PARTLY_UPLOADED, 'Other files were uploaded.' );
+            }
             return $upload_error;
         }
 
@@ -802,6 +827,22 @@ class BNOG_Media_Handler {
         update_post_meta( $attachment_id, '_bnog_synced', true );
         delete_post_meta( $attachment_id, '_bnog_sync_skipped' );
         delete_post_meta( $attachment_id, self::WAIT_META );
+    }
+
+    /**
+     * Record which sizes of an attachment failed to upload, replacing the previous record.
+     *
+     * @param int      $attachment_id Attachment ID.
+     * @param string[] $files         Paths of the local files.
+     */
+    private function set_failed_files( $attachment_id, $files ) {
+        delete_post_meta( $attachment_id, self::FAILED_FILE_META );
+
+        foreach ( array_unique( $files ) as $file ) {
+            add_post_meta( $attachment_id, self::FAILED_FILE_META, wp_slash( _wp_relative_upload_path( $file ) ) );
+        }
+
+        bunny_net_offload_gelform()->url_rewriter->clear_failed_files_cache();
     }
 
     /**
@@ -1311,6 +1352,11 @@ class BNOG_Media_Handler {
                 $current = isset( $status['in_flight'] ) ? $status['in_flight'] : null;
 
                 if ( is_wp_error( $result ) ) {
+                    // Bunny works, so this doesn't continue a series of errors.
+                    if ( in_array( self::PARTLY_UPLOADED, $result->get_error_codes(), true ) ) {
+                        $status['errors'] = 0;
+                    }
+
                     if ( $current !== $in_flight || ! $this->record_failure( $status, $attachment_id ) ) {
                         return;
                     }
@@ -1610,6 +1656,13 @@ class BNOG_Media_Handler {
             return 'skipped';
         }
 
+        // An attachment sharing the files may have newer versions that failed to upload.
+        foreach ( $this->get_attachments_sharing_file( $attachment_id ) as $shared_id ) {
+            if ( ! $this->is_still_synced( $shared_id ) && get_post_meta( $shared_id, '_bnog_cdn_url', true ) ) {
+                return 'skipped';
+            }
+        }
+
         // Delete main file.
         wp_delete_file( $main_file );
 
@@ -1673,7 +1726,6 @@ class BNOG_Media_Handler {
         $was_synced   = (bool) get_post_meta( $attachment_id, '_bnog_synced', true );
         $had_cdn_url  = (bool) get_post_meta( $attachment_id, '_bnog_cdn_url', true );
         $was_uploaded = $was_synced || $had_cdn_url;
-        $is_retry     = $had_cdn_url && ! $was_synced;
 
         // Get config for keep_local_files option.
         $config           = bunny_net_offload_gelform()->get_config();
@@ -1744,6 +1796,7 @@ class BNOG_Media_Handler {
         $metadata_updated = false;
         $thumb_files      = array();
         $synced_files     = array(); // Original size filename => CDN URL or WP_Error.
+        $failed_files     = array();
         $upload_error     = null;
 
         if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
@@ -1819,10 +1872,9 @@ class BNOG_Media_Handler {
 
                 if ( ! is_wp_error( $thumb_cdn_url ) ) {
                     update_post_meta( $attachment_id, '_bnog_cdn_url_' . $size_name, $thumb_cdn_url );
-                } elseif ( ! $keep_local_files || $thumb_converted || $is_retry ) {
-                    // With local files kept, an old copy usually remains on the CDN. Not so
-                    // for a file converted just now, or in the failed sync being retried.
-                    $upload_error = $thumb_cdn_url;
+                } else {
+                    $failed_files[] = $thumb_file;
+                    $upload_error   = $thumb_cdn_url;
                 }
 
                 $synced_files[ $size_data['file'] ] = $thumb_cdn_url;
@@ -1847,10 +1899,13 @@ class BNOG_Media_Handler {
             if ( ! is_wp_error( $companion_url ) ) {
                 update_post_meta( $attachment_id, '_bnog_cdn_url_' . $key, $companion_url );
                 $thumb_files[] = $companion_file;
-            } elseif ( ! $keep_local_files ) {
-                $upload_error = $companion_url;
+            } else {
+                $failed_files[] = $companion_file;
+                $upload_error   = $companion_url;
             }
         }
+
+        $this->set_failed_files( $attachment_id, $failed_files );
 
         // After PNG-to-JPEG conversion, attachments sharing the file still have the old URLs.
         foreach ( $this->get_attachments_sharing_file( $attachment_id ) as $shared_id ) {
@@ -1868,6 +1923,7 @@ class BNOG_Media_Handler {
         // next sync would stop at "file_not_found" and strand whatever failed here.
         if ( $upload_error ) {
             delete_post_meta( $attachment_id, '_bnog_synced' );
+            $upload_error->add( self::PARTLY_UPLOADED, 'The main file was uploaded.' );
             return $upload_error;
         }
 
