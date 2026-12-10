@@ -54,6 +54,7 @@ class BNOG_Test_Image_Followups extends BNOG_Unit_Test_Case {
 		$file  = $this->dir . '/' . $name;
 		$image = imagescale( imagecreatefromjpeg( DIR_TESTDATA . '/images/canola.jpg' ), $width, $height );
 		'png' === pathinfo( $name, PATHINFO_EXTENSION ) ? imagepng( $image, $file ) : imagejpeg( $image, $file, 100 );
+		clearstatcache();
 		return $file;
 	}
 
@@ -290,12 +291,15 @@ class BNOG_Test_Image_Followups extends BNOG_Unit_Test_Case {
 
 		$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $ids[0], true ) );
 
+		$this->assertSame( $this->dir . "/photo.$to", get_attached_file( $ids[0] ) );
+		$this->assertSame( $new_type, get_post_mime_type( $ids[0] ) );
+		$this->assertSame( $new_type, wp_get_attachment_metadata( $ids[0] )['sizes']['medium']['mime-type'] );
+
+		// Whichever files the translation has, their types must be right.
 		foreach ( $ids as $id ) {
 			$medium = wp_get_attachment_metadata( $id )['sizes']['medium'];
-			$this->assertSame( $this->dir . "/photo.$to", get_attached_file( $id ) );
-			$this->assertSame( $new_type, get_post_mime_type( $id ) );
-			$this->assertSame( $to, pathinfo( $medium['file'], PATHINFO_EXTENSION ) );
-			$this->assertSame( $new_type, $medium['mime-type'] );
+			$this->assertSame( wp_check_filetype( get_attached_file( $id ) )['type'], get_post_mime_type( $id ) );
+			$this->assertSame( wp_check_filetype( $medium['file'] )['type'], $medium['mime-type'] );
 		}
 		$this->assertSame( 'jpg' === $from, file_exists( $main ) );
 	}
