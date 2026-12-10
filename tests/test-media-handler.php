@@ -26,8 +26,9 @@ class BNOG_Test_Media_Handler extends BNOG_Unit_Test_Case {
 	 * @param string $new_name New filename.
 	 */
 	private function update_content_references( $old_name, $new_name ) {
-		$dir = wp_get_upload_dir()['basedir'] . '/';
-		$this->invoke_private( $this->handler, 'update_content_references', $dir . $old_name, $dir . $new_name );
+		$rename_id = add_post_meta( self::factory()->post->create(), BNOG_Media_Handler::RENAME_META, array( 'attempts' => 1 ) );
+		$this->invoke_private( $this->handler, 'update_content_references', $old_name, $new_name, $rename_id, false );
+		$this->assertFalse( get_metadata_by_mid( 'post', $rename_id ) );
 	}
 
 	/**

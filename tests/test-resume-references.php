@@ -6,7 +6,7 @@
  * JPEG name, so the remaining references pointed at the deleted PNG for good.
  *
  * A thrown Error stands in for PHP being killed (memory or time limit). Every test also
- * checks that no reference is ever changed to a file that wasn't uploaded.
+ * checks that visitors can load every reference, when it is written and after each run.
  *
  * @package BunnyNetOffloadGelform
  */
@@ -30,11 +30,11 @@ class BNOG_Test_Resume_References extends BNOG_Unit_Test_Case {
 	private $uploaded = array();
 
 	/**
-	 * References written before their file was uploaded.
+	 * URLs that visitors got for a reference although the file isn't there.
 	 *
 	 * @var string[]
 	 */
-	private $dead_references = array();
+	private $dead_urls = array();
 
 	public function set_up() {
 		parent::set_up();
@@ -47,17 +47,38 @@ class BNOG_Test_Resume_References extends BNOG_Unit_Test_Case {
 			'query',
 			function ( $query ) {
 				if ( preg_match( '/^UPDATE \S+(posts|postmeta)\S* SET (post_content|.meta_key. = .image.)/', $query ) ) {
-					preg_match_all( '/resume[\w-]*\.jpg/', $query, $matches );
-					$this->dead_references = array_merge( $this->dead_references, array_diff( $matches[0], array_keys( $this->uploaded ) ) );
+					$this->check_references( $query );
 				}
 				return $query;
 			}
 		);
 	}
 
+	/**
+	 * Render the references in a text like a visitor's request, and note those that don't load.
+	 *
+	 * @param string $text Text.
+	 */
+	private function check_references( $text ) {
+		set_transient( 'bnog_cdn_available', 1 );
+		$rewriter = clone bunny_net_offload_gelform()->url_rewriter;
+		$rewriter->clear_failed_files_cache();
+
+		preg_match_all( '#' . self::URL . 'resume[\w-]*\.\w+#', $text, $matches );
+		foreach ( array_unique( $matches[0] ) as $url ) {
+			$rendered = $rewriter->filter_content( $url );
+			$loads    = 0 === strpos( $rendered, self::URL )
+				? file_exists( $this->dir . '/' . basename( $rendered ) )
+				: isset( $this->uploaded[ basename( $rendered ) ] );
+			if ( ! $loads ) {
+				$this->dead_urls[] = $rendered;
+			}
+		}
+	}
+
 	public function assert_post_conditions() {
 		parent::assert_post_conditions();
-		$this->assertSame( array(), $this->dead_references );
+		$this->assertSame( array(), $this->dead_urls );
 	}
 
 	public function intercept_http( $preempt, $args, $url ) {
@@ -74,12 +95,17 @@ class BNOG_Test_Resume_References extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * Create a PNG attachment with one size.
+	 * Create a PNG attachment with one size, whose files are on the CDN.
 	 *
 	 * @param bool $with_files Whether to create the files.
 	 * @return int Attachment ID.
 	 */
 	private function create_png_attachment( $with_files = true ) {
+		$this->uploaded += array(
+			'resume.png'       => true,
+			'resume-10x10.png' => true,
+		);
+
 		if ( $with_files ) {
 			imagepng( imagecreatetruecolor( 40, 40 ), $this->dir . '/resume.png' );
 			imagepng( imagecreatetruecolor( 10, 10 ), $this->dir . '/resume-10x10.png' );
@@ -173,17 +199,26 @@ class BNOG_Test_Resume_References extends BNOG_Unit_Test_Case {
 	 * @return bool Whether the run ended normally.
 	 */
 	private function run_cron( $age = 0 ) {
+		global $wpdb;
+
 		$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true ) - $age;
 		wp_cache_flush();
+		$finished = true;
 
 		try {
 			bunny_net_offload_gelform()->media_handler->process_queue();
 		} catch ( Error $e ) {
 			$this->assertSame( 'killed', $e->getMessage() );
-			return false;
+			$finished = false;
 		}
 
-		return true;
+		$texts = array_merge(
+			$wpdb->get_col( "SELECT DISTINCT post_content FROM {$wpdb->posts} WHERE post_type = 'post'" ),
+			$wpdb->get_col( "SELECT DISTINCT meta_value FROM {$wpdb->postmeta} WHERE meta_key = 'image'" )
+		);
+		$this->check_references( implode( ' ', $texts ) );
+
+		return $finished;
 	}
 
 	/**
@@ -411,34 +446,130 @@ class BNOG_Test_Resume_References extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * @testWith ["/resume/", 2]
-	 *           ["/resume-10x10/", 1]
+	 * Fail uploads of some files.
 	 *
-	 * @param string $pattern Regex for the uploads that fail.
-	 * @param int    $waiting Number of files that the next sync still has to convert or upload.
+	 * @param string $pattern Regex for the URL.
 	 */
-	public function test_references_wait_for_a_failed_upload( $pattern, $waiting ) {
+	private function fail_uploads_of( $pattern ) {
+		$this->http_response_code = function ( $url, $args ) use ( $pattern ) {
+			return 'PUT' === $args['method'] && preg_match( $pattern, $url ) ? 403 : 200;
+		};
+	}
+
+	/**
+	 * Nothing is recorded as failed then, so visitors would get the CDN URL of the JPEG.
+	 */
+	public function test_references_wait_if_the_main_file_fails() {
 		$posts = $this->create_posts();
 		$id    = $this->create_png_attachment();
 		$this->start_sync( array( $id ) );
-		$this->http_response_code = function ( $url ) use ( $pattern ) {
-			return preg_match( $pattern, $url ) ? 403 : 200;
-		};
+		$this->fail_uploads_of( '/resume/' );
 
 		for ( $run = 1; $run <= 10; $run++ ) {
 			$this->assertTrue( $this->run_cron( HOUR_IN_SECONDS ) );
 		}
 
-		$name = 2 === $waiting ? 'resume.png' : 'resume.jpg';
-		$this->assert_references( $posts, $name, 'resume-10x10.png' );
+		$this->assert_references( $posts, 'resume.png', 'resume-10x10.png' );
 		$this->assertSame( 1, $this->count_pending() );
-		$this->assertCount( BNOG_Media_Handler::MAX_ATTEMPTS, $this->requested_urls( 'PUT', 2 === $waiting ? 'resume.jpg' : 'resume-10x10' ) );
+		$this->assertCount( BNOG_Media_Handler::MAX_ATTEMPTS, $this->requested_urls( 'PUT' ) );
 		$this->assertFalse( get_option( 'bnog_sync_status' )['running'] );
 
 		$this->http_response_code = 200;
 		$this->start_sync( array( $id ) );
 		$this->finish();
 		$this->assert_converted( array( $id ), $posts );
+	}
+
+	/**
+	 * Visitors get the local copy of a size that failed, also if the PNG was never on the CDN.
+	 *
+	 * @testWith [true]
+	 *           [false]
+	 *
+	 * @param bool $keep_local_files Whether local files are kept.
+	 */
+	public function test_size_that_fails_until_a_later_sync( $keep_local_files ) {
+		$this->configure_plugin(
+			array(
+				'convert_png_to_jpg' => true,
+				'keep_local_files'   => $keep_local_files,
+			)
+		);
+		$posts          = $this->create_posts();
+		$id             = $this->create_png_attachment();
+		$shared         = $this->create_png_attachment( false );
+		$this->uploaded = array();
+		$this->start_sync( array( $id ) );
+		$this->fail_uploads_of( '/resume-10x10/' );
+
+		for ( $run = 1; $run <= BNOG_Media_Handler::MAX_ATTEMPTS + 2; $run++ ) {
+			$this->run_cron();
+			$this->assert_references( $posts, 'resume.jpg', 'resume-10x10-1.jpg' );
+			$this->assertSame( 0, $this->count_pending() );
+			$this->assertSame( array( '2026/12/resume-10x10-1.jpg' ), get_post_meta( $id, BNOG_Media_Handler::FAILED_FILE_META ) );
+			$this->assertFileExists( $this->dir . '/resume-10x10-1.jpg' );
+
+			// The PNG didn't load before the first run either.
+			if ( 1 === $run ) {
+				$this->dead_urls = preg_grep( '/\.png$/', $this->dead_urls, PREG_GREP_INVERT );
+			}
+		}
+
+		$status = get_option( 'bnog_sync_status' );
+		$this->assertFalse( $status['running'] );
+		$this->assertSame( 1, $status['gave_up'] );
+		$this->assertSame( 1, $status['errors'] ); // The main file was uploaded each time.
+		$this->assertCount( BNOG_Media_Handler::MAX_ATTEMPTS, $this->requested_urls( 'PUT', 'resume-10x10' ) );
+		$this->assertSame( '', get_post_meta( $id, '_bnog_synced', true ) );
+
+		$this->http_response_code = 200;
+		$this->start_sync( array( $id ) );
+		$this->finish();
+
+		$this->assert_converted( array( $id, $shared ), $posts );
+		$this->assertSame( array(), get_post_meta( $id, BNOG_Media_Handler::FAILED_FILE_META ) );
+		$this->assertSame( '1', get_post_meta( $id, '_bnog_synced', true ) );
+	}
+
+	/**
+	 * The URL rewriter loads a limited number of failed files, and uses the CDN for the others.
+	 */
+	public function test_references_wait_if_too_many_files_failed() {
+		global $wpdb;
+
+		$rows = array_fill( 0, BNOG_URL_Rewriter::MAX_FAILED_FILES, "(1, '" . BNOG_Media_Handler::FAILED_FILE_META . "', UUID())" );
+		$wpdb->query( "INSERT INTO {$wpdb->postmeta} (post_id, meta_key, meta_value) VALUES " . implode( ',', $rows ) );
+		$posts = $this->create_posts();
+		$this->start_sync( array( $this->create_png_attachment() ) );
+		$this->fail_uploads_of( '/resume-10x10/' );
+
+		for ( $run = 1; $run <= 5; $run++ ) {
+			$this->run_cron();
+		}
+		$this->assert_references( $posts, 'resume.jpg', 'resume-10x10.png' );
+		$this->assertSame( 1, $this->count_pending() );
+
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->postmeta} WHERE post_id = 1 AND meta_key = %s", BNOG_Media_Handler::FAILED_FILE_META ) );
+		bunny_net_offload_gelform()->url_rewriter->clear_failed_files_cache(); // A new request.
+		$this->run_cron();
+		$this->assert_references( $posts, 'resume.jpg', 'resume-10x10-1.jpg' );
+	}
+
+	public function test_killed_before_a_failed_size_is_recorded() {
+		$posts = $this->create_posts();
+		$id    = $this->create_png_attachment();
+		$this->start_sync( array( $id ) );
+		$this->fail_uploads_of( '/resume-10x10/' );
+		$this->run_cron_killed_at( 'query', '/^INSERT .*_bnog_failed_file/s' );
+		$this->stop();
+
+		$this->run_cron();
+		$this->assert_references( $posts, 'resume.jpg', 'resume-10x10.png' );
+
+		$this->start_sync( array( $id ) );
+		$this->run_cron();
+		$this->assert_references( $posts, 'resume.jpg', 'resume-10x10-1.jpg' );
+		$this->assertSame( 0, $this->count_pending() );
 	}
 
 	/**
@@ -606,6 +737,27 @@ class BNOG_Test_Resume_References extends BNOG_Unit_Test_Case {
 		$this->assertGreaterThan( BNOG_Media_Handler::MAX_ATTEMPTS * 2, $this->finish( HOUR_IN_SECONDS ) );
 		$this->assert_converted( array( $id ), $posts );
 		$this->assertSame( array_unique( $searches ), $searches );
+	}
+
+	/**
+	 * That replaces the CDN URLs, which tell that the JPEGs were uploaded.
+	 */
+	public function test_image_edited_during_the_search() {
+		$posts = $this->create_posts( 6 );
+		$id    = $this->create_png_attachment();
+		$this->start_sync( array( $id ) );
+		$this->limit_steps( 4 );
+		$this->run_cron( HOUR_IN_SECONDS );
+		$this->run_cron( HOUR_IN_SECONDS );
+		$this->assertGreaterThan( 0, $this->count_pending() );
+
+		update_post_meta( $id, '_bnog_cdn_url', 'https://test-zone.b-cdn.net/wp-content/uploads/2026/12/resume-e1765300000123.jpg' );
+
+		for ( $run = 1; $run <= 50; $run++ ) {
+			$this->run_cron( HOUR_IN_SECONDS );
+		}
+		$this->assertSame( 0, $this->count_pending() );
+		$this->assert_references( $posts, 'resume.jpg', 'resume-10x10-1.jpg' );
 	}
 
 	/**

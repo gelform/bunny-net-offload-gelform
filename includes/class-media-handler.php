@@ -74,7 +74,7 @@ class BNOG_Media_Handler {
 
     /**
      * Post meta, one row per file: a PNG converted to JPEG, whose references must be updated
-     * once the JPEG is on the CDN. Added before the PNG is deleted. Removed when all are
+     * once visitors can load the JPEG. Added before the PNG is deleted. Removed when all are
      * updated, or when that is no longer possible, see update_renamed_file().
      *
      * @var string
@@ -1969,6 +1969,7 @@ class BNOG_Media_Handler {
         if ( $upload_error ) {
             delete_post_meta( $attachment_id, '_bnog_synced' );
             $upload_error->add( self::PARTLY_UPLOADED, 'The main file was uploaded.' );
+            $this->update_renamed_files( $this->get_rename_ids( $attachment_id ) );
             return $upload_error;
         }
 
@@ -1999,7 +2000,7 @@ class BNOG_Media_Handler {
             );
         }
 
-        // Only now that the converted files are on the CDN: until then, the old links may still work.
+        // Last, because PHP may be killed: the rest is finished then.
         $this->update_renamed_files( $this->get_rename_ids( $attachment_id ) );
 
         return true;
@@ -2069,7 +2070,7 @@ class BNOG_Media_Handler {
         $base_dir = trailingslashit( wp_normalize_path( wp_get_upload_dir()['basedir'] ) );
         $old_file = wp_normalize_path( $old_file );
 
-        // See update_content_references().
+        // References elsewhere can't be told apart, see get_reference_replacements().
         if ( 0 !== strpos( $old_file, $base_dir ) ) {
             return;
         }
@@ -2187,8 +2188,12 @@ class BNOG_Media_Handler {
         // Remembered, because editing the image replaces its CDN URLs.
         $rename['uploaded'] = ! empty( $rename['uploaded'] ) || $this->is_uploaded( $attachment_id, $new_file );
 
-        // The next successful sync of the attachment ends the wait.
-        if ( ! $rename['uploaded'] && ! empty( $rename['waiting'] ) ) {
+        // Until visitors can load the new file, the old links stay: they may still work through
+        // the CDN. If only this upload failed, the URL rewriter uses the local copy.
+        $is_available = $rename['uploaded'] || bunny_net_offload_gelform()->url_rewriter->is_failed_file( $rename['folder'] . $rename['new_name'] );
+
+        // The next sync of the attachment ends the wait.
+        if ( ! $is_available && ! empty( $rename['waiting'] ) ) {
             return false;
         }
 
@@ -2223,8 +2228,8 @@ class BNOG_Media_Handler {
         // PHP may have been killed halfway through this.
         $this->update_renamed_attachments( $attachment_id, $rename['folder'] . $rename['old_name'], $new_file );
 
-        if ( $rename['uploaded'] ) {
-            $this->update_content_references( $old_file, $new_file, $rename_id, $rename['attempts'] >= self::MAX_ATTEMPTS );
+        if ( $is_available ) {
+            $this->update_content_references( $rename['folder'] . $rename['old_name'], $rename['new_name'], $rename_id, $rename['attempts'] >= self::MAX_ATTEMPTS );
             return true;
         }
 
@@ -2301,13 +2306,19 @@ class BNOG_Media_Handler {
      * @param string $table     Table: 'posts' or 'postmeta'.
      * @param string $id_column Primary key of the table.
      * @param string $where     Prepared SQL condition.
-     * @param int    $rename_id Meta ID of the record, 0 if there is none.
+     * @param int    $rename_id Meta ID of the record.
      * @return Generator Yields row IDs. Returns whether the whole table was searched.
      */
     private function find_references( $table, $id_column, $where, $rename_id ) {
         global $wpdb;
 
-        $meta    = $rename_id ? get_metadata_by_mid( 'post', $rename_id ) : false;
+        $meta = get_metadata_by_mid( 'post', $rename_id );
+
+        // The attachment was deleted, or another run finished this.
+        if ( ! $meta ) {
+            return false;
+        }
+
         $done_id = isset( $meta->meta_value[ $table ] ) ? $meta->meta_value[ $table ] : 0;
 
         while ( true ) {
@@ -2348,23 +2359,21 @@ class BNOG_Media_Handler {
             $is_last_step = ! $more_matches && $step->size < self::SEARCH_ROWS;
             $done_id      = (int) ( $more_matches ? end( $ids ) : $step->last_id );
 
-            if ( $meta ) {
-                $meta->meta_value[ $table ] = $done_id;
+            $meta->meta_value[ $table ] = $done_id;
 
-                // Not for the last step: a few new posts before each attempt would keep it going forever.
-                if ( ! $is_last_step ) {
-                    $meta->meta_value['attempts'] = 0;
-                }
-
-                update_metadata_by_mid( 'post', $rename_id, $meta->meta_value );
+            // Not for the last step: a few new posts before each attempt would keep it going forever.
+            if ( ! $is_last_step ) {
+                $meta->meta_value['attempts'] = 0;
             }
+
+            update_metadata_by_mid( 'post', $rename_id, $meta->meta_value );
 
             if ( $is_last_step ) {
                 return true;
             }
 
             // The next cron run goes on, see resume_reference_updates().
-            if ( $meta && $this->is_time_up() ) {
+            if ( $this->is_time_up() ) {
                 return false;
             }
         }
@@ -2376,30 +2385,15 @@ class BNOG_Media_Handler {
      *
      * Only references to this exact file change: see get_reference_replacements().
      *
-     * @param string $old_file      Old file path, inside the uploads directory.
-     * @param string $new_file      New file path, in the same directory.
+     * @param string $old_relative  Old path, relative to uploads.
+     * @param string $new_basename  New filename, in the same directory.
      * @param int    $rename_id     Meta ID of the record. Deleted when done; after a failure or if time runs out, it stays.
      * @param bool   $skip_failures Whether to go on after a row that can't be updated, instead of stopping for another attempt.
      */
-    private function update_content_references( $old_file, $new_file, $rename_id = 0, $skip_failures = true ) {
-        if ( $old_file === $new_file ) {
-            return;
-        }
-
-        $upload_dir = wp_get_upload_dir();
-        $base_dir   = trailingslashit( wp_normalize_path( $upload_dir['basedir'] ) );
-        $old_file   = wp_normalize_path( $old_file );
-
-        if ( 0 !== strpos( $old_file, $base_dir ) ) {
-            return;
-        }
-
+    private function update_content_references( $old_relative, $new_basename, $rename_id, $skip_failures ) {
         global $wpdb;
 
-        $old_relative = substr( $old_file, strlen( $base_dir ) );
-        $old_basename = wp_basename( $old_relative );
-        $new_basename = wp_basename( $new_file );
-        $new_relative = substr( $old_relative, 0, -strlen( $old_basename ) ) . $new_basename;
+        $new_relative = substr( $old_relative, 0, -strlen( wp_basename( $old_relative ) ) ) . $new_basename;
         $replacements = $this->get_reference_replacements( $old_relative, $new_basename );
 
         // The LIKEs only narrow down the candidates; the patterns decide. Hyphens
@@ -2484,7 +2478,7 @@ class BNOG_Media_Handler {
             }
         }
 
-        if ( $rename_id && $meta_ids->getReturn() ) {
+        if ( $meta_ids->getReturn() ) {
             delete_metadata_by_mid( 'post', $rename_id );
         }
 

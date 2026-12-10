@@ -537,9 +537,7 @@ class BNOG_URL_Rewriter {
      * @return string|false Local URL, or false if the file isn't one of those.
      */
     private function get_failed_file_url( $url ) {
-        $failed_files = $this->get_failed_files();
-
-        if ( ! $failed_files ) {
+        if ( ! $this->get_failed_files() ) {
             return false;
         }
 
@@ -554,13 +552,23 @@ class BNOG_URL_Rewriter {
 
         $file = rawurldecode( substr( $url, $position + strlen( $base_url ) ) );
 
-        // Without a local copy, the CDN is the only place that may have the file.
-        if ( ! isset( $failed_files[ $file ] ) || ! file_exists( $upload_dir['basedir'] . '/' . $file ) ) {
+        if ( ! $this->is_failed_file( $file ) ) {
             return false;
         }
 
         // The uploads URL can be http:// on an https site.
         return is_ssl() ? set_url_scheme( $url, 'https' ) : $url;
+    }
+
+    /**
+     * Whether a file failed to upload, so that visitors get its local copy.
+     *
+     * @param string $file Path in the uploads folder.
+     * @return bool
+     */
+    public function is_failed_file( $file ) {
+        // Without a local copy, the CDN is the only place that may have the file.
+        return isset( $this->get_failed_files()[ $file ] ) && file_exists( wp_upload_dir()['basedir'] . '/' . $file );
     }
 
     /**
