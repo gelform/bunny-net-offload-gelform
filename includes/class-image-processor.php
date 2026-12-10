@@ -235,7 +235,7 @@ class BNOG_Image_Processor {
                 return $output_file;
             }
 
-            // If we converted PNG to JPEG, delete the original PNG.
+            // A converted PNG is deleted, unless the caller has to update references to it first.
             if ( $convert_png && file_exists( $file_path ) && $output_file !== $file_path ) {
                 if ( isset( $options['on_png_converted'] ) ) {
                     call_user_func( $options['on_png_converted'], $file_path, $output_file );

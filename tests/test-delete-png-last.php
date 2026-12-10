@@ -486,6 +486,83 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * Kill a sync of an image and its translation twice: before every query in turn, and
+	 * somewhere in the next run. Set BNOG_ALL_KILLS to try every combination (slow).
+	 *
+	 * The two may end up with different JPEGs, but each must be complete.
+	 *
+	 * @testWith [true]
+	 *           [false]
+	 *
+	 * @param bool $keep_local_files Whether local files are kept.
+	 */
+	public function test_killed_twice_with_translation_queued( $keep_local_files ) {
+		global $wpdb;
+
+		$this->configure_plugin(
+			array(
+				'convert_png_to_jpg' => true,
+				'keep_local_files'   => $keep_local_files,
+			)
+		);
+		$kills = 0;
+
+		for ( $first = 1; $first < 1000; $first++ ) {
+			$seconds = getenv( 'BNOG_ALL_KILLS' ) ? range( 15, 250 ) : array( 1000, 15 + $first * 7 % 150 );
+
+			foreach ( $seconds as $second ) {
+				$wpdb->query( 'SAVEPOINT pnglast' );
+				$this->uploaded = array();
+				$posts          = $this->create_posts();
+				$ids            = array( $this->create_image(), $this->create_image( false ) );
+				$this->start_sync( $ids );
+				$message  = "killed at $first and $second";
+				$finished = $this->run_cron_killed_at( '//', $first );
+
+				if ( ! $finished ) {
+					++$kills;
+					if ( $keep_local_files ) {
+						$this->assert_local_files_exist( $posts, $ids, $message );
+					}
+					$this->run_cron_killed_at( '//', $second );
+					if ( $keep_local_files ) {
+						$this->assert_local_files_exist( $posts, $ids, "$message, after both" );
+					}
+
+					for ( $run = 1; $run <= 4; $run++ ) {
+						$this->assertTrue( $this->run_cron(), $message );
+					}
+
+					foreach ( $ids as $id ) {
+						$metadata = wp_get_attachment_metadata( $id );
+						$this->assertSame( '1', get_post_meta( $id, '_bnog_synced', true ), $message );
+						$this->assertSame( '', get_post_meta( $id, '_bnog_sync_skipped', true ), $message );
+						$this->assertSame( get_post_meta( $id, '_wp_attached_file', true ), $metadata['file'], $message );
+						$this->assertArrayHasKey( wp_basename( $metadata['file'] ), $this->uploaded, $message );
+						$this->assertArrayHasKey( $metadata['sizes']['thumbnail']['file'], $this->uploaded, $message );
+						$this->assertSame( $metadata['sizes']['thumbnail']['file'], $metadata['sizes']['small']['file'], $message );
+						$this->assertSame( array(), wp_list_filter( get_post_meta( $id, '_bnog_converted_png' ), array( 'kept' => false ) ), $message );
+					}
+					$this->assert_visitors_get_files( $posts, $message );
+					if ( $keep_local_files ) {
+						$this->assert_local_files_exist( $posts, $ids, "$message, at the end" );
+					}
+				}
+
+				$this->delete_files();
+				$wpdb->query( 'ROLLBACK TO SAVEPOINT pnglast' );
+				wp_cache_flush();
+			}
+
+			// Past the last query. Earlier, the image processor can catch the error.
+			if ( $finished && $first > 100 ) {
+				break;
+			}
+		}
+		$this->assertGreaterThan( 100, $kills );
+	}
+
+	/**
 	 * The PNG stays until a later sync, however often this fails.
 	 */
 	public function test_given_up_then_synced_without_resizing() {
@@ -513,26 +590,24 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	/**
 	 * A failed query returns no rows, like one without matches.
 	 *
-	 * @testWith ["/^SELECT post_id, meta_value .*_wp_attached_file. AND meta_value IN/s", 1]
-	 *           ["/^SELECT post_id, meta_value .*_wp_attached_file. AND meta_value IN/s", 2]
-	 *           ["/^SELECT post_id, meta_value .*_wp_attached_file. AND meta_value IN/s", 3]
-	 *           ["/^SELECT ID .*post_content LIKE/s", 3]
-	 *           ["/^SELECT meta_id .*meta_value LIKE/s", 3]
+	 * @testWith ["/^SELECT post_id, meta_value .*_wp_attached_file. AND meta_value IN/s"]
+	 *           ["/^SELECT ID .*post_content LIKE/s"]
+	 *           ["/^SELECT meta_id .*meta_value LIKE/s"]
 	 *
 	 * @param string $pattern Regex for the query that fails.
-	 * @param int    $times   How often. The first run tries 3 times to finish the main file.
 	 */
-	public function test_failed_search_is_repeated( $pattern, $times ) {
+	public function test_failed_search_is_repeated( $pattern ) {
 		$posts = $this->create_posts();
 		$ids   = array( $this->create_image(), $this->create_image( false ) );
 		$this->start_sync( array( $ids[0] ) );
-		$this->fail_query( $pattern, $times );
+		$this->fail_query( $pattern, 1 ); // Not repeated in the same run.
 
 		$this->assertTrue( $this->run_cron() );
 		$this->assert_local_files_exist( $posts, $ids );
-		$this->assertSame( $times < 3 ? '1' : '', get_post_meta( $ids[0], '_bnog_synced', true ) );
+		$this->assertSame( '', get_post_meta( $ids[0], '_bnog_synced', true ) );
+		$this->assertArrayHasKey( 'pnglast-10x10.png', $this->uploaded );
+		$this->assertSame( 1, get_option( 'bnog_sync_status' )['errors'] );
 
-		$this->start_sync( array( $ids[0] ) );
 		$this->assertTrue( $this->run_cron() );
 		$this->assert_converted( $ids, $posts );
 		$this->assertSame( array(), glob( $this->dir . '/pnglast*.png' ) );
@@ -544,6 +619,8 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	 *
 	 * @testWith ["/^UPDATE \\S+posts SET post_content/"]
 	 *           ["/^UPDATE \\S+postmeta\\S* SET .meta_key. = .image./"]
+	 *           ["/^SELECT post_content, SHA2/"]
+	 *           ["/^SELECT \\* FROM \\S+postmeta WHERE meta_id/"]
 	 *
 	 * @param string $pattern Regex for the queries that fail.
 	 */
@@ -556,9 +633,250 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 		$this->assertTrue( $this->run_cron() );
 
 		$this->assert_local_files_exist( $posts, array( $id ) );
-		$this->assertFileExists( $this->dir . '/pnglast.png' );
+		$this->assert_kept( $id, 2 );
+		$this->assert_visitors_get_files( $posts );
+	}
+
+	/**
+	 * Check that PNGs were kept and uploaded, and that this doesn't hold up the sync.
+	 *
+	 * @param int $id    Attachment ID.
+	 * @param int $count Expected number.
+	 */
+	private function assert_kept( $id, $count ) {
+		$records = get_post_meta( $id, '_bnog_converted_png' );
+		$this->assertCount( $count, $records );
+		foreach ( $records as $record ) {
+			$this->assertTrue( $record['kept'] );
+			$this->assertFileExists( $this->dir . '/' . $record['old'] );
+			$this->assertArrayHasKey( $record['old'], $this->uploaded );
+		}
 		$this->assertSame( '1', get_post_meta( $id, '_bnog_synced', true ) );
-		$this->assertSame( 0, $this->count_records() );
+	}
+
+	/**
+	 * Must not look like a post without references.
+	 */
+	public function test_regex_error_counts_as_failed() {
+		$id      = self::factory()->post->create( array( 'post_content' => str_repeat( 'foobar ', 20 ) ) );
+		$replace = array(
+			'search'  => 'foobar',
+			'replace' => 'x',
+			'pattern' => '#(*NO_JIT)(?:\D+|<\d+>)*[!?]#', // Exceeds the backtrack limit.
+		);
+
+		$this->assertNull( $this->invoke_private( bunny_net_offload_gelform()->media_handler, 'update_post_content_references', $id, array( $replace ) ) );
+	}
+
+	/**
+	 * The translation then still uses the PNG.
+	 */
+	public function test_png_stays_if_a_translation_cannot_be_updated() {
+		$posts = $this->create_posts();
+		$ids   = array( $this->create_image(), $this->create_image( false ) );
+		$this->start_sync( array( $ids[0] ) );
+		$this->fail_query( "/^UPDATE \S+postmeta\S* SET .meta_value. = '2026.12.pnglast.jpg' WHERE .post_id. = $ids[1]/" );
+
+		$this->assertTrue( $this->run_cron() );
+
+		$this->assert_local_files_exist( $posts, $ids );
+		$this->assert_kept( $ids[0], 2 );
+	}
+
+	/**
+	 * It has its own main file after editing, so it isn't found by that.
+	 */
+	public function test_size_used_by_an_edited_translation_stays() {
+		$posts = $this->create_posts();
+		$ids   = array( $this->create_image(), $this->create_image( false ) );
+		copy( $this->dir . '/pnglast.png', $this->dir . '/pnglast-e1.png' );
+		update_attached_file( $ids[1], $this->dir . '/pnglast-e1.png' );
+		$this->start_sync( array( $ids[0] ) );
+
+		$this->assertTrue( $this->run_cron() );
+
+		$this->assertFileDoesNotExist( $this->dir . '/pnglast.png' );
+		$this->assert_local_files_exist( $posts, $ids );
+		$this->assert_kept( $ids[0], 1 );
+	}
+
+	/**
+	 * Arrays and objects aren't rewritten, such as the data of page builders.
+	 *
+	 * @return array[]
+	 */
+	public function data_structured_meta() {
+		$url = self::URL . 'pnglast.png';
+		return array(
+			'object'            => array( array( 'node' => (object) array( 'photo_src' => $url ) ), 1 ),
+			'JSON in an array'  => array( array( 'data' => wp_json_encode( array( 'src' => $url ) ) ), 1 ),
+			'serialized string' => array( serialize( array( $url ) ), 1 ),
+			'relative path'     => array( array( '2026/12/pnglast.png' ), 1 ),
+			'another file'      => array( array( self::URL . 'my-pnglast.png', 'pnglast.png', '2020/01/pnglast.png' ), 0 ),
+		);
+	}
+
+	/**
+	 * @dataProvider data_structured_meta
+	 *
+	 * @param mixed $value Meta value.
+	 * @param int   $kept  Number of PNGs that must stay.
+	 */
+	public function test_png_in_structured_meta_stays( $value, $kept ) {
+		$posts = $this->create_posts();
+		$ids   = array( $this->create_image(), $this->create_image( false ) );
+		add_post_meta( $posts[0], '_fl_builder_data', wp_slash( $value ) );
+		$this->start_sync( $ids );
+
+		$this->assertTrue( $this->run_cron() );
+
+		$this->assertEquals( $value, get_post_meta( $posts[0], '_fl_builder_data', true ) );
+		$this->assertSame( (bool) $kept, file_exists( $this->dir . '/pnglast.png' ) );
+		$this->assertFileDoesNotExist( $this->dir . '/pnglast-10x10.png' );
+		$this->assertCount( 1, array_unique( array( get_attached_file( $ids[0] ), get_attached_file( $ids[1] ) ) ) );
+		$this->assert_kept( $ids[0], $kept );
+	}
+
+	/**
+	 * A later sync uploads it without searching again, and a kept PNG goes with its attachment.
+	 */
+	public function test_kept_png_that_fails_to_upload() {
+		$this->configure_plugin(
+			array(
+				'convert_png_to_jpg' => true,
+				'keep_local_files'   => false,
+			)
+		);
+		$posts = $this->create_posts();
+		$id    = $this->create_image();
+		add_post_meta( $posts[0], '_fl_builder_data', array( self::URL . 'pnglast.png' ) );
+		$this->fail_uploads_of( '/pnglast\.png/' );
+		$this->start_sync( array( $id ) );
+
+		$this->assertTrue( $this->run_cron() );
+		$this->assertSame( '', get_post_meta( $id, '_bnog_synced', true ) );
+		$this->assertFileExists( $this->dir . '/pnglast.jpg' );
+
+		$this->http_response_code = 200;
+		$this->fail_query( '/^SELECT ID .*post_content LIKE/s' );
+		$this->assertTrue( $this->run_cron() );
+		$this->assert_kept( $id, 1 );
+		$this->assertSame( array( $this->dir . '/pnglast.png' ), glob( $this->dir . '/pnglast*' ) );
+
+		wp_delete_attachment( $id, true );
+		$this->assertSame( array(), glob( $this->dir . '/pnglast*' ) );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+	}
+
+	/**
+	 * The page that needs the PNG can still show the image.
+	 */
+	public function test_kept_png_passes_to_the_translation() {
+		$posts = $this->create_posts();
+		$ids   = array( $this->create_image(), $this->create_image( false ) );
+		add_post_meta( $posts[0], '_fl_builder_data', array( self::URL . 'pnglast.png' ) );
+		$this->start_sync( array( $ids[0] ) );
+		$this->assertTrue( $this->run_cron() );
+
+		wp_delete_attachment( $ids[0], true );
+		$this->assertFileExists( $this->dir . '/pnglast.png' );
+		$this->assertSame( array(), $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+
+		wp_delete_attachment( $ids[1], true );
+		$this->assertFileDoesNotExist( $this->dir . '/pnglast.png' );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+	}
+
+	/**
+	 * @testWith [true, "same"]
+	 *           [false, "same"]
+	 *           [true, "replaced"]
+	 *           [true, "used"]
+	 *
+	 * @param bool   $connected Whether the plugin is still connected.
+	 * @param string $png       What became of the PNG.
+	 */
+	public function test_attachment_deleted_meanwhile( $connected, $png ) {
+		list( $id ) = $this->create_interrupted_conversion();
+		if ( 'replaced' === $png ) {
+			imagepng( imagecreatetruecolor( 30, 30 ), $this->dir . '/pnglast.png' );
+		} elseif ( 'used' === $png ) {
+			self::factory()->attachment->create_object( '2026/12/pnglast.png', 0, array( 'post_mime_type' => 'image/png' ) );
+		}
+		if ( ! $connected ) {
+			update_option( 'bnog_config', array() );
+		}
+
+		wp_delete_attachment( $id, true );
+
+		$this->assertSame( 'same' === $png ? array() : array( $this->dir . '/pnglast.png' ), glob( $this->dir . '/pnglast*' ) );
+	}
+
+	/**
+	 * A search that always kills PHP must not keep the sizes from being uploaded.
+	 *
+	 * @testWith [true]
+	 *           [false]
+	 *
+	 * @param bool $resize Whether the next sync resizes.
+	 */
+	public function test_sizes_are_uploaded_before_the_search( $resize ) {
+		$this->create_interrupted_conversion();
+		$this->assertSame( array(), $this->uploaded );
+		$this->start_sync( get_option( BNOG_Media_Handler::QUEUE_OPTION ), $resize );
+
+		$this->assertFalse( $this->run_cron_killed_at( '/^SELECT meta_id .*meta_value LIKE/s' ) );
+
+		$this->assertSame( array( 'pnglast.jpg', 'pnglast-10x10.png' ), array_keys( $this->uploaded ) );
+	}
+
+	/**
+	 * Otherwise the references would go to the JPEG of the first attempt, which isn't used.
+	 */
+	public function test_size_killed_twice() {
+		$posts = $this->create_posts();
+		$id    = $this->create_image();
+		$this->start_sync( array( $id ) );
+		$kill = function ( $metadata ) {
+			if ( '.jpg' === substr( $metadata['sizes']['thumbnail']['file'], -4 ) ) {
+				throw new Error( 'killed' );
+			}
+			return $metadata;
+		};
+		add_filter( 'wp_update_attachment_metadata', $kill );
+		$this->assertFalse( $this->run_cron() );
+		remove_filter( 'wp_update_attachment_metadata', $kill );
+		$this->assertFalse( $this->run_cron_killed_at( self::CONTENT_UPDATE ) );
+		$this->assertSame( 1, $this->count_records() );
+
+		$this->assertTrue( $this->run_cron() );
+
+		$this->assert_converted( array( $id ), $posts );
+		$this->assert_visitors_get_files( $posts );
+	}
+
+	/**
+	 * If no image can be searched, the problem is the site's, so the sync must pause.
+	 */
+	public function test_search_that_always_fails_pauses_the_sync() {
+		$id = $this->create_image();
+		$this->start_sync( array( $id ) );
+		update_option( 'bnog_sync_status', array_merge( get_option( 'bnog_sync_status' ), array( 'errors' => BNOG_Media_Handler::MAX_ERRORS - 1 ) ) );
+		$searches = 0;
+		add_filter(
+			'query',
+			function ( $query ) use ( &$searches ) {
+				$searches += preg_match( '/^SELECT ID .*post_content LIKE/s', $query );
+				return $query;
+			},
+			5
+		);
+		$this->fail_query( '/^SELECT ID .*post_content LIKE/s' );
+
+		$this->assertTrue( $this->run_cron() );
+
+		$this->assertSame( 1, $searches );
+		$this->assertNotEmpty( get_option( 'bnog_sync_status' )['paused_reason'] );
 	}
 
 	/**
@@ -624,9 +942,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 
 		$this->assertTrue( $this->run_cron() );
 
-		$this->assertFileExists( $this->dir . '/pnglast.png' );
-		$this->assertSame( 0, $this->count_records() );
-		$this->assertSame( '1', get_post_meta( $id, '_bnog_synced', true ) );
+		$this->assert_kept( $id, 1 );
 	}
 
 	/**
