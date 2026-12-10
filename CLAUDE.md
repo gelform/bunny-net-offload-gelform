@@ -35,7 +35,21 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **UIlicious E2E tests**: `tests/uilicious/*.test.js` — run via UIlicious dashboard
 - **Testing guide**: See `TESTING.md` for setup, manual checklists, and CI info
 
-## Recent Changes (v1.0.12 - v1.0.25)
+## Recent Changes (v1.0.12 - v1.0.26)
+
+### v1.0.26 - Failed sizes are retried, resizing can't damage images
+- **Failed sizes (#39):** a size (or GIF video file) that fails to upload leaves the attachment unsynced whatever `keep_local_files` is, so the next sync retries it. The file is recorded in `_bnog_failed_file` (one row per file), and `BNOG_URL_Rewriter` serves its local copy until it is uploaded. Check that list before using a stored `_bnog_cdn_url_{size}`: it can be of an older version.
+  - Sizes aren't recorded if the main file failed too, and at most 1000 rows are loaded, because every page reads the list.
+  - A failed sync that uploaded something has the extra error code `PARTLY_UPLOADED` and resets the count of consecutive errors. Otherwise 50 images with one bad size would block the rest of the library.
+  - Delete Local Files skips an attachment if another one sharing its file isn't synced.
+  - A relative `src` in content no longer garbles the full URLs in `srcset`.
+- **Crash-safe saving (#40):** `save_image()` writes `bnog_<uniqid>.<ext>` in the same folder, checks type, dimensions and completeness, then renames it over the original. A converted PNG is deleted only after that. Owner, group and mode of a replaced file are kept where allowed. If the site maps formats, a resized image no longer overwrites another file with the new name.
+- **Known issues**, besides those still listed under v1.0.24 and v1.0.25:
+  - Sizes that went missing under earlier versions are not repaired: those images are marked synced.
+  - With `keep_local_files` off, a page cached while a size was failing points at a local file that the retry deletes.
+  - A hard kill can leave a `bnog_*` file in the uploads folder; nothing removes it.
+  - Images 1px over the size limit are neither resized nor compressed.
+  - A resized image mapped to another format keeps its old MIME type, and the original file stays on disk.
 
 ### v1.0.25 - Links whose scheme differs from the site's
 - `filter_content()` turned an `http://` media link on an https site into `http:https://…`: it matched the URL without its scheme and replaced only that part. The scheme is now part of the match (#37). Stored content was never changed.
@@ -51,9 +65,7 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **Custom CDN domain (#35):** every save emptied it because of a broken regex.
 - **Known issues, not fixed yet:**
   - Files stranded by earlier versions with `keep_local_files` off are not repaired: they are marked synced.
-  - With `keep_local_files` on, a thumbnail that fails to upload on an image's first sync is not retried: the image is marked synced.
   - If PHP is killed while a PNG-to-JPEG conversion updates references, the remaining ones keep pointing at the deleted PNG.
-  - Resizing writes over the original in place, so a kill during the write can leave a damaged file that is then uploaded.
   - Resizing with GD still drops metadata and colour profiles.
   - A new upload can take the name of an offloaded PDF preview or GIF poster and overwrite it on the CDN.
   - Purges use the b-cdn.net hostname. Whether that clears files cached under a custom domain is unverified.
