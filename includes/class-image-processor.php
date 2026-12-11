@@ -246,8 +246,8 @@ class BNOG_Image_Processor {
                     remove_filter( 'jpeg_quality', $quality, PHP_INT_MAX );
                 }
             } else {
-                // Replace the original file.
-                $output_file = $this->save_image( $editor, $file_path, $mime_type, false, (int) $options['attachment_id'] );
+                // Replace the original file. If the pixels were turned upright, the orientation tag must say so.
+                $output_file = $this->save_image( $editor, $file_path, $mime_type, false, (int) $options['attachment_id'], $needs_resize && $rotate_to > 1 );
             }
 
             if ( is_wp_error( $output_file ) ) {
@@ -289,9 +289,10 @@ class BNOG_Image_Processor {
      * @param string          $mime_type     MIME type to save as.
      * @param bool            $convert       Optional. Save under a new, unique name instead of replacing the file.
      * @param int             $attachment_id Optional. Attachment the file belongs to, whose own files are no clash.
+     * @param bool            $upright       Optional. The pixels were rotated by their EXIF orientation.
      * @return string|WP_Error Path to the saved image, or WP_Error if nothing was changed.
      */
-    private function save_image( $editor, $file_path, $mime_type, $convert = false, $attachment_id = 0 ) {
+    private function save_image( $editor, $file_path, $mime_type, $convert = false, $attachment_id = 0, $upright = false ) {
         // Replace the file a link points to, not the link.
         $target    = ! $convert && is_link( $file_path ) ? realpath( $file_path ) : $file_path;
         $extension = $convert ? 'jpg' : strtolower( pathinfo( $file_path, PATHINFO_EXTENSION ) );
@@ -325,6 +326,13 @@ class BNOG_Image_Processor {
 
             if ( ! $saved_type || $saved_type !== $file_type['type'] || ! $this->is_complete_image( $temp_file, $saved_type, true ) || ! $this->has_dimensions( $temp_file, $saved_type, $size ) ) {
                 return new WP_Error( 'incomplete_image', sprintf( 'incomplete output for %s', $file_path ) );
+            }
+
+            // A resized JPEG keeps the metadata and colour profile of the original.
+            if ( ! $convert && 'image/jpeg' === $saved_type && 'image/jpeg' === wp_get_image_mime( $file_path ) ) {
+                if ( ! $this->copy_jpeg_metadata( $file_path, $temp_file, $size, $upright ) || ! $this->is_complete_image( $temp_file, $saved_type, true ) ) {
+                    return new WP_Error( 'incomplete_image', sprintf( 'could not add the metadata of %s', $file_path ) );
+                }
             }
 
             $output_file = $file_path;
@@ -784,6 +792,187 @@ class BNOG_Image_Processor {
         $overhead = strlen( $key ) + ( "\xE2ICC_PROFILE" === $key ? 6 : 4 );
 
         return strlen( implode( '', $segments ) ) - count( $segments ) * $overhead;
+    }
+
+    /**
+     * Give a resized JPEG the metadata segments of its original, in place of any the editor wrote.
+     *
+     * GD drops them all, and Imagick all but the colour profile. If the pixels were rotated upright,
+     * the orientation tags are reset so that viewers don't rotate them again. A colour profile that
+     * doesn't fit the new image is left out: GD saves greyscale and CMYK as RGB. So is the index of
+     * the other images in the file (MPF), which the editor doesn't keep.
+     *
+     * @param string $original  Path to the original JPEG.
+     * @param string $file_path Path to the resized JPEG.
+     * @param array  $size      'width' and 'height' of the resized image.
+     * @param bool   $upright   The pixels were rotated by their EXIF orientation.
+     * @return bool False if the file could not be written. Metadata that can't be read is left out.
+     */
+    private function copy_jpeg_metadata( $original, $file_path, $size, $upright ) {
+        $metadata = $this->get_jpeg_metadata( $original, true );
+
+        // Also false for data after the image, such as the video of a motion photo, which its XMP points to.
+        if ( false === $metadata ) {
+            bunny_net_offload_gelform()->log( sprintf( 'Metadata not kept: could not read it from %s', $original ), 'warning' );
+            return true;
+        }
+
+        unset( $metadata["\xE2MPF"] );
+
+        if ( empty( $metadata ) ) {
+            return true;
+        }
+
+        if ( isset( $metadata["\xE2ICC_PROFILE"] ) && ! $this->profile_fits( $metadata["\xE2ICC_PROFILE"], $this->get_channels( $file_path ) ) ) {
+            unset( $metadata["\xE2ICC_PROFILE"] );
+            bunny_net_offload_gelform()->log( sprintf( 'Colour profile not kept: it does not fit the resized %s', $original ), 'info' );
+        }
+
+        if ( isset( $metadata["\xE1Exif"] ) ) {
+            foreach ( $metadata["\xE1Exif"] as $i => $segment ) {
+                $segment = $this->update_exif( $segment, $size, $upright );
+
+                // Better no EXIF than a photo turned twice.
+                if ( false === $segment ) {
+                    unset( $metadata["\xE1Exif"][ $i ] );
+                    bunny_net_offload_gelform()->log( sprintf( 'EXIF not kept: could not reset the orientation of %s', $original ), 'warning' );
+                } else {
+                    $metadata["\xE1Exif"][ $i ] = $segment;
+                }
+            }
+        }
+
+        // XMP repeats the orientation. One digit replaces another, so the segment keeps its length.
+        $xmp = "\xE1http://ns.adobe.com/xap/1.0/";
+        if ( $upright && isset( $metadata[ $xmp ] ) ) {
+            $metadata[ $xmp ] = preg_replace( '/(tiff:Orientation\s*(?:=\s*["\']|>\s*))[2-8](?![0-9])/', '${1}1', $metadata[ $xmp ] );
+        }
+
+        $image = file_get_contents( $file_path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+        $head  = '';
+
+        // Keep the editor's segments up to the image data, except metadata.
+        for ( $offset = 2; "\xFF\xDA" !== substr( $image, $offset, 2 ); $offset += $length ) {
+            if ( "\xFF" !== substr( $image, $offset, 1 ) || 4 !== strlen( substr( $image, $offset, 4 ) ) ) {
+                bunny_net_offload_gelform()->log( sprintf( 'Metadata not kept: unexpected output for %s', $original ), 'warning' );
+                return true;
+            }
+
+            $length = 2 + unpack( 'n', substr( $image, $offset + 2, 2 ) )[1];
+
+            if ( ! in_array( $image[ $offset + 1 ], array( "\xE1", "\xE2", "\xED", "\xFE" ), true ) ) {
+                $head .= substr( $image, $offset, $length );
+            }
+        }
+
+        // Insert after the JFIF segment if there is one, which must come first.
+        $after = "\xFF\xE0" === substr( $head, 0, 2 ) ? 2 + unpack( 'n', substr( $head, 2, 2 ) )[1] : 0;
+        $image = "\xFF\xD8" . substr( $head, 0, $after ) . implode( '', array_merge( ...array_values( $metadata ) ) ) . substr( $head, $after ) . substr( $image, $offset );
+
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+        return strlen( $image ) === file_put_contents( $file_path, $image );
+    }
+
+    /**
+     * Check that a JPEG colour profile is for the number of channels of an image.
+     *
+     * @param array $segments Raw colour profile segments.
+     * @param int   $channels Number of channels of the image.
+     * @return bool
+     */
+    private function profile_fits( $segments, $channels ) {
+        $spaces = array(
+            'GRAY' => 1,
+            'RGB ' => 3,
+            'CMYK' => 4,
+        );
+
+        foreach ( $segments as $segment ) {
+            // Marker, length and "ICC_PROFILE\0", then the number of this segment. The profile header
+            // follows in the first one, with the colour space at byte 16.
+            if ( "\x01" === substr( $segment, 16, 1 ) ) {
+                $space = substr( $segment, 34, 4 );
+                return isset( $spaces[ $space ] ) && $spaces[ $space ] === $channels;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Update the orientation and pixel size in a JPEG's EXIF segment, without changing its length.
+     *
+     * @param string $segment Raw APP1 segment, starting with "Exif\0\0".
+     * @param array  $size    'width' and 'height' of the image.
+     * @param bool   $upright Reset the orientation to upright.
+     * @return string|false The segment, or false if it has to be reset but can't be read.
+     */
+    private function update_exif( $segment, $size, $upright ) {
+        // After the marker, length and "Exif\0\0" comes a TIFF header: byte order, 42 and the offset of the first IFD.
+        $tiff  = (string) substr( $segment, 10 );
+        $order = substr( $tiff, 0, 2 );
+
+        if ( 'II' !== $order && 'MM' !== $order ) {
+            return $upright ? false : $segment;
+        }
+
+        $formats = 'II' === $order ? array( 2 => 'v', 4 => 'V' ) : array( 2 => 'n', 4 => 'N' );
+
+        $read = function ( $offset, $bytes ) use ( &$tiff, $formats ) {
+            return $offset >= 0 && $offset + $bytes <= strlen( $tiff ) ? unpack( $formats[ $bytes ], substr( $tiff, $offset, $bytes ) )[1] : null;
+        };
+
+        // Offset of the 12-byte entry for a tag in an IFD, null if there is none, or false if the IFD is damaged.
+        $find = function ( $ifd, $tag ) use ( &$tiff, $read ) {
+            $count = $read( $ifd, 2 );
+
+            if ( null === $count || $ifd + 2 + $count * 12 > strlen( $tiff ) ) {
+                return false;
+            }
+
+            for ( $entry = $ifd + 2; $entry < $ifd + 2 + $count * 12; $entry += 12 ) {
+                if ( $read( $entry, 2 ) === $tag ) {
+                    return $entry;
+                }
+            }
+
+            return null;
+        };
+
+        // Write a single SHORT (type 3) or LONG (type 4), which is stored in the entry itself.
+        $write = function ( $entry, $value ) use ( &$tiff, $read, $formats ) {
+            $type = $read( $entry + 2, 2 );
+
+            if ( 1 !== $read( $entry + 4, 4 ) || ! in_array( $type, array( 3, 4 ), true ) || ( 3 === $type && $value > 0xFFFF ) ) {
+                return false;
+            }
+
+            $bytes = 3 === $type ? 2 : 4;
+            $tiff  = substr_replace( $tiff, pack( $formats[ $bytes ], $value ), $entry + 8, $bytes );
+            return true;
+        };
+
+        $ifd0        = 42 === $read( 2, 2 ) ? $read( 4, 4 ) : null;
+        $orientation = null === $ifd0 ? false : $find( $ifd0, 0x0112 );
+
+        if ( $upright && ( false === $orientation || ( null !== $orientation && ! $write( $orientation, 1 ) ) ) ) {
+            return false;
+        }
+
+        // PixelXDimension and PixelYDimension, in the EXIF IFD.
+        $pointer = null === $ifd0 ? false : $find( $ifd0, 0x8769 );
+        $exif    = $pointer ? $read( $pointer + 8, 4 ) : null;
+
+        if ( null !== $exif ) {
+            foreach ( array( 0xA002 => 'width', 0xA003 => 'height' ) as $tag => $dimension ) {
+                $entry = $find( $exif, $tag );
+                if ( $entry ) {
+                    $write( $entry, (int) $size[ $dimension ] );
+                }
+            }
+        }
+
+        return substr( $segment, 0, 10 ) . $tiff;
     }
 
     /**
