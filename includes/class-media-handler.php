@@ -1529,7 +1529,7 @@ class BNOG_Media_Handler {
      *
      * @return bool False if another run has the lock.
      */
-    private function hold_queue_lock() {
+    public function hold_queue_lock() {
         global $wpdb;
 
         $name       = $this->get_queue_lock_name();
@@ -1545,7 +1545,7 @@ class BNOG_Media_Handler {
     /**
      * Release the queue lock, if this request has it.
      */
-    private function release_queue_lock() {
+    public function release_queue_lock() {
         global $wpdb;
 
         $suppressed = $wpdb->suppress_errors();
@@ -3271,6 +3271,11 @@ class BNOG_Media_Handler {
 
         if ( ! current_user_can( 'manage_options' ) ) {
             wp_send_json_error( array( 'message' => __( 'Permission denied.', 'bunny-net-offload-gelform' ) ) );
+        }
+
+        // Check Files may be sending the same attachments back to the sync.
+        if ( bunny_net_offload_gelform()->repair->is_running() ) {
+            wp_send_json_error( array( 'message' => __( 'Please wait until Check Files has finished, or stop it.', 'bunny-net-offload-gelform' ) ) );
         }
 
         // Get resize option.

@@ -1005,6 +1005,11 @@ class BNOG_Admin {
             wp_send_json_error( array( 'message' => __( 'Permission denied.', 'bunny-net-offload-gelform' ) ) );
         }
 
+        // Check Files may be sending the same attachments back to the sync.
+        if ( bunny_net_offload_gelform()->repair->is_running() ) {
+            wp_send_json_error( array( 'message' => __( 'Please wait until Check Files has finished, or stop it.', 'bunny-net-offload-gelform' ) ) );
+        }
+
         // Check if delete operation is already running.
         if ( bunny_net_offload_gelform()->media_handler->is_deleting_local_files() ) {
             wp_send_json_error( array( 'message' => __( 'A delete operation is already in progress. Please wait for it to complete.', 'bunny-net-offload-gelform' ) ) );
@@ -1083,6 +1088,11 @@ class BNOG_Admin {
 
         if ( ! current_user_can( 'manage_options' ) ) {
             wp_send_json_error( array( 'message' => __( 'Permission denied.', 'bunny-net-offload-gelform' ) ) );
+        }
+
+        // Check Files may be sending the same attachments back to the sync.
+        if ( bunny_net_offload_gelform()->repair->is_running() ) {
+            wp_send_json_error( array( 'message' => __( 'Please wait until Check Files has finished, or stop it.', 'bunny-net-offload-gelform' ) ) );
         }
 
         // Check if sync operation is already running.

@@ -565,6 +565,119 @@ class BNOG_Test_Repair extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * Final review of #63: PHP killed while links were updated left the attachment synced
+	 * without CDN URLs, and Delete Local Files then removed the JPEG it serves.
+	 */
+	public function test_record_repair_killed_midway_leaves_the_attachment_to_the_sync() {
+		$id = $this->create_image(
+			array(
+				'name'      => 'repair.png',
+				'size'      => 'repair-10x10.png',
+				'mime'      => 'image/png',
+				'size_mime' => 'image/png',
+				'local'     => array( 'repair.jpg', 'repair-10x10.png' ),
+			)
+		);
+		$this->not_on_cdn['repair.png'] = true;
+
+		$kill = function ( $query ) {
+			if ( false !== strpos( $query, 'repair.png' ) ) {
+				throw new Error( 'Killed' );
+			}
+			return $query;
+		};
+		add_filter( 'query', $kill );
+
+		try {
+			$this->check( $id );
+			$this->fail( 'The run should have been killed.' );
+		} catch ( Error $e ) {
+			$this->assertSame( 'Killed', $e->getMessage() );
+		} finally {
+			remove_filter( 'query', $kill );
+		}
+
+		$this->assertFalse( $this->is_synced( $id ) );
+		$this->assertSame( 'skipped', $this->invoke_private( bunny_net_offload_gelform()->media_handler, 'delete_local_attachment_files', $id ) );
+		$this->assertFileExists( "$this->dir/repair.jpg" );
+	}
+
+	/**
+	 * Final review of #63: a sync may upload and delete a file between the check and the requeue.
+	 */
+	public function test_files_gone_since_the_check_are_not_requeued() {
+		$id = $this->create_image();
+		$this->not_on_cdn['repair-10x10.jpg'] = true;
+
+		// The sync uploads and deletes it while the check waits for the queue lock.
+		$sync = function ( $query ) {
+			if ( false !== strpos( $query, 'IS_USED_LOCK' ) && file_exists( "$this->dir/repair-10x10.jpg" ) ) {
+				unlink( "$this->dir/repair-10x10.jpg" );
+			}
+			return $query;
+		};
+		add_filter( 'query', $sync );
+
+		try {
+			$result = $this->check( $id );
+		} finally {
+			remove_filter( 'query', $sync );
+		}
+
+		$this->assertFalse( $result['requeued'] );
+		$this->assertTrue( $this->is_synced( $id ) );
+		$this->assertSame( array(), get_post_meta( $id, BNOG_Media_Handler::FAILED_FILE_META ) );
+	}
+
+	public function test_size_record_is_left_if_a_sync_couldnt_upload_it() {
+		$id = $this->create_image(
+			array(
+				'size'      => 'repair-10x10.png',
+				'size_mime' => 'image/png',
+				'local'     => array( 'repair-10x10.jpg' ),
+			)
+		);
+		delete_post_meta( $id, '_bnog_cdn_url' );
+		$this->not_on_cdn['repair-10x10.png'] = true;
+
+		$result = $this->check( $id );
+
+		$this->assertFalse( $result['records_fixed'] );
+		$this->assertContains( 'not_uploadable', $this->reasons( $result ) );
+		$this->assertSame( 'repair-10x10.png', wp_get_attachment_metadata( $id, true )['sizes']['thumbnail']['file'] );
+		$this->assertTrue( $this->is_synced( $id ) );
+	}
+
+	/**
+	 * Final review of #63: requeued, then cut off by the time budget, the attachment was never reported.
+	 */
+	public function test_attachment_requeued_before_the_time_budget_is_reported() {
+		$first  = $this->create_image();
+		$second = $this->create_image( array( 'name' => 'repair-b.jpg', 'size' => 'repair-b-10x10.jpg' ) );
+		$this->start_check();
+
+		$this->http_response_code = function ( $url ) {
+			if ( 'repair-b.jpg' === basename( $url ) ) {
+				usleep( 600000 );
+				return 404;
+			}
+			return 200;
+		};
+
+		$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true ) - bunny_net_offload_gelform()->media_handler->get_time_budget() + 0.4;
+		wp_cache_flush();
+		bunny_net_offload_gelform()->repair->process_queue();
+		wp_cache_flush();
+
+		$status = get_option( BNOG_Repair::STATUS_OPTION );
+		$this->assertSame( $second, $status['last_id'] );
+		$this->assertSame( 2, $status['processed'] );
+		$this->assertSame( 1, $status['requeued'] );
+		$this->assertSame( 0, $status['unchecked_in_row'] );
+		$this->assertFalse( $this->is_synced( $second ) );
+	}
+
+	/**
 	 * Review of #63: with the JPEG already on the CDN, the repaired attachment stayed synced
 	 * without CDN URLs, so Delete Local Files would have removed the copies it serves.
 	 */

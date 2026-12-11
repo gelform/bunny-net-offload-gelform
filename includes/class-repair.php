@@ -324,14 +324,28 @@ class BNOG_Repair {
 
                 unset( $status['current'] );
 
-                if ( $this->out_of_time ) {
+                // Out of time: check it again in the next run, unless it was repaired already. A
+                // requeued attachment isn't synced anymore, so the next run wouldn't find it.
+                $repaired = $result['requeued'] || $result['records_fixed'] || $result['mime_fixed'] || $result['references_fixed'];
+
+                if ( $this->out_of_time && ! $repaired ) {
                     update_option( self::STATUS_OPTION, $status, false );
                     $this->schedule_next( 1 );
                     return;
                 }
 
+                // The files not asked about are listed as unchecked, but time isn't the CDN's fault.
+                if ( $this->out_of_time && ! $this->cdn_failed ) {
+                    $result['unchecked'] = false;
+                }
+
                 $status['last_id'] = $attachment_id;
                 update_option( self::STATUS_OPTION, $this->add_result( $status, $attachment_id, $result ), false );
+
+                if ( $this->out_of_time ) {
+                    $this->schedule_next( 1 );
+                    return;
+                }
             }
         } finally {
             $this->release_lock();
@@ -574,6 +588,28 @@ class BNOG_Repair {
             return;
         }
 
+        // Like check_cdn(): without the main file, or a record of it on the CDN, a sync can't
+        // upload the sizes, so they keep their records.
+        if ( ! isset( $renames[ wp_basename( $main_file ) ] ) && ! file_exists( $main_file ) && ! get_post_meta( $attachment_id, '_bnog_cdn_url', true ) ) {
+            foreach ( $renames as $converted ) {
+                $this->add_problem( $result, $converted, 'not_uploadable' );
+            }
+            return;
+        }
+
+        // First of all, so the attachment can't stay synced without CDN URLs if PHP is killed
+        // below: Delete Local Files would then remove the only copies it serves. Whatever the
+        // CDN has under the new names, its URLs now come from a sync.
+        $files = array();
+        foreach ( $renames as $converted ) {
+            $files[] = $dir . '/' . $converted;
+        }
+        if ( ! $this->requeue( $attachment_id, $files ) ) {
+            $this->add_problem( $result, '', 'unchecked' );
+            return;
+        }
+        $result['requeued'] = true;
+
         foreach ( $renames as $png => $converted ) {
             $new_file   = $dir . '/' . $converted;
             $mime_type  = wp_check_filetype( $new_file, wp_get_mime_types() )['type'];
@@ -615,18 +651,6 @@ class BNOG_Repair {
             }
         }
 
-        // Whatever the CDN has under the new names, the attachment's URLs now come from a sync.
-        // Synced without them, Delete Local Files would remove the only copies it serves.
-        $this->requeue(
-            $attachment_id,
-            array_map(
-                function ( $name ) use ( $dir ) {
-                    return $dir . '/' . $name;
-                },
-                array_values( $renames )
-            )
-        );
-        $result['requeued'] = true;
     }
 
     /**
@@ -816,8 +840,9 @@ class BNOG_Repair {
             return;
         }
 
-        $this->requeue( $attachment_id, $to_upload );
-        $result['requeued'] = true;
+        if ( $this->requeue( $attachment_id, $to_upload ) ) {
+            $result['requeued'] = true;
+        }
     }
 
     /**
@@ -825,26 +850,53 @@ class BNOG_Repair {
      *
      * @param int      $attachment_id Attachment ID.
      * @param string[] $files         Local files that are not on the CDN.
+     * @return bool False if it wasn't requeued: the files are gone, or a sync is busy.
      */
     private function requeue( $attachment_id, $files ) {
-        delete_post_meta( $attachment_id, '_bnog_synced' );
+        $media = bunny_net_offload_gelform()->media_handler;
 
-        // Until then visitors get the local copies, see BNOG_URL_Rewriter. The sync replaces this
-        // list, and purges the edge cache, which may have kept the CDN's 404. The rewriter reads
-        // at most BNOG_URL_Rewriter::MAX_FAILED_FILES of these.
-        $recorded = get_post_meta( $attachment_id, BNOG_Media_Handler::FAILED_FILE_META );
-        foreach ( $files as $file ) {
-            $relative = _wp_relative_upload_path( $file );
-            if ( ! in_array( $relative, $recorded, true ) ) {
-                add_post_meta( $attachment_id, BNOG_Media_Handler::FAILED_FILE_META, wp_slash( $relative ) );
-            }
+        // A sync or Delete Local Files may have uploaded and deleted them since they were checked.
+        // Under the queue lock no sync run is busy until this is done.
+        if ( ! $media->hold_queue_lock() ) {
+            return false;
         }
-        bunny_net_offload_gelform()->url_rewriter->clear_failed_files_cache();
 
-        // Not added to a running sync's queue, which that sync may be rewriting: the next
-        // sync finds it, as it isn't synced anymore. The check doesn't start while one runs.
+        try {
+            $files = array_filter(
+                $files,
+                function ( $file ) {
+                    clearstatcache( true, $file );
+                    return file_exists( $file );
+                }
+            );
+
+            if ( ! $files ) {
+                return false;
+            }
+
+            delete_post_meta( $attachment_id, '_bnog_synced' );
+
+            // Until then visitors get the local copies, see BNOG_URL_Rewriter. The sync replaces this
+            // list, and purges the edge cache, which may have kept the CDN's 404. The rewriter reads
+            // at most BNOG_URL_Rewriter::MAX_FAILED_FILES of these.
+            $recorded = get_post_meta( $attachment_id, BNOG_Media_Handler::FAILED_FILE_META );
+            foreach ( $files as $file ) {
+                $relative = _wp_relative_upload_path( $file );
+                if ( ! in_array( $relative, $recorded, true ) ) {
+                    add_post_meta( $attachment_id, BNOG_Media_Handler::FAILED_FILE_META, wp_slash( $relative ) );
+                }
+            }
+            bunny_net_offload_gelform()->url_rewriter->clear_failed_files_cache();
+        } finally {
+            $media->release_queue_lock();
+        }
+
+        // Not added to a running sync's queue, which that sync may be rewriting: the next sync
+        // finds it, as it isn't synced anymore. No sync can start while the check runs.
 
         bunny_net_offload_gelform()->log( sprintf( 'Check Files: attachment %d needs to upload %s.', $attachment_id, implode( ', ', array_map( 'wp_basename', $files ) ) ), 'info' );
+
+        return true;
     }
 
     /**
