@@ -908,7 +908,8 @@ class BNOG_Media_Handler {
      * @return mixed $override.
      */
     public function before_image_edit_saved( $override, $filename, $image, $mime_type, $post_id ) {
-        $this->files_changed( (int) $post_id );
+        // Making the other sizes can take long. Uploading them ends the wait.
+        $this->files_changed( (int) $post_id, self::NEW_IMAGE_WAIT );
 
         return $override;
     }
@@ -924,8 +925,9 @@ class BNOG_Media_Handler {
      * @return int|false $threshold.
      */
     public function before_sizes_made( $threshold, $imagesize, $file, $attachment_id ) {
+        // Scaling a huge image alone can take over a minute. Uploading the files ends the wait.
         if ( $attachment_id ) {
-            $this->files_changed( (int) $attachment_id );
+            $this->files_changed( (int) $attachment_id, self::NEW_IMAGE_WAIT );
         }
 
         return $threshold;
@@ -1003,8 +1005,9 @@ class BNOG_Media_Handler {
      * WordPress is done with it.
      *
      * @param int $attachment_id Attachment ID.
+     * @param int $wait          Seconds the sync leaves it alone, for WordPress to finish.
      */
-    private function files_changed( $attachment_id ) {
+    private function files_changed( $attachment_id, $wait = MINUTE_IN_SECONDS ) {
         if ( $this->syncing || ! $attachment_id || ! bunny_net_offload_gelform()->is_configured() ) {
             return;
         }
@@ -1019,8 +1022,8 @@ class BNOG_Media_Handler {
         delete_post_meta( $attachment_id, '_bnog_synced' );
 
         // More files may follow, such as the other sizes. Never shorten a longer wait.
-        if ( (int) get_post_meta( $attachment_id, self::WAIT_META, true ) < time() + MINUTE_IN_SECONDS ) {
-            $this->set_wait( $attachment_id, MINUTE_IN_SECONDS );
+        if ( (int) get_post_meta( $attachment_id, self::WAIT_META, true ) < time() + $wait ) {
+            $this->set_wait( $attachment_id, $wait );
         }
 
         $this->queue_for_sync( $attachment_id );
@@ -1035,35 +1038,57 @@ class BNOG_Media_Handler {
      * @param int $attachment_id Attachment ID.
      */
     private function queue_for_sync( $attachment_id ) {
-        $queued = in_array( $attachment_id, $this->get_fresh_option( self::QUEUE_OPTION ), true );
-        $this->add_to_queue( $attachment_id );
-
         $status = $this->get_fresh_option( self::STATUS_OPTION );
 
         if ( ! empty( $status['running'] ) ) {
-            if ( ! $queued ) {
+            if ( ! in_array( $attachment_id, $this->get_fresh_option( self::QUEUE_OPTION ), true ) ) {
+                $this->add_to_queue( $attachment_id );
                 $status['total'] = ( isset( $status['total'] ) ? (int) $status['total'] : 0 ) + 1;
                 update_option( self::STATUS_OPTION, $status, false );
             }
             return;
         }
 
+        // Earlier versions left every new upload in the queue, synced long since. A new sync
+        // must not upload those again, or keep IDs of deleted attachments.
+        $queue = array_values( array_unique( array_merge( $this->get_unsynced_in_queue(), array( $attachment_id ) ) ) );
+        update_option( self::QUEUE_OPTION, $queue, false );
+
         // Too many errors: Bunny is probably down. The attachment waits for the next Start Sync.
         if ( ! empty( $status['paused_reason'] ) ) {
             return;
         }
 
-        update_option(
-            self::STATUS_OPTION,
-            array(
-                'total'     => count( $this->get_fresh_option( self::QUEUE_OPTION ) ),
-                'processed' => 0,
-                'errors'    => 0,
-                'running'   => true,
-                'started'   => time(),
-                'sync_id'   => wp_generate_uuid4(),
-            ),
-            false
+        $new_status = array(
+            'total'     => count( $queue ),
+            'processed' => 0,
+            'errors'    => 0,
+            'running'   => true,
+            'started'   => time(),
+            'sync_id'   => wp_generate_uuid4(),
+        );
+
+        // The Status tab still lists what the last sync gave up on, until the next Start Sync.
+        if ( ! empty( $status['gave_up'] ) ) {
+            $new_status['gave_up'] = $status['gave_up'];
+        }
+
+        update_option( self::STATUS_OPTION, $new_status, false );
+    }
+
+    /**
+     * Get the queued attachments that still exist and aren't synced.
+     *
+     * @return int[] Attachment IDs, in queue order.
+     */
+    private function get_unsynced_in_queue() {
+        return array_values(
+            array_filter(
+                array_map( 'intval', $this->get_fresh_option( self::QUEUE_OPTION ) ),
+                function ( $id ) {
+                    return 'attachment' === get_post_type( $id ) && ! get_post_meta( $id, '_bnog_synced', true );
+                }
+            )
         );
     }
 
@@ -1140,26 +1165,33 @@ class BNOG_Media_Handler {
     /**
      * Stop keeping files whose time is up, or that are no longer sizes of their attachment (cron job).
      *
-     * Whatever doesn't fit in the time available waits for the next day.
+     * Whatever doesn't fit in the time available waits for the next day, which goes on
+     * from there (bnog_kept_files_cursor: the last attachment ID looked at).
      */
     public function expire_kept_files() {
         global $wpdb;
 
         $start  = microtime( true );
         $budget = $this->get_time_budget();
-        $offset = 0;
+        $cursor = (int) get_option( 'bnog_kept_files_cursor', 0 );
 
         do {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-            $ids = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s ORDER BY post_id LIMIT 100 OFFSET %d", self::KEPT_FILE_META, $offset ) );
+            $ids = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND post_id > %d ORDER BY post_id LIMIT 100", self::KEPT_FILE_META, $cursor ) );
 
             foreach ( array_map( 'intval', $ids ) as $attachment_id ) {
-                $this->expire_attachment_kept_files( $attachment_id );
-            }
+                if ( microtime( true ) - $start >= $budget ) {
+                    update_option( 'bnog_kept_files_cursor', $cursor, false );
+                    return;
+                }
 
-            // Rows removed in this batch move the rest forward. Some may be skipped until tomorrow.
-            $offset += 100;
-        } while ( 100 === count( $ids ) && microtime( true ) - $start < $budget );
+                $this->expire_attachment_kept_files( $attachment_id );
+                $cursor = $attachment_id;
+            }
+        } while ( 100 === count( $ids ) );
+
+        // All done: start from the beginning next time.
+        delete_option( 'bnog_kept_files_cursor' );
 
         if ( ! $this->get_kept_file_count() ) {
             wp_clear_scheduled_hook( 'bnog_expire_kept_files' );
@@ -1190,10 +1222,14 @@ class BNOG_Media_Handler {
             $delete = file_exists( $file ) && ! bunny_net_offload_gelform()->get_config( 'keep_local_files' );
 
             if ( $delete ) {
-                $safe = $this->may_delete_kept_file( $attachment_id, $file );
+                // The checks take a while (a request to the CDN). Anything that changed in the
+                // meantime, such as a new failed upload of this size, must keep the file.
+                $owners   = array_merge( array( $attachment_id ), $this->get_attachments_sharing_file( $attachment_id ) );
+                $versions = array_map( array( $this, 'get_files_version' ), $owners );
+                $safe     = $this->may_delete_kept_file( $attachment_id, $file );
 
                 // Not now: the attachment may be syncing, or Bunny may be unreachable.
-                if ( null === $safe ) {
+                if ( null === $safe || ( $safe && ! $this->is_kept_file_unchanged( $owners, $versions, $row['file'] ) ) ) {
                     continue;
                 }
                 if ( $safe ) {
@@ -1203,6 +1239,28 @@ class BNOG_Media_Handler {
 
             delete_post_meta( $attachment_id, self::KEPT_FILE_META, wp_slash( $row ) );
         }
+    }
+
+    /**
+     * Whether the attachments with a kept file are still synced, without changes since
+     * their versions were read, and without a failed upload of the file.
+     *
+     * @param int[]    $owners   Attachment IDs.
+     * @param string[] $versions Their files versions, in the same order.
+     * @param string   $file     Path of the file in the uploads folder.
+     * @return bool
+     */
+    private function is_kept_file_unchanged( $owners, $versions, $file ) {
+        foreach ( $owners as $key => $id ) {
+            if ( ! $this->is_still_synced( $id )
+                || $this->get_files_version( $id ) !== $versions[ $key ]
+                || in_array( $file, get_post_meta( $id, self::FAILED_FILE_META ), true )
+            ) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -2238,6 +2296,14 @@ class BNOG_Media_Handler {
 
                 // Not an attempt or an error: it just stays queued.
                 if ( $this->is_awaiting_sizes( $attachment_id ) ) {
+                    continue;
+                }
+
+                // Synced since it was queued, or left over by an earlier version, which kept
+                // every new upload queued. A change would have removed the flag. Only Resize
+                // and Compress Files syncs synced attachments again, on purpose.
+                if ( empty( $status['resize_before_sync'] ) && $this->is_still_synced( $attachment_id ) ) {
+                    $this->remove_from_queue( $attachment_id );
                     continue;
                 }
 
@@ -4184,14 +4250,7 @@ class BNOG_Media_Handler {
 
         // Keep those queued and still unsynced, e.g. because their files changed. The query
         // misses some, such as files of a type that is no longer synced.
-        $queued = array_values(
-            array_filter(
-                array_map( 'intval', $this->get_fresh_option( self::QUEUE_OPTION ) ),
-                function ( $id ) {
-                    return 'attachment' === get_post_type( $id ) && ! get_post_meta( $id, '_bnog_synced', true );
-                }
-            )
-        );
+        $queued = $this->get_unsynced_in_queue();
         $attachments = array_values( array_unique( array_merge( $queued, $attachments ) ) );
 
         if ( empty( $attachments ) ) {

@@ -729,4 +729,230 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 		$this->assertFileExists( $this->dir . '/' . self::THUMB );
 		$this->assertSame( array(), $this->kept_files( $attachment_id ) );
 	}
+
+	/**
+	 * Under 1.0.27, every new upload stayed in the queue after it was synced. The first
+	 * change must not sync those again, or keep IDs of deleted attachments.
+	 */
+	public function test_leftover_queue_is_not_synced_again_on_first_change() {
+		$old           = $this->create_synced_attachment();
+		$attachment_id = $this->create_synced_attachment();
+		update_option( BNOG_Media_Handler::QUEUE_OPTION, array( $old, 123456 ) );
+
+		$this->add_extra_size( $attachment_id );
+
+		$this->assertSame( array( $attachment_id ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertSame( 1, get_option( BNOG_Media_Handler::STATUS_OPTION )['total'] );
+		$this->assertSame( '', get_post_meta( 123456, '_bnog_synced', true ) );
+	}
+
+	/**
+	 * A synced attachment that is still queued, in whatever way, isn't uploaded again.
+	 */
+	public function test_queue_skips_synced_attachment() {
+		$attachment_id = $this->create_synced_attachment();
+		update_option( BNOG_Media_Handler::QUEUE_OPTION, array( $attachment_id ) );
+		update_option( BNOG_Media_Handler::STATUS_OPTION, array( 'running' => true ) );
+
+		$this->run_queue( $attachment_id );
+
+		$this->assertSame( array(), $this->requested_urls( 'PUT' ) );
+		$this->assertSame( array(), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertFalse( get_option( BNOG_Media_Handler::STATUS_OPTION )['running'] );
+	}
+
+	/**
+	 * Resize and Compress Files syncs synced attachments again on purpose.
+	 */
+	public function test_resize_and_compress_still_syncs_synced_attachment() {
+		$attachment_id = $this->create_synced_attachment();
+		update_option( BNOG_Media_Handler::QUEUE_OPTION, array( $attachment_id ) );
+		update_option(
+			BNOG_Media_Handler::STATUS_OPTION,
+			array(
+				'running'            => true,
+				'resize_before_sync' => true,
+			)
+		);
+
+		$this->run_queue( $attachment_id );
+
+		$this->assertContains( self::STORAGE . self::MAIN, $this->requested_urls( 'PUT' ) );
+	}
+
+	/**
+	 * Scaling a huge image can take over a minute. With local files off, a sync in the
+	 * meantime would delete files WordPress is still working with.
+	 */
+	public function test_regenerating_waits_longer_than_a_minute() {
+		$attachment_id = $this->create_synced_attachment();
+		$this->configure_plugin( array( 'keep_local_files' => false ) );
+
+		apply_filters( 'big_image_size_threshold', 2560, array( 640, 480 ), get_attached_file( $attachment_id ), $attachment_id );
+
+		$wait_until = (int) get_post_meta( $attachment_id, BNOG_Media_Handler::WAIT_META, true );
+		$this->assertEqualsWithDelta( time() + BNOG_Media_Handler::NEW_IMAGE_WAIT, $wait_until, 5 );
+
+		// Two minutes later, WordPress is still writing the sizes.
+		update_post_meta( $attachment_id, BNOG_Media_Handler::WAIT_META, $wait_until - 2 * MINUTE_IN_SECONDS );
+		$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true );
+		$this->handler()->process_queue();
+
+		$this->assertSame( array(), $this->requested_urls( 'PUT' ) );
+		$this->assertFileExists( get_attached_file( $attachment_id ) );
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+	}
+
+	/**
+	 * The Status tab keeps showing what the last sync gave up on.
+	 */
+	public function test_automatic_sync_keeps_files_given_up_on() {
+		$attachment_id = $this->create_synced_attachment();
+		update_option(
+			BNOG_Media_Handler::STATUS_OPTION,
+			array(
+				'running' => false,
+				'gave_up' => 3,
+			)
+		);
+
+		$this->add_extra_size( $attachment_id );
+
+		$status = get_option( BNOG_Media_Handler::STATUS_OPTION );
+		$this->assertTrue( $status['running'] );
+		$this->assertSame( 3, $status['gave_up'] );
+	}
+
+	/**
+	 * Add a translation that shares an attachment's files and is synced.
+	 *
+	 * @param int $attachment_id Attachment ID.
+	 * @return int Translation's attachment ID.
+	 */
+	private function add_translation( $attachment_id ) {
+		$translation = self::factory()->attachment->create_object( '2026/12/' . self::MAIN, 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		update_post_meta( $translation, '_wp_attachment_metadata', wp_get_attachment_metadata( $attachment_id, true ) );
+		update_post_meta( $translation, '_bnog_synced', true );
+		update_option( BNOG_Media_Handler::QUEUE_OPTION, array() );
+
+		return $translation;
+	}
+
+	public function data_changes_during_cdn_check() {
+		return array(
+			'upload of the size failed'  => array( 'failed', false ),
+			'files changed'              => array( 'version', false ),
+			'unsynced'                   => array( 'unsynced', false ),
+			'translation failed to upload it' => array( 'failed', true ),
+			'translation changed'        => array( 'version', true ),
+		);
+	}
+
+	/**
+	 * Checking the CDN takes a while. Anything that happens meanwhile can make the file needed again.
+	 *
+	 * @dataProvider data_changes_during_cdn_check
+	 *
+	 * @param string $change         What changes.
+	 * @param bool   $in_translation Whether it happens to a translation sharing the files.
+	 */
+	public function test_expiry_keeps_file_that_is_needed_again_during_the_cdn_check( $change, $in_translation ) {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+		$translation   = $this->add_translation( $attachment_id );
+		$this->expire( $attachment_id );
+		$changed = $in_translation ? $translation : $attachment_id;
+
+		$this->http_response_code = function ( $url, $args ) use ( $change, $changed ) {
+			if ( 'HEAD' === $args['method'] ) {
+				if ( 'failed' === $change ) {
+					add_post_meta( $changed, BNOG_Media_Handler::FAILED_FILE_META, '2026/12/' . self::THUMB );
+				} elseif ( 'version' === $change ) {
+					update_post_meta( $changed, BNOG_Media_Handler::FILES_VERSION_META, 'other request' );
+				} else {
+					delete_post_meta( $changed, '_bnog_synced' );
+				}
+			}
+			return 200;
+		};
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertNotEmpty( $this->requested_urls( 'HEAD' ) );
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+		$this->assertCount( 1, $this->kept_files( $attachment_id ) );
+	}
+
+	/**
+	 * "Restore image" after editing needs the file.
+	 */
+	public function test_expired_file_in_backup_sizes_stays() {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+		update_post_meta( $attachment_id, '_wp_attachment_backup_sizes', array( 'thumbnail-orig' => array( 'file' => self::THUMB ) ) );
+		$this->expire( $attachment_id );
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+		$this->assertSame( array(), $this->kept_files( $attachment_id ) );
+	}
+
+	public function test_expired_file_waits_for_unsynced_translation() {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+		$translation   = $this->add_translation( $attachment_id );
+		delete_post_meta( $translation, '_bnog_synced' );
+		$this->expire( $attachment_id );
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+		$this->assertCount( 1, $this->kept_files( $attachment_id ) );
+	}
+
+	public function test_expired_file_is_deleted_when_translation_is_synced() {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+		$this->add_translation( $attachment_id );
+		$this->expire( $attachment_id );
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertFileDoesNotExist( $this->dir . '/' . self::THUMB );
+		$this->assertSame( array(), $this->kept_files( $attachment_id ) );
+	}
+
+	public function test_expired_file_waits_while_translation_keeps_it() {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+		$translation   = $this->add_translation( $attachment_id );
+		add_post_meta(
+			$translation,
+			BNOG_Media_Handler::KEPT_FILE_META,
+			array(
+				'file'  => '2026/12/' . self::THUMB,
+				'until' => time() + DAY_IN_SECONDS,
+			)
+		);
+		$this->expire( $attachment_id );
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+		$this->assertCount( 1, $this->kept_files( $attachment_id ) );
+	}
+
+	/**
+	 * A run that ran out of time goes on where it stopped, then starts over.
+	 */
+	public function test_expiry_goes_on_where_the_last_run_stopped() {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+		$this->expire( $attachment_id );
+		update_option( 'bnog_kept_files_cursor', $attachment_id );
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertCount( 1, $this->kept_files( $attachment_id ) );
+		$this->assertFalse( get_option( 'bnog_kept_files_cursor' ) );
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertSame( array(), $this->kept_files( $attachment_id ) );
+	}
 }
