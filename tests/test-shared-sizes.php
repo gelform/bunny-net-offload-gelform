@@ -117,6 +117,7 @@ class BNOG_Test_Shared_Sizes extends BNOG_Unit_Test_Case {
 		$this->assertEmpty( $this->requested_urls( 'DELETE' ), 'Old PNGs stay on the CDN until the cleanup.' );
 
 		// Each old PNG is deleted once, also the one the sizes share.
+		$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true ); // As in a new cron request.
 		bunny_net_offload_gelform()->media_handler->delete_replaced_files();
 		$this->assertEqualsCanonicalizing(
 			array( 'bnog-shared.png', 'bnog-shared-150x150.png', 'bnog-shared-300x200.png', 'bnog-shared-768x512.png', 'bnog-shared-360x240.png' ),

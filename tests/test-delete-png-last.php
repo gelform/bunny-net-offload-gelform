@@ -251,6 +251,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 			}
 		}
 		wp_cache_flush();
+		$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true ); // As in a new cron request.
 		bunny_net_offload_gelform()->media_handler->delete_replaced_files();
 		wp_cache_flush();
 	}
@@ -648,7 +649,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 				update_post_meta( $ids[1], '_bnog_cdn_url', 'https://test-zone.b-cdn.net/wp-content/uploads/2026/12/pnglast.png' );
 				break;
 			case 'failed search':
-				$this->fail_query( '/^SELECT ID .*post_content LIKE/s' );
+				$this->fail_query( '/^SELECT (1|ID) FROM \S+posts WHERE \(?post_content LIKE/' );
 				break;
 			case 'new reference':
 				$posts[] = self::factory()->post->create( array( 'post_content' => self::URL . 'pnglast.png' ) );
@@ -715,12 +716,69 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 		$this->assertArrayHasKey( 'pnglast-10x10.png', $this->uploaded );
 		$this->assert_visitors_get_files( $posts );
 
-		$this->http_response_code = 200;
+		// Tried again a day later, not at every run.
+		$this->assertEqualsWithDelta( time() + DAY_IN_SECONDS, $this->get_pending_records()[ $ids[0] ]['pnglast-10x10.png']['delete_after'], 5 );
 		$this->run_cleanup( false );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast-10x10.png' ) );
+
+		$this->http_response_code = 200;
+		$this->run_cleanup();
 
 		$this->assertCount( 2, $this->requested_urls( 'DELETE', '/pnglast-10x10.png' ) );
 		$this->assertArrayNotHasKey( 'pnglast-10x10.png', $this->uploaded );
 		$this->assertSame( array(), $this->get_pending_records() );
+	}
+
+	/**
+	 * Files that have to wait are checked again a day later, so they can't use up every run.
+	 *
+	 * @testWith ["unsynced"]
+	 *           ["translation's CDN URL"]
+	 *           ["failed search"]
+	 *
+	 * @param string $change Why they wait.
+	 */
+	public function test_waiting_files_are_put_off_a_day( $change ) {
+		list( $ids ) = $this->convert_synced_image();
+		if ( 'unsynced' === $change ) {
+			delete_post_meta( $ids[0], '_bnog_synced' );
+		} elseif ( 'failed search' === $change ) {
+			$this->fail_query( '/^SELECT 1 FROM \S+posts WHERE \(post_content LIKE/' );
+		} else {
+			update_post_meta( $ids[1], '_bnog_cdn_url', 'https://test-zone.b-cdn.net/wp-content/uploads/2026/12/pnglast.png' );
+			update_post_meta( $ids[1], '_bnog_cdn_url_small', 'https://test-zone.b-cdn.net/wp-content/uploads/2026/12/pnglast-10x10.png' );
+		}
+
+		$this->run_cleanup();
+
+		$this->assertSame( array(), $this->requested_urls( 'DELETE' ) );
+		foreach ( $this->get_pending_records()[ $ids[0] ] as $record ) {
+			$this->assertEqualsWithDelta( time() + DAY_IN_SECONDS, $record['delete_after'], 5 );
+		}
+	}
+
+	/**
+	 * An attachment's files are searched for together, and only updated if something was found.
+	 */
+	public function test_one_search_for_all_files_of_an_attachment() {
+		list( $ids, $posts ) = $this->convert_synced_image();
+		$searches            = array();
+		add_filter(
+			'query',
+			function ( $query ) use ( &$searches ) {
+				if ( preg_match( '/^SELECT (1|ID) FROM \S+posts WHERE \(?post_content LIKE/', $query, $matches ) ) {
+					$searches[] = $matches[1];
+				}
+				return $query;
+			}
+		);
+
+		$this->run_cleanup();
+
+		$this->assertSame( array( '1' ), $searches );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast-10x10.png' ) );
+		$this->assert_visitors_get_files( $posts );
 	}
 
 	/**
@@ -863,6 +921,169 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 			$this->assertGreaterThan( 'query' === $hook ? 50 : 2, $kills );
 			$this->assertLessThan( 1000, $nth );
 		}
+	}
+
+	/**
+	 * With no grace period, run the cleanup right after a sync of synced PNGs was killed at
+	 * any query, and again after the next sync. It never deletes what visitors need.
+	 *
+	 * @testWith [true]
+	 *           [false]
+	 *
+	 * @param bool $keep_local_files Whether local files are kept.
+	 */
+	public function test_cleanup_right_after_a_kill( $keep_local_files ) {
+		global $wpdb;
+
+		$this->configure_plugin(
+			array(
+				'convert_png_to_jpg' => true,
+				'keep_local_files'   => $keep_local_files,
+			)
+		);
+		add_filter( 'bnog_replaced_file_grace_period', '__return_zero' );
+		$kills = 0;
+
+		for ( $nth = 1; $nth < 1000; $nth++ ) {
+			$wpdb->query( 'SAVEPOINT pnglast' );
+			$this->uploaded = array();
+			$posts          = $this->create_posts();
+			$ids            = array( $this->create_image(), $this->create_image( false ) );
+			$this->put_pngs_on_cdn( $ids );
+			foreach ( $ids as $id ) {
+				update_post_meta( $id, '_bnog_synced', true );
+			}
+			$this->start_sync( array( $ids[0] ) );
+
+			$values = array();
+			$record = function ( $value ) use ( &$values ) {
+				$values[] = $value;
+				return $value;
+			};
+			add_filter( 'query', $record, 5 );
+			$finished = $this->run_cron_killed_at( '//', $nth );
+			remove_filter( 'query', $record, 5 );
+			$reached = count( $values ) >= $nth;
+			$message = "killed at $nth: " . ( $reached ? substr( preg_replace( '/\s+/', ' ', $values[ $nth - 1 ] ), 0, 300 ) : 'never' );
+
+			// The image processor catches errors while it saves the JPEG, unlike a real kill.
+			if ( $finished && $reached ) {
+				$this->delete_files();
+				$wpdb->query( 'ROLLBACK TO SAVEPOINT pnglast' );
+				wp_cache_flush();
+				continue;
+			}
+
+			if ( ! $finished ) {
+				++$kills;
+
+				// Between a kill and the next sync, links may already go to a JPEG that isn't
+				// uploaded yet (a known issue). Then the cleanup must not delete anything at all.
+				try {
+					$this->assert_visitors_get_files( $posts );
+					$broken = false;
+				} catch ( \PHPUnit\Framework\AssertionFailedError $e ) {
+					$broken = true;
+				}
+				$before = array_keys( $this->uploaded );
+				$this->run_cleanup( false );
+				if ( $broken ) {
+					$this->assertSame( $before, array_keys( $this->uploaded ), "$message: deleted while links are broken" );
+				} else {
+					$this->assert_visitors_get_files( $posts, "$message, after the cleanup" );
+				}
+				$this->assert_cdn_urls_valid( $ids, "$message, after the cleanup" );
+
+				$this->start_sync( array( $ids[0] ) );
+				$this->assertTrue( $this->run_cron(), $message );
+				$this->run_cleanup( false );
+				$this->assert_cdn_urls_valid( $ids, "$message, at the end" );
+				$this->assert_visitors_get_files( $posts, "$message, at the end" );
+			}
+
+			$this->delete_files();
+			$wpdb->query( 'ROLLBACK TO SAVEPOINT pnglast' );
+			wp_cache_flush();
+
+			if ( $finished ) {
+				break;
+			}
+		}
+		$this->assertGreaterThan( 20, $kills );
+		$this->assertLessThan( 1000, $nth );
+	}
+
+	/**
+	 * Kill the cleanup itself at every query, then run it again.
+	 *
+	 * @testWith [true]
+	 *           [false]
+	 *
+	 * @param bool $keep_local_files Whether local files are kept.
+	 */
+	public function test_cleanup_killed_at_any_point( $keep_local_files ) {
+		global $wpdb;
+
+		$kills = 0;
+
+		for ( $nth = 1; $nth < 500; $nth++ ) {
+			$wpdb->query( 'SAVEPOINT pnglast' );
+			$this->uploaded      = array();
+			$this->http_requests = array();
+			list( $ids, $posts ) = $this->convert_synced_image();
+			$this->configure_plugin(
+				array(
+					'convert_png_to_jpg' => true,
+					'keep_local_files'   => $keep_local_files,
+				)
+			);
+			foreach ( $this->get_pending_records() as $id => $records ) {
+				foreach ( $records as $record ) {
+					update_post_meta( $id, '_bnog_converted_png', array_merge( $record, array( 'delete_after' => time() - 1 ) ), $record );
+				}
+			}
+			wp_cache_flush();
+
+			$count = 0;
+			$kill  = function ( $query ) use ( $nth, &$count ) {
+				if ( ++$count === $nth ) {
+					throw new Error( 'killed' );
+				}
+				return $query;
+			};
+			add_filter( 'query', $kill );
+			$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true );
+			try {
+				bunny_net_offload_gelform()->media_handler->delete_replaced_files();
+				$finished = true;
+			} catch ( Error $e ) {
+				$this->assertSame( 'killed', $e->getMessage(), $e );
+				$finished = false;
+			}
+			remove_filter( 'query', $kill );
+			wp_cache_flush();
+			$message = "cleanup killed at $nth";
+
+			$this->assert_cdn_urls_valid( $ids, $message );
+			$this->assert_visitors_get_files( $posts, $message );
+
+			$this->run_cleanup();
+			$this->assert_cdn_urls_valid( $ids, "$message, at the end" );
+			$this->assert_visitors_get_files( $posts, "$message, at the end" );
+			$this->assertSame( array(), preg_grep( '/\.png$/', array_keys( $this->uploaded ) ), $message );
+			$this->assertSame( array(), $this->get_pending_records(), $message );
+
+			$kills += (int) ! $finished;
+			$this->delete_files();
+			$wpdb->query( 'ROLLBACK TO SAVEPOINT pnglast' );
+			wp_cache_flush();
+
+			if ( $finished ) {
+				break;
+			}
+		}
+		$this->assertGreaterThan( 5, $kills );
+		$this->assertLessThan( 500, $nth );
 	}
 
 	/**
