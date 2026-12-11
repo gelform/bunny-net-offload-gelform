@@ -49,6 +49,10 @@
             // Stop buttons (Status tab and Bulk Image Processing)
             $('.bnog-stop-bulk-btn').on('click', this.handleStopBulk);
 
+            // Check Files: start or continue, and stop
+            $('#bnog-check-files-btn').on('click', this.handleCheckFiles);
+            $('.bnog-stop-check-btn').on('click', this.handleStopCheck);
+
             // Refresh buttons reload the current URL so JS-updated tab state
             // is preserved across reload. See handleRefresh for details.
             $(document).on('click', '.bnog-refresh-btn', this.handleRefresh);
@@ -418,6 +422,100 @@
                         if ($btn.closest('.bnog-resize-compress-section').length) {
                             window.location.hash = 'bnog-bulk-processing';
                         }
+                        window.location.reload();
+                    } else {
+                        alert(response.data.message || bnogAdmin.strings.error);
+                        $btn.prop('disabled', false).html(originalHtml);
+                    }
+                },
+                error: function() {
+                    alert(bnogAdmin.strings.error);
+                    $btn.prop('disabled', false).html(originalHtml);
+                }
+            });
+        },
+
+        /**
+         * Handle Check Files button click: start a check, or continue a paused one.
+         *
+         * @param {Event} e Click event.
+         */
+        handleCheckFiles: function(e) {
+            e.preventDefault();
+
+            var $btn = $(this);
+            var $section = $btn.closest('.bnog-check-files-section');
+            var $spinner = $section.find('.spinner');
+            var $message = $section.find('.bnog-status-message');
+
+            $btn.prop('disabled', true);
+            $spinner.addClass('is-active');
+            $message.text(bnogAdmin.strings.checkingFiles).removeClass('success error');
+
+            $.ajax({
+                url: bnogAdmin.ajaxUrl,
+                type: 'POST',
+                data: {
+                    action: 'bnog_check_files',
+                    nonce: bnogAdmin.nonce,
+                    'continue': $btn.data('continue') ? 1 : 0
+                },
+                success: function(response) {
+                    $spinner.removeClass('is-active');
+
+                    if (response.success) {
+                        $message.text(response.data.message);
+
+                        // Nothing was queued, so there is no progress to show
+                        if (!response.data.total) {
+                            $btn.prop('disabled', false);
+                            return;
+                        }
+
+                        $message.addClass('success');
+                        setTimeout(function() {
+                            window.location.hash = 'bnog-check-files';
+                            window.location.reload();
+                        }, 1500);
+                    } else {
+                        $message.text(response.data.message || bnogAdmin.strings.error).addClass('error');
+                        $btn.prop('disabled', false);
+                    }
+                },
+                error: function() {
+                    $spinner.removeClass('is-active');
+                    $btn.prop('disabled', false);
+                    $message.text(bnogAdmin.strings.error).addClass('error');
+                }
+            });
+        },
+
+        /**
+         * Handle the Stop button of Check Files.
+         *
+         * @param {Event} e Click event.
+         */
+        handleStopCheck: function(e) {
+            e.preventDefault();
+
+            if (!confirm(bnogAdmin.strings.confirmStopCheck)) {
+                return;
+            }
+
+            var $btn = $(this);
+            var originalHtml = $btn.html();
+            $btn.prop('disabled', true).text(bnogAdmin.strings.stopping);
+
+            $.ajax({
+                url: bnogAdmin.ajaxUrl,
+                type: 'POST',
+                data: {
+                    action: 'bnog_stop_check_files',
+                    nonce: bnogAdmin.nonce
+                },
+                success: function(response) {
+                    if (response.success) {
+                        window.location.hash = 'bnog-check-files';
                         window.location.reload();
                     } else {
                         alert(response.data.message || bnogAdmin.strings.error);

@@ -86,6 +86,13 @@ final class Bunny_Net_Offload_Gelform {
     public $url_rewriter;
 
     /**
+     * Check Files.
+     *
+     * @var BNOG_Repair
+     */
+    public $repair;
+
+    /**
      * Admin handler.
      *
      * @var BNOG_Admin
@@ -130,6 +137,7 @@ final class Bunny_Net_Offload_Gelform {
         require_once BNOG_PLUGIN_DIR . 'includes/class-image-processor.php';
         require_once BNOG_PLUGIN_DIR . 'includes/class-media-handler.php';
         require_once BNOG_PLUGIN_DIR . 'includes/class-url-rewriter.php';
+        require_once BNOG_PLUGIN_DIR . 'includes/class-repair.php';
         require_once BNOG_PLUGIN_DIR . 'includes/class-admin.php';
         require_once BNOG_PLUGIN_DIR . 'includes/class-github-updater.php';
     }
@@ -144,6 +152,7 @@ final class Bunny_Net_Offload_Gelform {
         $this->image_processor = new BNOG_Image_Processor();
         $this->media_handler   = new BNOG_Media_Handler();
         $this->url_rewriter    = new BNOG_URL_Rewriter();
+        $this->repair          = new BNOG_Repair();
         $this->admin           = new BNOG_Admin();
         $this->updater         = new BNOG_GitHub_Updater();
     }
@@ -208,6 +217,7 @@ final class Bunny_Net_Offload_Gelform {
     public function deactivate() {
         // Clear scheduled events.
         wp_clear_scheduled_hook( 'bnog_process_queue' );
+        wp_clear_scheduled_hook( 'bnog_process_repair_queue' );
     }
 
     /**
