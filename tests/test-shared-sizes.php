@@ -112,7 +112,11 @@ class BNOG_Test_Shared_Sizes extends BNOG_Unit_Test_Case {
 
 		$this->assert_sizes_converted( $attachment_id );
 		$this->assert_each_file_uploaded_once( $attachment_id );
-		$this->assertEmpty( $this->requested_urls( 'DELETE' ), 'Old PNGs must stay in CDN storage.' );
+		// Each old PNG is deleted once, also the one the sizes share.
+		$this->assertEqualsCanonicalizing(
+			array( 'bnog-shared.png', 'bnog-shared-150x150.png', 'bnog-shared-300x200.png', 'bnog-shared-768x512.png', 'bnog-shared-360x240.png' ),
+			array_map( 'basename', $this->requested_urls( 'DELETE' ) )
+		);
 	}
 
 	/**

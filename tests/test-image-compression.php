@@ -1180,19 +1180,20 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 				return array( 'image/jpeg' => "image/$format" );
 			}
 		);
-		$jpeg   = $this->photo( 'photo.jpg' );
-		$before = md5_file( $jpeg );
-		$png    = $this->photo( 'drawing.png' );
+		$jpeg = $this->photo( 'photo.jpg' );
+		$png  = $this->photo( 'drawing.png' );
 
 		$this->assertSame( $this->dir . "/photo.$format", $this->processor->process( $jpeg ) );
 		$this->assertSame( $this->dir . "/drawing.$format", $this->processor->process( $png ) );
 
-		$this->assertEqualsCanonicalizing( array( $this->dir . "/drawing.$format", $jpeg, $this->dir . "/photo.$format" ), glob( $this->dir . '/*' ) );
-		$this->assertSame( $before, md5_file( $jpeg ) );
+		// Without a caller to update references, the old files go, as for a converted PNG.
+		$this->assertEqualsCanonicalizing( array( $this->dir . "/drawing.$format", $this->dir . "/photo.$format" ), glob( $this->dir . '/*' ) );
 		$this->assertSame( "image/$format", wp_get_image_mime( $this->dir . "/photo.$format" ) );
 
 		// An incomplete file has the new extension too, and must be removed as well.
 		unlink( $this->dir . "/photo.$format" );
+		$jpeg   = $this->photo( 'photo.jpg' );
+		$before = md5_file( $jpeg );
 		add_filter(
 			'image_make_intermediate_size',
 			function ( $file ) {
@@ -1203,6 +1204,7 @@ class BNOG_Test_Image_Compression extends BNOG_Unit_Test_Case {
 		);
 		$this->assertWPError( $this->processor->process( $jpeg ) );
 		$this->assertSame( array( $this->dir . "/drawing.$format", $jpeg ), glob( $this->dir . '/*' ) );
+		$this->assertSame( $before, md5_file( $jpeg ) );
 	}
 
 	/**

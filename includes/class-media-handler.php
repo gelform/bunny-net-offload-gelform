@@ -81,10 +81,11 @@ class BNOG_Media_Handler {
     const FAILED_FILE_META = '_bnog_failed_file';
 
     /**
-     * Post meta, one row per file: a PNG converted to JPEG whose references are still being
-     * updated. Names of the 'old' and 'new' file, and the 'hash' of the old one. The PNG is
-     * deleted last, so nothing breaks if PHP is killed before that. It is 'kept' if something
-     * still needs it after the update.
+     * Post meta, one row per file: a file saved under a new name whose references are still
+     * being updated, such as a PNG converted to JPEG or an image the site maps to another
+     * format. Names of the 'old' and 'new' file, and the 'hash' of the old one. The old file
+     * is deleted last, locally and from the CDN, so nothing breaks if PHP is killed before
+     * that. It is 'kept' if something still needs it after the update.
      *
      * @var string
      */
@@ -2194,15 +2195,15 @@ class BNOG_Media_Handler {
         }
 
         $process_options = array(
-            'attachment_id'    => $attachment_id,
-            'on_png_converted' => function ( $png, $new_file ) use ( $attachment_id ) {
+            'attachment_id' => $attachment_id,
+            'on_converted'  => function ( $old_file, $new_file ) use ( $attachment_id ) {
                 $record = array(
-                    'old'  => wp_basename( $png ),
+                    'old'  => wp_basename( $old_file ),
                     'new'  => wp_basename( $new_file ),
-                    'hash' => md5_file( $png ),
+                    'hash' => md5_file( $old_file ),
                     'kept' => false,
                 );
-                // A record of an earlier attempt names a JPEG that was never used.
+                // A record of an earlier attempt names a file that was never used.
                 foreach ( wp_list_filter( get_post_meta( $attachment_id, self::CONVERTED_PNG_META ), array( 'old' => $record['old'] ) ) as $outdated ) {
                     delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $outdated ) );
                 }
@@ -2515,7 +2516,8 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Update the references to a file that got a new name, then delete it if it is a converted PNG.
+     * Update the references to a file that got a new name. If it was recorded as replaced, also
+     * delete it from the CDN and locally, unless something still needs it.
      *
      * @param string $old_file      Old file path.
      * @param string $new_file      New file path, in the same directory.
@@ -2542,8 +2544,19 @@ class BNOG_Media_Handler {
                 return $this->keep_png( $attachment_id, $record ) ? null : $error;
             }
 
-            // Remove the record first. The other way round, a new upload could get the name of the
-            // deleted PNG and be taken for it.
+            // The CDN copy goes before the record: if PHP is killed in between, the next sync
+            // repeats this. Purged by its own URL, as the attachment may not have been
+            // uploaded before.
+            $storage     = bunny_net_offload_gelform()->storage;
+            $remote_path = $storage->path_to_remote_path( $old_file );
+            $deleted     = $storage->delete( $remote_path );
+            if ( is_wp_error( $deleted ) ) {
+                return new WP_Error( 'bnog_old_file_not_deleted', sprintf( 'Could not delete %s from the CDN: %s', $record['old'], $deleted->get_error_message() ) );
+            }
+            bunny_net_offload_gelform()->api->purge_url( $storage->get_cdn_url( $remote_path ), true );
+
+            // Remove the record before the file. The other way round, a new upload could get the
+            // name of the deleted file and be taken for it.
             if ( ! delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) ) ) {
                 return $error;
             }
@@ -2587,8 +2600,8 @@ class BNOG_Media_Handler {
                     $metadata['file'] = _wp_relative_upload_path( $new_file );
                     wp_update_attachment_metadata( $attachment_id, $metadata );
                 }
-                if ( 'image/png' === get_post_mime_type( $attachment_id ) ) {
-                    $file_type = wp_check_filetype( $new_file, wp_get_mime_types() );
+                $file_type = wp_check_filetype( $new_file, wp_get_mime_types() );
+                if ( $file_type['type'] && get_post_mime_type( $attachment_id ) !== $file_type['type'] ) {
                     wp_update_post( array( 'ID' => $attachment_id, 'post_mime_type' => $file_type['type'] ) );
                 }
                 $this->update_attachment_dimensions( $attachment_id, $new_file );

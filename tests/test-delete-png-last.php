@@ -26,7 +26,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	private $dir;
 
 	/**
-	 * Names of the files that were uploaded successfully, as keys.
+	 * Names of the files on the CDN: uploaded successfully and not deleted since, as keys.
 	 *
 	 * @var array
 	 */
@@ -52,6 +52,8 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 		$response = parent::intercept_http( $preempt, $args, $url );
 		if ( 'PUT' === $args['method'] && 200 === $response['response']['code'] ) {
 			$this->uploaded[ basename( $url ) ] = true;
+		} elseif ( 'DELETE' === $args['method'] && in_array( $response['response']['code'], array( 200, 404 ), true ) ) {
+			unset( $this->uploaded[ basename( $url ) ] );
 		}
 		return $response;
 	}
@@ -281,6 +283,9 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 			$message
 		);
 		$this->assertSame( 0, $this->count_records(), $message );
+
+		// The old files are gone from the CDN too.
+		$this->assertSame( array(), array_diff( preg_grep( '/^pnglast/', array_keys( $this->uploaded ) ), array( $main, $size ) ), $message );
 	}
 
 	/**
@@ -347,10 +352,9 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * Sites can map JPEG to another format. The original of a resized image then stays on
-	 * disk, unlike a PNG that is converted.
+	 * Sites can map JPEG to another format. The original of a resized image is then replaced
+	 * like a PNG that is converted: locally, and on the CDN if it was synced before.
 	 *
-	 * @group same-as-1.0.26
 	 * @testWith ["jpg"]
 	 *           ["png"]
 	 *
@@ -375,16 +379,125 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 		);
 		$posts = $this->create_posts( $ext );
 		$ids   = array( $this->create_image( true, $ext ), $this->create_image( false, $ext ) );
+		$this->start_sync( array( $ids[0] ), false );
+		$this->assertTrue( $this->run_cron() );
+		$this->assertArrayHasKey( "pnglast.$ext", $this->uploaded );
 		$this->start_sync( array( $ids[0] ) );
 
 		$this->assertTrue( $this->run_cron() );
 
 		$this->assert_converted( $ids, $posts, '', 'webp' );
-		$this->assertSame( 'jpg' === $ext, file_exists( "$this->dir/pnglast.$ext" ) );
-		$this->assertSame( 'jpg' === $ext, file_exists( "$this->dir/pnglast-10x10.$ext" ) );
+		$this->assertSame( array(), glob( "$this->dir/pnglast*.$ext" ) );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', "/pnglast.$ext" ) );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', "/pnglast-10x10.$ext" ) );
 		$this->assert_local_files_exist( $posts, $ids );
 		$this->assert_visitors_get_files( $posts );
 		$this->assertSame( '1', get_post_meta( $ids[0], '_bnog_synced', true ) );
+	}
+
+	/**
+	 * A later sync finishes the update of the attachment's type, also when it wasn't a PNG.
+	 */
+	public function test_mapped_format_killed_before_the_type_is_updated() {
+		if ( ! wp_image_editor_supports( array( 'mime_type' => 'image/webp' ) ) ) {
+			$this->markTestSkipped( 'No WebP support.' );
+		}
+		$this->configure_plugin( array( 'max_width' => 8, 'max_height' => 8 ) );
+		add_filter(
+			'image_editor_output_format',
+			function () {
+				return array( 'image/jpeg' => 'image/webp' );
+			}
+		);
+		$posts = $this->create_posts( 'jpg' );
+		$id    = $this->create_image( true, 'jpg' );
+		$this->start_sync( array( $id ) );
+
+		$this->assertFalse( $this->run_cron_killed_at( "/^UPDATE \\S+posts\\S* SET .*post_mime_type\\S* = 'image\\/webp'/s" ) );
+		$this->assertSame( 'image/jpeg', get_post_mime_type( $id ) );
+		$this->assertTrue( $this->run_cron() );
+
+		$this->assert_converted( array( $id ), $posts, '', 'webp' );
+		$this->assertSame( 'image/webp', get_post_mime_type( $id ) );
+		$this->assertSame( array(), glob( "$this->dir/pnglast*.jpg" ) );
+	}
+
+	/**
+	 * PNGs already on the CDN are deleted there too, once nothing needs them.
+	 *
+	 * Regression: they stayed on the CDN, even after the attachment was deleted.
+	 */
+	public function test_png_already_on_the_cdn_is_deleted() {
+		$posts = $this->create_posts();
+		$ids   = array( $this->create_image(), $this->create_image( false ) );
+		$this->start_sync( array( $ids[0] ), false );
+		$this->assertTrue( $this->run_cron() );
+		$this->assertSame( array( 'pnglast.png', 'pnglast-10x10.png' ), array_keys( $this->uploaded ) );
+		$this->start_sync( array( $ids[0] ) );
+
+		$this->assertTrue( $this->run_cron() );
+
+		$this->assert_converted( $ids, $posts );
+		$this->assertEqualsCanonicalizing( array( wp_basename( get_attached_file( $ids[0] ) ), wp_get_attachment_metadata( $ids[0] )['sizes']['small']['file'] ), array_keys( $this->uploaded ) );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast-10x10.png' ) );
+		$this->assertCount( 1, $this->requested_urls( 'POST', 'pnglast.png' ) );
+		$this->assertCount( 1, $this->requested_urls( 'POST', 'pnglast-10x10.png' ) );
+		$this->assert_visitors_get_files( $posts );
+	}
+
+	/**
+	 * A PNG that is still needed stays on the CDN, while the others go.
+	 */
+	public function test_kept_png_stays_on_the_cdn() {
+		$posts = $this->create_posts();
+		$id    = $this->create_image();
+		add_post_meta( $posts[0], '_fl_builder_data', array( self::URL . 'pnglast.png' ) );
+		$this->start_sync( array( $id ), false );
+		$this->assertTrue( $this->run_cron() );
+		$this->start_sync( array( $id ) );
+
+		$this->assertTrue( $this->run_cron() );
+
+		$this->assert_kept( $id, 1 );
+		$this->assertSame( array(), $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+		$this->assertArrayNotHasKey( 'pnglast-10x10.png', $this->uploaded );
+		$this->assertFileDoesNotExist( $this->dir . '/pnglast-10x10.png' );
+	}
+
+	/**
+	 * A PNG that could not be deleted from the CDN is tried again, and kept locally until then.
+	 *
+	 * @testWith [403]
+	 *           [500]
+	 *
+	 * @param int $code Response to the deletion.
+	 */
+	public function test_failed_cdn_deletion_is_repeated( $code ) {
+		$posts = $this->create_posts();
+		$id    = $this->create_image();
+		$this->start_sync( array( $id ), false );
+		$this->assertTrue( $this->run_cron() );
+		$this->start_sync( array( $id ) );
+		$this->http_response_code = function ( $url, $args ) use ( $code ) {
+			return 'DELETE' === $args['method'] && false !== strpos( $url, '/pnglast.png' ) ? $code : 200;
+		};
+
+		$this->assertTrue( $this->run_cron() );
+
+		$this->assertSame( '', get_post_meta( $id, '_bnog_synced', true ) );
+		$this->assertSame( 1, $this->count_records() );
+		$this->assertFileExists( $this->dir . '/pnglast.png' );
+		$this->assertArrayHasKey( 'pnglast.png', $this->uploaded );
+		$this->assert_local_files_exist( $posts, array( $id ) );
+		$this->assert_visitors_get_files( $posts );
+
+		$this->http_response_code = 200;
+		$this->assertTrue( $this->run_cron() );
+
+		$this->assert_converted( array( $id ), $posts );
+		$this->assertSame( array(), glob( $this->dir . '/pnglast*.png' ) );
+		$this->assertSame( '1', get_post_meta( $id, '_bnog_synced', true ) );
 	}
 
 	/**
