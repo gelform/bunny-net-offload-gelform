@@ -105,6 +105,14 @@ class BNOG_Media_Handler {
     const PARTLY_UPLOADED = 'bnog_partly_uploaded';
 
     /**
+     * Error code, and _bnog_sync_skipped reason, if a file was found under the other Unicode
+     * form of its name, but another attachment uses the stored name.
+     *
+     * @var string
+     */
+    const NAME_IN_USE = 'bnog_name_in_use';
+
+    /**
      * Metadata keys naming the video an animated GIF was converted to in the browser, and
      * its poster image (WP 7.1+). Their URLs are built from the folder of the GIF's URL.
      *
@@ -720,7 +728,7 @@ class BNOG_Media_Handler {
         $storage          = bunny_net_offload_gelform()->storage;
         $keep_local_files = (bool) bunny_net_offload_gelform()->get_config( 'keep_local_files' );
         $main_file        = get_attached_file( $attachment_id );
-        $has_main_file    = $this->use_stored_name( $attachment_id, $main_file );
+        $has_main_file    = true === $this->use_stored_name( $attachment_id, $main_file );
         $cdn_url          = get_post_meta( $attachment_id, '_bnog_cdn_url', true );
         $metadata         = $this->add_companions_to_sizes( $metadata );
         $cdn_urls         = array(); // Filename => CDN URL or WP_Error.
@@ -755,10 +763,16 @@ class BNOG_Media_Handler {
                 continue;
             }
 
-            $thumb_file = dirname( $main_file ) . '/' . $size_data['file'];
+            $thumb_file       = dirname( $main_file ) . '/' . $size_data['file'];
+            $thumb_file_state = $this->use_stored_name( $attachment_id, $thumb_file );
 
-            if ( ! $this->use_stored_name( $attachment_id, $thumb_file ) ) {
+            if ( ! $thumb_file_state || $this->is_on_cdn_already( $attachment_id, $size_name, $thumb_file, $thumb_file_state ) ) {
                 continue;
+            }
+
+            // On disk under another name only: counts as failed, so nothing is deleted.
+            if ( is_wp_error( $thumb_file_state ) ) {
+                $cdn_urls[ $size_data['file'] ] = $thumb_file_state;
             }
 
             // Sizes with the same dimensions share one file.
@@ -876,11 +890,13 @@ class BNOG_Media_Handler {
      *
      * A file found only under the other Unicode form of its name is renamed. The site's
      * URLs and the CDN path both use the stored name, and so does every later step of a
-     * sync, such as resizing and deleting local copies.
+     * sync, such as resizing and deleting local copies. If another attachment uses the
+     * name on disk, the file gets the stored name as well, and keeps the other one.
      *
      * @param int    $attachment_id Attachment ID.
      * @param string $file          Path WordPress stored.
-     * @return bool Whether the file exists under that path now.
+     * @return bool|WP_Error Whether the file exists under that path now. WP_Error if it
+     *                       exists under the other form only, and can't be given the stored name.
      */
     private function use_stored_name( $attachment_id, $file ) {
         $found = $this->find_local_file( $file );
@@ -889,22 +905,178 @@ class BNOG_Media_Handler {
             return '' !== $found;
         }
 
-        // Another attachment may use the file by the name it has on disk.
-        if ( $this->get_filenames_used_elsewhere( $attachment_id, array( wp_basename( $found ) ) ) ) {
-            bunny_net_offload_gelform()->log( sprintf( 'Not renaming %s for attachment %d: another attachment uses that name.', $found, $attachment_id ), 'warning' );
-            return false;
+        $stored     = wp_basename( $file );
+        $users      = $this->get_name_users( $attachment_id, array( $stored, wp_basename( $found ) ) );
+        $keep_found = false;
+
+        if ( false === $users ) {
+            return new WP_Error( self::NAME_IN_USE, 'Could not check whether other attachments use the file name.' );
         }
 
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
-        if ( ! @rename( $found, $file ) ) {
-            bunny_net_offload_gelform()->log( sprintf( 'Could not rename %s to the name stored for attachment %d.', $found, $attachment_id ), 'warning' );
-            return false;
+        foreach ( $users as $user ) {
+            foreach ( $user['names'] as $name ) {
+                if ( $this->lowercase_name( $name ) !== $this->lowercase_name( $stored ) ) {
+                    $keep_found = true; // The name on disk, or a case variant of it.
+                } elseif ( $name !== $stored || $user['on_cdn'] ) {
+                    // A local file missing proves nothing: with local files deleted, the name
+                    // can be on the CDN, with another attachment's file.
+                    bunny_net_offload_gelform()->log( sprintf( 'Not renaming %s for attachment %d: attachment %d uses the name.', $found, $attachment_id, $user['id'] ), 'warning' );
+                    return new WP_Error( self::NAME_IN_USE, 'Another attachment uses the file name.' );
+                }
+            }
+        }
+
+        // link() fails if the stored path exists by now, unlike rename(). Not all file systems support it.
+        if ( @link( $found, $file ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+            if ( ! $keep_found ) {
+                wp_delete_file( $found );
+            }
+        } elseif ( ! file_exists( $file ) ) {
+            if ( $keep_found ) {
+                $temp = dirname( $file ) . '/' . uniqid( 'bnog_' ) . '.' . pathinfo( $file, PATHINFO_EXTENSION );
+                // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.rename_rename
+                if ( ! @copy( $found, $temp ) || ! @rename( $temp, $file ) ) {
+                    wp_delete_file( $temp );
+                }
+            } else {
+                @rename( $found, $file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.rename_rename
+            }
         }
 
         clearstatcache();
-        bunny_net_offload_gelform()->log( sprintf( 'Renamed %s to the name stored for attachment %d.', $found, $attachment_id ), 'info' );
+
+        if ( ! file_exists( $file ) ) {
+            bunny_net_offload_gelform()->log( sprintf( 'Could not give %s the name stored for attachment %d.', $found, $attachment_id ), 'warning' );
+            return new WP_Error( 'bnog_rename_failed', 'The file is on disk under another Unicode form of its name, and could not be renamed.' );
+        }
+
+        bunny_net_offload_gelform()->log( sprintf( '%s %s to the name stored for attachment %d.', $keep_found ? 'Copied' : 'Renamed', $found, $attachment_id ), 'info' );
 
         return true;
+    }
+
+    /**
+     * Whether a size that can't get its stored name is on the CDN under that name already.
+     *
+     * Its URL was copied from an attachment sharing the file, which uploaded it.
+     *
+     * @param int           $attachment_id Attachment ID.
+     * @param string        $key           Size name, or companion key.
+     * @param string        $file          Path WordPress stored.
+     * @param bool|WP_Error $state         What use_stored_name() returned.
+     * @return bool
+     */
+    private function is_on_cdn_already( $attachment_id, $key, $file, $state ) {
+        if ( ! is_wp_error( $state ) || self::NAME_IN_USE !== $state->get_error_code() ) {
+            return false;
+        }
+
+        $storage = bunny_net_offload_gelform()->storage;
+
+        return get_post_meta( $attachment_id, '_bnog_cdn_url_' . $key, true ) === $storage->get_cdn_url( $storage->path_to_remote_path( $file ) );
+    }
+
+    /**
+     * Lowercase a file name, for comparing names that a file system or CDN may treat as one.
+     *
+     * @param string $name File name.
+     * @return string
+     */
+    private function lowercase_name( $name ) {
+        return function_exists( 'mb_strtolower' ) ? mb_strtolower( $name, 'UTF-8' ) : strtolower( $name );
+    }
+
+    /**
+     * Find the other attachments in an attachment's folder that use one of the given names.
+     *
+     * Names are compared in PHP, ignoring case: the database may compare them by a
+     * collation that also equates the two Unicode forms.
+     *
+     * @param int      $attachment_id Attachment ID.
+     * @param string[] $names         File names in the attachment's folder.
+     * @return array[]|false Each array( 'id' => int, 'names' => the matching names as that
+     *                       attachment has them, 'on_cdn' => bool ). False if the query failed.
+     */
+    private function get_name_users( $attachment_id, $names ) {
+        global $wpdb;
+
+        $folder = dirname( get_post_meta( $attachment_id, '_wp_attached_file', true ) );
+        $prefix = '.' === $folder ? '' : $folder . '/';
+        $lower  = array_map( array( $this, 'lowercase_name' ), $names );
+
+        // Rule out most rows by the longest run of ASCII characters, which both forms and
+        // all case variants of a name share.
+        $likes = array();
+        foreach ( $lower as $name ) {
+            preg_match_all( '/[\x20-\x7e]+/', $name, $runs );
+            usort(
+                $runs[0],
+                function ( $a, $b ) {
+                    return strlen( $b ) - strlen( $a );
+                }
+            );
+            $likes[] = '%' . $wpdb->esc_like( $runs[0] ? $runs[0][0] : '' ) . '%';
+        }
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $result = $wpdb->query(
+            $wpdb->prepare(
+                "SELECT f.post_id, f.meta_value AS attached_file, m.meta_key, m.meta_value FROM {$wpdb->postmeta} f
+                INNER JOIN {$wpdb->posts} p ON p.ID = f.post_id AND p.post_type = 'attachment'
+                INNER JOIN {$wpdb->postmeta} m ON m.post_id = f.post_id AND m.meta_key IN ( '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_backup_sizes', '_bnog_cdn_url' )
+                WHERE f.meta_key = '_wp_attached_file' AND f.post_id <> %d AND f.meta_value LIKE %s
+                AND EXISTS ( SELECT 1 FROM {$wpdb->postmeta} n WHERE n.post_id = f.post_id
+                    AND n.meta_key IN ( '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_backup_sizes' )
+                    AND ( " . implode( ' OR ', array_fill( 0, count( $likes ), 'LOWER( n.meta_value ) LIKE %s' ) ) . ' ) )',
+                array_merge( array( $attachment_id, $wpdb->esc_like( $prefix ) . '%' ), $likes )
+            )
+        );
+
+        if ( false === $result ) {
+            return false;
+        }
+
+        $users = array();
+
+        foreach ( $wpdb->last_result as $row ) {
+            // The same name in a subfolder is another file.
+            if ( dirname( $row->attached_file ) !== $folder ) {
+                continue;
+            }
+
+            $id = (int) $row->post_id;
+            if ( ! isset( $users[ $id ] ) ) {
+                $users[ $id ] = array(
+                    'id'     => $id,
+                    'names'  => array(),
+                    'on_cdn' => false,
+                );
+            }
+
+            if ( '_bnog_cdn_url' === $row->meta_key ) {
+                $users[ $id ]['on_cdn'] = $users[ $id ]['on_cdn'] || '' !== $row->meta_value;
+                continue;
+            }
+
+            $used = '_wp_attached_file' === $row->meta_key
+                ? array( wp_basename( $row->meta_value ) )
+                : $this->get_filenames_in_metadata( maybe_unserialize( $row->meta_value ) );
+
+            foreach ( $used as $name ) {
+                if ( in_array( $this->lowercase_name( $name ), $lower, true ) ) {
+                    $users[ $id ]['names'][] = $name;
+                }
+            }
+        }
+
+        return array_values(
+            array_filter(
+                $users,
+                function ( $user ) {
+                    return (bool) $user['names'];
+                }
+            )
+        );
     }
 
     /**
@@ -1806,13 +1978,12 @@ class BNOG_Media_Handler {
     public function sync_attachment( $attachment_id, $resize_before_sync = false, $repeated = false ) {
         $main_file = get_attached_file( $attachment_id );
 
-        if ( ! $main_file || ! $this->use_stored_name( $attachment_id, $main_file ) ) {
-            // The file is there under another form of its name, which couldn't be changed.
-            // Not missing: try again in the next sync.
-            if ( $main_file && '' !== $this->find_local_file( $main_file ) ) {
-                return new WP_Error( 'bnog_file_name_form', 'The file name on disk is in another Unicode form than the stored one, and could not be renamed.' );
-            }
+        $main_file_state = $main_file ? $this->use_stored_name( $attachment_id, $main_file ) : false;
 
+        // A file only under the other Unicode form of its name, which can't get the stored
+        // one, is handled as missing: if another attachment shares the stored name, that
+        // name may be on the CDN with its file, which an upload would overwrite.
+        if ( true !== $main_file_state ) {
             if ( $main_file && ! get_post_meta( $attachment_id, '_bnog_cdn_url', true ) ) {
                 foreach ( $this->get_attachments_sharing_file( $attachment_id ) as $shared_id ) {
                     if ( get_post_meta( $shared_id, '_bnog_cdn_url', true ) ) {
@@ -1831,7 +2002,7 @@ class BNOG_Media_Handler {
             // Mark as synced anyway so it doesn't keep showing as "waiting to sync".
             // The file doesn't exist locally, so there's nothing to sync.
             update_post_meta( $attachment_id, '_bnog_synced', true );
-            update_post_meta( $attachment_id, '_bnog_sync_skipped', 'file_not_found' );
+            update_post_meta( $attachment_id, '_bnog_sync_skipped', is_wp_error( $main_file_state ) ? $main_file_state->get_error_code() : 'file_not_found' );
             delete_post_meta( $attachment_id, self::WAIT_META );
             return 'skipped';
         }
@@ -1965,9 +2136,18 @@ class BNOG_Media_Handler {
                     continue;
                 }
 
-                $thumb_file = $upload_dir . '/' . $size_data['file'];
+                $thumb_file       = $upload_dir . '/' . $size_data['file'];
+                $thumb_file_state = $this->use_stored_name( $attachment_id, $thumb_file );
 
-                if ( ! $this->use_stored_name( $attachment_id, $thumb_file ) ) {
+                if ( ! $thumb_file_state || $this->is_on_cdn_already( $attachment_id, $size_name, $thumb_file, $thumb_file_state ) ) {
+                    continue;
+                }
+
+                // On disk under another name only: counts as failed, so nothing is deleted.
+                if ( is_wp_error( $thumb_file_state ) ) {
+                    $failed_files[]                     = $thumb_file;
+                    $upload_error                       = $thumb_file_state;
+                    $synced_files[ $size_data['file'] ] = $thumb_file_state;
                     continue;
                 }
 
@@ -2039,7 +2219,15 @@ class BNOG_Media_Handler {
         foreach ( self::COMPANION_KEYS as $key ) {
             $companion_file = empty( $metadata[ $key ] ) ? '' : dirname( $main_file ) . '/' . $metadata[ $key ];
 
-            if ( ! $companion_file || ! $this->use_stored_name( $attachment_id, $companion_file ) ) {
+            $companion_state = $companion_file ? $this->use_stored_name( $attachment_id, $companion_file ) : false;
+
+            if ( ! $companion_state || $this->is_on_cdn_already( $attachment_id, $key, $companion_file, $companion_state ) ) {
+                continue;
+            }
+
+            if ( is_wp_error( $companion_state ) ) {
+                $failed_files[] = $companion_file;
+                $upload_error   = $companion_state;
                 continue;
             }
 
@@ -2722,27 +2910,35 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Let the next sync retry attachments skipped as missing whose file can be found now.
+     * Let the next sync retry attachments skipped as missing whose file is on disk under
+     * the other Unicode form of its name.
      *
-     * Earlier versions skipped files whose name on disk was in another Unicode form
-     * than the stored one, and the file may also have been put back since.
+     * Earlier versions skipped them. Only names with non-ASCII characters can have
+     * another form, so only those are checked.
      */
     private function unskip_found_files() {
         global $wpdb;
 
-        $ids = array_map(
-            'intval',
-            $wpdb->get_col( "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = '_bnog_sync_skipped' AND meta_value = 'file_not_found'" )
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT s.post_id, f.meta_value AS attached_file FROM {$wpdb->postmeta} s
+                INNER JOIN {$wpdb->postmeta} f ON f.post_id = s.post_id AND f.meta_key = '_wp_attached_file'
+                WHERE s.meta_key = '_bnog_sync_skipped' AND s.meta_value IN ( 'file_not_found', %s )
+                AND LENGTH( f.meta_value ) <> CHAR_LENGTH( f.meta_value )",
+                'bnog_rename_failed'
+            )
         );
 
-        update_meta_cache( 'post', $ids );
+        $basedir = wp_upload_dir( null, false )['basedir'];
 
-        foreach ( $ids as $attachment_id ) {
-            $file = get_attached_file( $attachment_id );
+        foreach ( $rows as $row ) {
+            // As get_attached_file() does, without loading every row's meta into the cache.
+            $file = apply_filters( 'get_attached_file', path_join( $basedir, $row->attached_file ), (int) $row->post_id ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
 
             if ( $file && '' !== $this->find_local_file( $file ) ) {
-                delete_post_meta( $attachment_id, '_bnog_synced' );
-                delete_post_meta( $attachment_id, '_bnog_sync_skipped' );
+                delete_post_meta( (int) $row->post_id, '_bnog_synced' );
+                delete_post_meta( (int) $row->post_id, '_bnog_sync_skipped' );
             }
         }
     }

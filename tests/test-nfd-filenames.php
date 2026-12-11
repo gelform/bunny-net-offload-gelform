@@ -34,7 +34,21 @@ class BNOG_Test_NFD_Filenames extends BNOG_Unit_Test_Case {
 		wp_mkdir_p( $this->dir );
 
 		if ( $this->names_are_bytes() && ! class_exists( 'Normalizer' ) ) {
-			$this->markTestSkipped( 'Needs the intl extension on a file system that compares names as bytes.' );
+			$message = 'Needs the intl extension on a file system that compares names as bytes.';
+			// CI must not pass by skipping every test here.
+			if ( getenv( 'CI' ) ) {
+				$this->fail( $message );
+			}
+			$this->markTestSkipped( $message );
+		}
+	}
+
+	/**
+	 * Skip a test of a case that can't occur where a file is found by either form of its name.
+	 */
+	private function require_names_as_bytes() {
+		if ( ! $this->names_are_bytes() ) {
+			$this->markTestSkipped( 'This file system finds a file by either form of its name, so the case cannot occur.' );
 		}
 	}
 
@@ -183,10 +197,9 @@ class BNOG_Test_NFD_Filenames extends BNOG_Unit_Test_Case {
 		$this->assertSame( array(), $this->names_on_disk() );
 	}
 
-	public function test_keeps_a_name_another_attachment_uses() {
-		if ( ! $this->names_are_bytes() ) {
-			$this->markTestSkipped( 'This file system finds a file by either form of its name, so the case cannot occur.' );
-		}
+	public function test_copies_a_file_whose_name_on_disk_another_attachment_uses() {
+		$this->require_names_as_bytes();
+		$this->configure_plugin( array( 'keep_local_files' => false ) );
 
 		$this->put_file( self::nfd() );
 		$attachment_id = $this->create_attachment( self::nfc() );
@@ -194,12 +207,86 @@ class BNOG_Test_NFD_Filenames extends BNOG_Unit_Test_Case {
 
 		$result = bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id );
 
-		$this->assertWPError( $result );
-		$this->assertSame( array(), $this->requested_urls( 'PUT' ) );
+		$this->assertTrue( $result );
+		$this->assertSame( array( self::STORAGE . self::nfc() ), $this->requested_urls( 'PUT' ) );
+		// The other attachment keeps its file. The copy was uploaded and deleted.
 		$this->assertSame( array( self::nfd() ), $this->names_on_disk() );
-		// Not missing, so not given up on for good.
-		$this->assertSame( '', get_post_meta( $attachment_id, '_bnog_sync_skipped', true ) );
+	}
+
+	public function test_does_not_upload_over_the_cdn_file_of_an_attachment_sharing_the_stored_name() {
+		$this->require_names_as_bytes();
+		$this->configure_plugin( array( 'keep_local_files' => false ) );
+
+		// B is offloaded, without a local file. A, skipped by an earlier version, has the
+		// same stored path, and a file under the other form of that name.
+		$this->put_file( self::nfd() );
+		$this->put_file( self::nfd( '-150x150.jpg' ) );
+		$sizes = array( 'thumbnail' => self::nfc( '-150x150.jpg' ) );
+		$other = $this->create_attachment( self::nfc(), $sizes );
+		update_post_meta( $other, '_bnog_synced', true );
+		update_post_meta( $other, '_bnog_cdn_url', self::CDN . self::nfc() );
+		update_post_meta( $other, '_bnog_cdn_url_thumbnail', self::CDN . self::nfc( '-150x150.jpg' ) );
+		$attachment_id = $this->create_attachment( self::nfc(), $sizes );
+
+		$result = bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id );
+
+		$this->assertSame( array(), $this->requested_urls( 'PUT' ) );
+		$this->assertNotWPError( $result );
+		// It gets B's URLs instead, as before this fix.
+		$this->assertSame( self::CDN . self::nfc(), get_post_meta( $attachment_id, '_bnog_cdn_url', true ) );
+		$this->assertSame( self::CDN . self::nfc( '-150x150.jpg' ), get_post_meta( $attachment_id, '_bnog_cdn_url_thumbnail', true ) );
+		$this->assertEqualsCanonicalizing( array( self::nfd(), self::nfd( '-150x150.jpg' ) ), $this->names_on_disk() );
+	}
+
+	public function test_a_size_that_cannot_get_its_stored_name_counts_as_failed() {
+		$this->require_names_as_bytes();
+		$this->configure_plugin( array( 'keep_local_files' => false ) );
+
+		// Another attachment, on the CDN, uses the size's stored name in another case.
+		$this->put_file( self::nfc() );
+		$this->put_file( self::nfd( '-150x150.jpg' ) );
+		$other = $this->create_attachment( 'nfd-other.jpg', array( 'thumbnail' => "NFD-CAF\u{c9}-150x150.jpg" ) );
+		update_post_meta( $other, '_bnog_cdn_url', self::CDN . 'nfd-other.jpg' );
+		$attachment_id = $this->create_attachment( self::nfc(), array( 'thumbnail' => self::nfc( '-150x150.jpg' ) ) );
+
+		$result = bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id );
+
+		$this->assertWPError( $result );
+		$this->assertSame( array( self::STORAGE . self::nfc() ), $this->requested_urls( 'PUT' ) );
 		$this->assertSame( '', get_post_meta( $attachment_id, '_bnog_synced', true ) );
+		// Nothing deleted, so the next sync can retry.
+		$this->assertEqualsCanonicalizing( array( self::nfc(), self::nfd( '-150x150.jpg' ) ), $this->names_on_disk() );
+	}
+
+	public function test_finds_attachments_using_a_name_in_any_case_but_only_in_the_same_folder() {
+		$attachment_id = $this->create_attachment( self::nfc() );
+		$by_disk_name  = $this->create_attachment( self::nfd() );
+		$by_case       = $this->create_attachment( 'nfd-other.jpg', array( 'thumbnail' => "NFD-CAF\u{c9}-150x150.jpg" ) );
+		update_post_meta( $by_case, '_bnog_cdn_url', self::CDN . 'nfd-other.jpg' );
+		self::factory()->attachment->create_object( '2026/11/' . self::nfd(), 0, array( 'post_mime_type' => 'image/jpeg' ) );
+
+		$handler = bunny_net_offload_gelform()->media_handler;
+
+		$this->assertSame(
+			array(
+				array(
+					'id'     => $by_disk_name,
+					'names'  => array( self::nfd() ),
+					'on_cdn' => false,
+				),
+			),
+			$this->invoke_private( $handler, 'get_name_users', $attachment_id, array( self::nfc(), self::nfd() ) )
+		);
+		$this->assertSame(
+			array(
+				array(
+					'id'     => $by_case,
+					'names'  => array( "NFD-CAF\u{c9}-150x150.jpg" ),
+					'on_cdn' => true,
+				),
+			),
+			$this->invoke_private( $handler, 'get_name_users', $attachment_id, array( self::nfc( '-150x150.jpg' ) ) )
+		);
 	}
 
 	public function test_still_skips_a_file_missing_in_both_forms() {
@@ -229,7 +316,10 @@ class BNOG_Test_NFD_Filenames extends BNOG_Unit_Test_Case {
 		$this->put_file( self::nfd() );
 		$found   = $this->create_attachment( self::nfc() );
 		$missing = $this->create_attachment( self::nfc( '-gone.jpg' ) );
-		foreach ( array( $found, $missing ) as $attachment_id ) {
+		// Only names with another Unicode form are checked.
+		$this->put_file( 'nfd-ascii.jpg' );
+		$ascii = $this->create_attachment( 'nfd-ascii.jpg' );
+		foreach ( array( $found, $missing, $ascii ) as $attachment_id ) {
 			update_post_meta( $attachment_id, '_bnog_synced', true );
 			update_post_meta( $attachment_id, '_bnog_sync_skipped', 'file_not_found' );
 		}
@@ -248,5 +338,6 @@ class BNOG_Test_NFD_Filenames extends BNOG_Unit_Test_Case {
 		$this->assertSame( '', get_post_meta( $found, '_bnog_sync_skipped', true ) );
 		$this->assertSame( 'file_not_found', get_post_meta( $missing, '_bnog_sync_skipped', true ) );
 		$this->assertTrue( (bool) get_post_meta( $missing, '_bnog_synced', true ) );
+		$this->assertSame( 'file_not_found', get_post_meta( $ascii, '_bnog_sync_skipped', true ) );
 	}
 }
