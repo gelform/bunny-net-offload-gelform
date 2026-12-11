@@ -2,7 +2,7 @@
 Contributors: gelform
 Tags: cdn, bunny, image optimization, performance, offload
 Requires at least: 5.8
-Tested up to: 6.7
+Tested up to: 7.2
 Requires PHP: 7.4
 Stable tag: 1.0.28
 License: GPLv2 or later
@@ -80,7 +80,7 @@ Yes! You can configure a custom CDN domain in the Advanced settings tab. First s
 == Changelog ==
 
 = 1.0.28 =
-* New Check Files button on the Status tab: finds files that earlier versions left off the CDN, re-uploads the ones still on the server, repairs records and links left by an interrupted PNG-to-JPEG conversion, and lists what it can't repair
+* New Check Files button on the Status tab: finds files that earlier versions left off the CDN, queues the ones still on the server for the next sync (Start Sync of Existing Files) and serves them from the site until then, repairs records and links left by an interrupted PNG-to-JPEG conversion, and lists what it can't repair
 * Edited, regenerated or replaced images are uploaded again automatically
 * Pages only link to files that are on the CDN; files not uploaded yet are served from the site
 * Purges also clear the custom CDN domain
@@ -218,7 +218,7 @@ Yes! You can configure a custom CDN domain in the Advanced settings tab. First s
 == Upgrade Notice ==
 
 = 1.0.28 =
-Run Check Files on the Status tab once after updating to find files that earlier versions left off the CDN.
+Run Check Files on the Status tab once after updating to find files that earlier versions left off the CDN, then click Start Sync of Existing Files if it lists files to upload.
 
 = 1.0.18 =
 PNG-to-JPEG conversion, safer meta updates, and production logging improvements.

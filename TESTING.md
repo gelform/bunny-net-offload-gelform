@@ -107,27 +107,30 @@ End-to-end UI tests located in `tests/uilicious/`. These test the admin settings
 
 ### v1.0.28 Changes
 
-Use a test site with a backup. Test both with "Keep local copies" on and, with files you can afford to lose, off.
+Use a test site with a backup. Test both with "Keep Local Files" on and, with files you can afford to lose, off.
+Put the `add_filter()` lines below in an mu-plugin (`wp-content/mu-plugins/bnog-test.php`) and remove it afterwards.
 
 - [ ] **Check Files**
-  - Delete one thumbnail from the storage zone and run Check Files → the image is listed as queued, the page still shows that size from the site, and a sync uploads it
+  - Delete one thumbnail from the storage zone and run Check Files → the image is listed as having files to upload, and the page still shows that size from the site; then click Start Sync of Existing Files → the size is uploaded
   - Delete a thumbnail both locally and from the zone → it is listed as a problem
-  - Stop a running check → the Start button comes back
-  - Set a wrong pull zone → the check pauses, and continues once it is fixed
+  - Stop a running check → the Check Files button comes back
+  - Add a `pre_http_request` filter that returns a `WP_Error` for HEAD requests (`add_filter( 'pre_http_request', function ( $pre, $args ) { return 'HEAD' === $args['method'] ? new WP_Error( 'blocked', 'Blocked' ) : $pre; }, 10, 2 );`) and run Check Files → the check pauses; remove the filter and click Continue Check → it finishes
 - [ ] **Location removed from resized photos** (host with GD only): upload a Display P3 JPEG with an IPTC caption and a GPS location, larger than the size limit → colours, caption and copyright survive and the location is gone. Upload a phone photo with EXIF orientation 6 and an Ultra HDR photo → both show upright with the right colours
-- [ ] **Edited images are uploaded again:** rotate a synced image in the image editor and save → it shows as waiting, and within about two minutes the edited file is on the CDN (Status tab shows a short sync)
+- [ ] **Edited images are uploaded again:** rotate a synced image in the image editor and save → it shows as waiting, and the edited file is on the CDN within about 10–11 minutes (it waits 10 minutes, `NEW_IMAGE_WAIT`, first; the Status tab then shows a short sync)
 - [ ] **Regenerate while Bunny rejects uploads** → the image is unsynced and queued, and Delete Local Files skips it
-- [ ] **Kept files** (local copies off): make a size fail, then succeed → its local file stays, the page shows the CDN URL, and the Status tab counts 1 kept file. With `add_filter( 'bnog_kept_file_lifetime', '__return_zero' );` and `wp cron event run bnog_expire_kept_files` → the local file is deleted
-- [ ] **Grace period for old CDN copies** (local copies on, PNG-to-JPEG on)
-  - Sync an opaque PNG without resizing, then run Resize and re-sync → the local PNG is gone, the PNG stays on Bunny storage
-  - With `add_filter( 'bnog_replaced_file_grace_period', '__return_zero' );` and `wp cron event run bnog_delete_replaced_files` → the PNG and its sizes are removed from storage, and pages still show the JPEG
-  - The same with a JPEG-to-WebP mapping and a max width below the image's width
+- [ ] **Kept files** (Keep Local Files off)
+  - Make a size fail, then succeed → its local file stays, the page shows the CDN URL, and the Status tab counts 1 kept file
+  - Separate run: first add `add_filter( 'bnog_kept_file_lifetime', '__return_zero' );` (the lifetime is read when the row is created), then make a size fail and succeed, then `wp cron event run bnog_expire_kept_files` → the local file is deleted
+- [ ] **Grace period for old CDN copies** (Keep Local Files on)
+  - Upload and sync an opaque PNG with PNG-to-JPEG off, then turn it on and click Resize and Compress Files → the local PNG is gone, the PNG stays on Bunny storage
+  - Separate run: first add `add_filter( 'bnog_replaced_file_grace_period', '__return_zero' );` (the date is set when the file is replaced), then do the same, then `wp cron event run bnog_delete_replaced_files` → the PNG and its sizes are removed from storage, and pages still show the JPEG
+  - The same with a JPEG-to-WebP mapping (`image_editor_output_format`) and a max width below the image's width, using Resize and Compress Files
   - Delete a converted attachment before the date → its old PNGs are removed from storage at once
 - [ ] **Converted PNG references:** put a converted PNG's URL in a Custom HTML widget and as a header image → both keep working, and the PNG stays on disk and on the CDN. In a plain-string option or term meta → it gets the JPEG URL. With WPML/Polylang, crop the original, delete it → the PNG is still served for the translation
-- [ ] **Links, local copies on:** put a file in uploads by FTP (not an attachment) and link it in a post → it loads from the site. Synced images load from the CDN (or the custom domain). Remove one size's `_bnog_cdn_url_{size}` row → that size loads locally in `src` and `srcset`
-- [ ] **Links, local copies off:** upload an image → while it waits to sync it loads from the site, afterwards from the CDN, and no link on the page is broken
-- [ ] **Custom domain purge:** with `WP_DEBUG` on, delete an image → two purge calls, one per hostname, both accepted
-- [ ] **PDF preview names** (local copies off, "sync all files" on): upload `report.pdf`, then a JPEG named `report-pdf.jpg` → it becomes `report-pdf-1.jpg`, and the PDF's preview still shows the PDF. With local copies on, `wp media regenerate <pdf id>` twice → the preview keeps its name
+- [ ] **Links, Keep Local Files on:** put a file in uploads by FTP (not an attachment) and link it in a post → it loads from the site. Synced images load from the CDN (or the custom domain). Remove one size's `_bnog_cdn_url_{size}` row → that size loads locally in `src` and `srcset`
+- [ ] **Links, Keep Local Files off:** upload an image → while it waits to sync it loads from the site, afterwards from the CDN, and no link on the page is broken
+- [ ] **Custom domain purge:** delete an image → two purge requests, one per hostname, both accepted. Nothing logs purges: check Query Monitor's HTTP panel, a `pre_http_request` logger, or Bunny's dashboard
+- [ ] **PDF preview names** (Keep Local Files off, "sync all files" on): upload `report.pdf`, then a JPEG named `report-pdf.jpg` → it becomes `report-pdf-1.jpg`, and the PDF's preview still shows the PDF. With Keep Local Files on, `wp media regenerate <pdf id>` twice → the preview keeps its name
 - [ ] **Unicode names** (Linux host with intl): put `café.jpg` in NFD form (`printf 'cafe\xcc\x81.jpg'`) in an uploads folder with the attachment stored as NFC, Start Sync → the file is renamed to NFC and loads from the CDN
 
 ### v1.0.27 Changes
