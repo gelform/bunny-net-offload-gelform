@@ -294,7 +294,8 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 		$this->assertTrue( $this->handler()->sync_attachment( $attachment_id ) );
 		$this->assertContains( self::STORAGE . $file, $this->requested_urls( 'PUT' ) );
 		$this->assertCount( 1, $this->requested_urls( 'POST', '/purge' ) );
-		$this->assertSame( array( self::ORIGINAL ), $this->local_files() );
+		// Visitors got the local copy of a failed size, and cached pages may still link to it.
+		$this->assertSame( self::THUMB === $file ? array( self::ORIGINAL, self::THUMB ) : array( self::ORIGINAL ), $this->local_files() );
 		$this->assertSame( '', get_post_meta( $attachment_id, '_bnog_sync_skipped', true ) );
 	}
 
@@ -335,7 +336,8 @@ class BNOG_Test_Local_File_Safety extends BNOG_Unit_Test_Case {
 		$this->end_wait( $attachment_id );
 		$this->run_queue( array( $attachment_id ) );
 
-		$this->assertSame( array( self::ORIGINAL ), $this->local_files() );
+		// Cached pages may link to the local copy of the size that failed.
+		$this->assertSame( array( self::ORIGINAL, self::THUMB ), $this->local_files() );
 		$this->assertSame( array(), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
 		$this->assertNotEmpty( get_post_meta( $attachment_id, '_bnog_synced', true ) );
 		$this->assertSame( self::CDN . self::THUMB, get_post_meta( $attachment_id, '_bnog_cdn_url_thumbnail', true ) );
