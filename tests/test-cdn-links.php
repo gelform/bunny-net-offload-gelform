@@ -263,12 +263,45 @@ class BNOG_Test_CDN_Links extends BNOG_Unit_Test_Case {
 		update_post_meta( $id, '_bnog_cdn_url', self::CDN . 'photo.jpg' );
 		$this->assertSame( $on_cdn, $this->rewriter->filter_content( $content ) );
 
-		// handle_delete() removes size records with a query that fires no meta hooks.
-		global $wpdb;
-		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key LIKE '\\_bnog\\_cdn\\_url%%'", $id ) );
-		clean_post_cache( $id );
+		// A changed record: photo.jpg is no longer recorded.
+		update_post_meta( $id, '_bnog_cdn_url', self::CDN . 'photo-new.jpg' );
 		$this->set_private_cdn_files( array() );
 		$this->assertSame( $content, $this->rewriter->filter_content( $content ) );
+
+		update_post_meta( $id, '_bnog_cdn_url', self::CDN . 'photo.jpg' );
+		$this->set_private_cdn_files( array() );
+		$this->assertSame( $on_cdn, $this->rewriter->filter_content( $content ) );
+
+		// handle_delete() removes records with a query that fires no meta hooks; the
+		// attachment is deleted after it.
+		global $wpdb;
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key LIKE '\\_bnog\\_cdn\\_url%%'", $id ) );
+		do_action( 'deleted_post', $id, get_post( $id ) );
+		$this->set_private_cdn_files( array() );
+		$this->assertSame( $content, $this->rewriter->filter_content( $content ) );
+	}
+
+	/**
+	 * A sync adds records by the thousand: that doesn't make other lookups stale.
+	 */
+	public function test_new_record_keeps_other_lookups() {
+		global $wpdb;
+
+		$this->make_files( 'kept.jpg', 'later.jpg' );
+		$this->make_synced_attachment( 'kept.jpg' );
+		$later = self::factory()->attachment->create_object( 'bnoglinks/later.jpg', 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		$this->invoke_private( $this->rewriter, 'get_failed_files' );
+		$content = $this->link( 'kept.jpg' ) . $this->link( 'later.jpg' );
+		$this->assertSame( '<a href="' . self::CDN . 'kept.jpg">x</a>' . $this->link( 'later.jpg' ), $this->rewriter->filter_content( $content ) );
+
+		update_post_meta( $later, '_bnog_cdn_url', self::CDN . 'later.jpg' );
+		update_post_meta( $later, '_bnog_synced', true );
+
+		// Another request, served from the object cache.
+		$this->set_private_cdn_files( array() );
+		$queries = $wpdb->num_queries;
+		$this->assertSame( '<a href="' . self::CDN . 'kept.jpg">x</a><a href="' . self::CDN . 'later.jpg">x</a>', $this->rewriter->filter_content( $content ) );
+		$this->assertSame( 0, $wpdb->num_queries - $queries );
 	}
 
 	/**
@@ -420,6 +453,48 @@ class BNOG_Test_CDN_Links extends BNOG_Unit_Test_Case {
 			'meta loaded by core' => array( true, 1 ),
 			'meta not loaded'     => array( false, 2 ),
 		);
+	}
+
+	/**
+	 * An image linked to its full size needs no query: the link belongs to the image's
+	 * attachment. The original of a -scaled image was never uploaded.
+	 */
+	public function test_linked_image_needs_no_query() {
+		global $wpdb;
+
+		$id = $this->make_image( 'linked', array( 'medium' ) );
+		$this->make_files( 'linked-scaled.jpg' );
+		update_post_meta( $id, '_wp_attached_file', 'bnoglinks/linked-scaled.jpg' );
+		update_post_meta( $id, '_bnog_cdn_url', self::CDN . 'linked-scaled.jpg' );
+		$metadata                   = wp_get_attachment_metadata( $id );
+		$metadata['file']           = 'bnoglinks/linked-scaled.jpg';
+		$metadata['original_image'] = 'linked.jpg';
+		wp_update_attachment_metadata( $id, $metadata );
+
+		$content = '<a href="' . $this->url . 'linked-scaled.jpg"><img class="wp-image-' . $id . '" src="' . $this->url . 'linked-300x200.jpg"></a>' . $this->link( 'linked.jpg' );
+
+		$this->rewriter->filter_content( $content ); // Loads the plugin's settings.
+		$this->forget_lookups();
+		update_meta_cache( 'post', array( $id ) );
+
+		$queries  = $wpdb->num_queries;
+		$filtered = $this->rewriter->filter_content( $content );
+
+		$this->assertSame( 0, $wpdb->num_queries - $queries );
+		$this->assertSame(
+			'<a href="' . self::CDN . 'linked-scaled.jpg"><img class="wp-image-' . $id . '" src="' . self::CDN . 'linked-300x200.jpg"></a>' . $this->link( 'linked.jpg' ),
+			$filtered
+		);
+	}
+
+	/**
+	 * Sizes of a rotated image are named after the original.
+	 */
+	public function test_size_link_of_rotated_image_finds_its_attachment() {
+		$id = $this->make_image( 'turned', array( 'medium' ) );
+		update_post_meta( $id, '_wp_attached_file', 'bnoglinks/turned-scaled-rotated.jpg' );
+
+		$this->assertSame( '<a href="' . self::CDN . 'turned-300x200.jpg">x</a>', $this->rewriter->filter_content( $this->link( 'turned-300x200.jpg' ) ) );
 	}
 
 	/**

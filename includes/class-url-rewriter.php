@@ -93,11 +93,13 @@ class BNOG_URL_Rewriter {
         add_action( 'init', array( $this, 'setup_filters' ) );
 
         // Lookups of uploaded files are cached; forget them when the records change.
-        add_action( 'added_post_meta', array( $this, 'maybe_clear_cdn_files_cache' ), 10, 3 );
+        // A new record only adds a file, which is noted without forgetting the rest: a
+        // sync adds thousands. Changes and removals make every lookup stale.
+        add_action( 'added_post_meta', array( $this, 'note_added_record' ), 10, 4 );
         add_action( 'updated_post_meta', array( $this, 'maybe_clear_cdn_files_cache' ), 10, 3 );
         add_action( 'deleted_post_meta', array( $this, 'maybe_clear_cdn_files_cache' ), 10, 3 );
         // handle_delete() removes the size records with a query that fires no meta hooks.
-        add_action( 'clean_post_cache', array( $this, 'maybe_clear_cdn_files_cache_for_post' ), 10, 2 );
+        add_action( 'deleted_post', array( $this, 'maybe_clear_cdn_files_cache_for_post' ), 10, 2 );
     }
 
     /**
@@ -322,9 +324,12 @@ class BNOG_URL_Rewriter {
 
         // First, process img tags with wp-image-X class (like WP Offload Media).
         // This allows us to get the attachment ID directly.
-        $content = $this->filter_img_tags( $content );
+        $attachment_ids = array();
+        $content        = $this->filter_img_tags( $content, $attachment_ids );
 
-        // Look up the other links that are here at once, instead of one query per link.
+        // The other links that are here: those of the block's images (such as a link to
+        // the full size around an image) are decided by their attachment, the rest are
+        // looked up at once, instead of one query per link.
         if ( preg_match_all( $pattern, $content, $links ) ) {
             $lookups = array();
             foreach ( array_unique( $links[1] ) as $link ) {
@@ -333,6 +338,7 @@ class BNOG_URL_Rewriter {
                     $lookups[] = $link;
                 }
             }
+            $this->resolve_from_attachments( $lookups, $attachment_ids );
             $this->load_cdn_files( $lookups );
         }
 
@@ -348,10 +354,11 @@ class BNOG_URL_Rewriter {
     /**
      * Filter img tags to rewrite URLs using wp-image-X class to get attachment ID.
      *
-     * @param string $content Content with img tags.
+     * @param string $content        Content with img tags.
+     * @param int[]  $attachment_ids Set to the IDs of the attachments found.
      * @return string Modified content.
      */
-    private function filter_img_tags( $content ) {
+    private function filter_img_tags( $content, &$attachment_ids = array() ) {
         // Find all img tags.
         if ( ! preg_match_all( '/<img [^>]+>/', $content, $matches ) || empty( $matches[0] ) ) {
             return $content;
@@ -368,7 +375,8 @@ class BNOG_URL_Rewriter {
         }
 
         // One query for the records of all of them, unless core loaded them already.
-        update_meta_cache( 'post', array_unique( $img_tags ) );
+        $attachment_ids = array_values( array_unique( $img_tags ) );
+        update_meta_cache( 'post', $attachment_ids );
 
         foreach ( $img_tags as $img_tag => $attachment_id ) {
             // Get the src attribute.
@@ -694,12 +702,9 @@ class BNOG_URL_Rewriter {
             return;
         }
 
-        // Keys include the CDN URL: they change with the pull zone.
-        $cdn_url      = (string) bunny_net_offload_gelform()->get_config( 'cdn_url' );
-        $last_changed = wp_cache_get_last_changed( self::CDN_FILES_CACHE_GROUP );
-        $cache_keys   = array();
+        $cache_keys = array();
         foreach ( array_keys( $todo ) as $key ) {
-            $cache_keys[ $key ] = md5( $cdn_url . '|' . $key ) . ':' . $last_changed;
+            $cache_keys[ $key ] = $this->get_cdn_files_cache_key( $key );
         }
 
         $cached = wp_cache_get_multiple( array_values( $cache_keys ), self::CDN_FILES_CACHE_GROUP );
@@ -727,14 +732,15 @@ class BNOG_URL_Rewriter {
 
         foreach ( array_chunk( $candidates, self::CDN_FILES_QUERY_SIZE ) as $chunk ) {
             // meta_key = '_wp_attached_file' bounds the search to one row per attachment.
-            // Without the forced index, MySQL may read the records by meta_key instead,
-            // which means every record of the site.
+            // STRAIGHT_JOIN reads a first, then r by post_id. Otherwise MySQL may read the
+            // records by meta_key, which means every record of the site. Naming the index
+            // would fail where plugins replaced it.
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
             $rows = $wpdb->get_results(
                 $wpdb->prepare(
                     "SELECT a.meta_value AS attached, r.meta_value
                     FROM {$wpdb->postmeta} a
-                    INNER JOIN {$wpdb->postmeta} r FORCE INDEX (post_id) ON r.post_id = a.post_id AND r.meta_key LIKE %s
+                    STRAIGHT_JOIN {$wpdb->postmeta} r ON r.post_id = a.post_id AND r.meta_key LIKE %s
                     WHERE a.meta_key = '_wp_attached_file' AND a.meta_value IN (" . implode( ', ', array_fill( 0, count( $chunk ), '%s' ) ) . ')',
                     array_merge( array( $wpdb->esc_like( '_bnog_cdn_url' ) . '%' ), $chunk )
                 )
@@ -771,7 +777,8 @@ class BNOG_URL_Rewriter {
     /**
      * Get the main files an uploaded file may belong to: itself, or the image a size was made from.
      *
-     * Sizes are named after the original image (photo-300x200.jpg for photo-scaled.jpg),
+     * Sizes are named after the original image (photo-300x200.jpg for photo-scaled.jpg
+     * or photo-rotated.jpg),
      * can have another format than the main file, and PDF previews end in -pdf.
      *
      * @param string $file Decoded path in uploads.
@@ -796,11 +803,112 @@ class BNOG_URL_Rewriter {
         }
 
         foreach ( array_unique( array( $ext, 'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif' ) ) as $main_ext ) {
-            $candidates[] = $dir . $stem . '.' . $main_ext;
-            $candidates[] = $dir . $stem . '-scaled.' . $main_ext;
+            foreach ( array( '', '-scaled', '-rotated', '-scaled-rotated' ) as $suffix ) {
+                $candidates[] = $dir . $stem . $suffix . '.' . $main_ext;
+            }
         }
 
         return $candidates;
+    }
+
+    /**
+     * Get the object cache key of a lookup.
+     *
+     * @param string $key Decoded path on the CDN.
+     * @return string
+     */
+    private function get_cdn_files_cache_key( $key ) {
+        // Keys include the CDN URL: they change with the pull zone.
+        $cdn_url = (string) bunny_net_offload_gelform()->get_config( 'cdn_url' );
+
+        return md5( $cdn_url . '|' . $key ) . ':' . wp_cache_get_last_changed( self::CDN_FILES_CACHE_GROUP );
+    }
+
+    /**
+     * Decide links from the records of attachments the content refers to, without a query.
+     *
+     * A link to one of an attachment's files, such as the full size around its image,
+     * is on the CDN if that attachment recorded it.
+     *
+     * @param array[] $links          From parse_local_url().
+     * @param int[]   $attachment_ids Attachment IDs, whose meta is cached.
+     */
+    private function resolve_from_attachments( $links, $attachment_ids ) {
+        $blog_id = get_current_blog_id();
+
+        foreach ( $attachment_ids as $attachment_id ) {
+            $records = $this->get_attachment_records( $attachment_id );
+            $files   = $this->get_attachment_files( $attachment_id );
+
+            foreach ( $links as $link ) {
+                if ( isset( $records[ $link['key'] ] ) ) {
+                    $this->cdn_files[ $blog_id ][ $link['key'] ] = true;
+                } elseif ( null !== $link['attached'] && isset( $files[ $link['attached'] ] ) && ! isset( $this->cdn_files[ $blog_id ][ $link['key'] ] ) ) {
+                    // Its file, never uploaded. Only for this request.
+                    $this->cdn_files[ $blog_id ][ $link['key'] ] = false;
+                }
+            }
+        }
+    }
+
+    /**
+     * Get an attachment's files, from the meta cache.
+     *
+     * @param int $attachment_id Attachment ID.
+     * @return array Paths in uploads as keys.
+     */
+    private function get_attachment_files( $attachment_id ) {
+        $main = get_post_meta( $attachment_id, '_wp_attached_file', true );
+
+        if ( ! is_string( $main ) || '' === $main ) {
+            return array();
+        }
+
+        $dir      = dirname( $main );
+        $dir      = '.' === $dir ? '' : $dir . '/';
+        $metadata = get_post_meta( $attachment_id, '_wp_attachment_metadata', true );
+        $names    = array();
+
+        if ( is_array( $metadata ) ) {
+            if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
+                $names = array_column( $metadata['sizes'], 'file' );
+            }
+            foreach ( array_merge( array( 'original_image' ), BNOG_Media_Handler::COMPANION_KEYS ) as $key ) {
+                if ( ! empty( $metadata[ $key ] ) && is_string( $metadata[ $key ] ) ) {
+                    $names[] = $metadata[ $key ];
+                }
+            }
+        }
+
+        $files = array( $main => true );
+        foreach ( $names as $name ) {
+            if ( is_string( $name ) && '' !== $name ) {
+                $files[ $dir . $name ] = true;
+            }
+        }
+
+        return $files;
+    }
+
+    /**
+     * Note a new record of an uploaded file, without forgetting other lookups.
+     *
+     * @param int    $meta_id    Meta ID.
+     * @param int    $object_id  Post ID.
+     * @param string $meta_key   Meta key.
+     * @param mixed  $meta_value Meta value.
+     */
+    public function note_added_record( $meta_id, $object_id, $meta_key, $meta_value ) {
+        if ( ! is_string( $meta_key ) || 0 !== strpos( $meta_key, '_bnog_cdn_url' ) || ! is_string( $meta_value ) ) {
+            return;
+        }
+
+        $blog_id = get_current_blog_id();
+
+        foreach ( array_keys( $this->get_paths_of_cdn_urls( array( $meta_value ) ) ) as $key ) {
+            $this->cdn_files[ $blog_id ][ $key ] = true;
+            wp_cache_set( $this->get_cdn_files_cache_key( $key ), 'yes', self::CDN_FILES_CACHE_GROUP, DAY_IN_SECONDS );
+        }
     }
 
     /**
@@ -821,7 +929,7 @@ class BNOG_URL_Rewriter {
     }
 
     /**
-     * Forget which files are recorded as uploaded, when an attachment changes or is deleted.
+     * Forget which files are recorded as uploaded, when an attachment is deleted.
      *
      * @param int     $post_id Post ID.
      * @param WP_Post $post    Post.
