@@ -59,7 +59,9 @@ Extend `BNOG_Unit_Test_Case` (`tests/includes/class-bnog-unit-test-case.php`), n
 | `tests/test-custom-cdn-domain.php` | `BNOG_Test_Custom_CDN_Domain` | The settings form saves the custom CDN domain, and URLs use it |
 | `tests/test-filename-collision.php` | `BNOG_Test_Filename_Collision` | New uploads avoid filenames that exist only on the CDN |
 | `tests/test-http-isolation.php` | `BNOG_Test_HTTP_Isolation` | Tests can never send a request to a real host |
+| `tests/test-delete-png-last.php` | `BNOG_Test_Delete_PNG_Last` | A converted PNG is deleted only after references are updated; interrupted conversions finish on the next sync; PNGs still in use are kept |
 | `tests/test-image-compression.php` | `BNOG_Test_Image_Compression` | Compression within the size limits, replacing images only with complete files, metadata and colour profiles, EXIF rotation (some cases need the Imagick extension; CI has it) |
+| `tests/test-image-followups.php` | `BNOG_Test_Image_Followups` | Images 1px over the limit, removal of old `bnog_*` temporary files, MIME type of images mapped to another format |
 | `tests/test-image-processor.php` | `BNOG_Test_Image_Processor` | PNG transparency detection, image processing errors, MIME type detection |
 | `tests/test-local-file-safety.php` | `BNOG_Test_Local_File_Safety` | No local file is deleted unless everything uploaded; retries, pausing and stopping the queue |
 | `tests/test-media-handler.php` | `BNOG_Test_Media_Handler` | Queue management, content reference updates, time budget |
@@ -95,6 +97,15 @@ End-to-end UI tests located in `tests/uilicious/`. These test the admin settings
 3. Run from UIlicious dashboard or CLI
 
 ## Manual Testing Checklist
+
+### v1.0.27 Changes
+
+Use a test site with a backup, and turn on PNG-to-JPEG conversion.
+
+- [ ] **Interrupted conversion:** start Resize and Compress on a PNG that a post links to, and stop PHP partway (restart PHP-FPM) → the next sync finishes it: the post links to the JPEG and the PNG is gone
+- [ ] **Beaver Builder:** convert a PNG used in a Beaver Builder layout → the layout still shows it (the PNG is kept and on the CDN)
+- [ ] **Leftovers:** a `bnog_<13 hex>.jpg` file over a day old in an image's folder is removed when that folder is next processed; a newer one is left alone
+- [ ] **1px over the limit:** an image 1px wider than the maximum width is compressed or converted as usual
 
 ### v1.0.26 Changes
 
