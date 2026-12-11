@@ -238,6 +238,26 @@ class BNOG_Test_NFD_Filenames extends BNOG_Unit_Test_Case {
 		$this->assertEqualsCanonicalizing( array( self::nfd(), self::nfd( '-150x150.jpg' ) ), $this->names_on_disk() );
 	}
 
+	public function test_does_not_replace_its_own_cdn_file_with_another_file_of_the_other_form() {
+		$this->require_names_as_bytes();
+		$this->configure_plugin( array( 'keep_local_files' => false ) );
+
+		// A is offloaded, without local files. B, another image, was later stored under the
+		// other form of A's names.
+		$this->put_file( self::nfd() );
+		$this->put_file( self::nfd( '-150x150.jpg' ) );
+		$attachment_id = $this->create_attachment( self::nfc(), array( 'thumbnail' => self::nfc( '-150x150.jpg' ) ) );
+		update_post_meta( $attachment_id, '_bnog_cdn_url', self::CDN . self::nfc() );
+		update_post_meta( $attachment_id, '_bnog_cdn_url_thumbnail', self::CDN . self::nfc( '-150x150.jpg' ) );
+		$this->create_attachment( self::nfd(), array( 'thumbnail' => self::nfd( '-150x150.jpg' ) ) );
+
+		$result = bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id );
+
+		$this->assertNotWPError( $result );
+		$this->assertSame( array(), $this->requested_urls( 'PUT' ) );
+		$this->assertEqualsCanonicalizing( array( self::nfd(), self::nfd( '-150x150.jpg' ) ), $this->names_on_disk() );
+	}
+
 	public function test_a_size_that_cannot_get_its_stored_name_counts_as_failed() {
 		$this->require_names_as_bytes();
 		$this->configure_plugin( array( 'keep_local_files' => false ) );
@@ -289,17 +309,34 @@ class BNOG_Test_NFD_Filenames extends BNOG_Unit_Test_Case {
 		);
 	}
 
-	public function test_still_skips_a_file_missing_in_both_forms() {
-		$attachment_id = $this->create_attachment( self::nfc() );
+	public function test_start_sync_retries_a_name_conflict_once_it_is_gone() {
+		$this->require_names_as_bytes();
+		$this->start_sync_as_admin();
 
-		$result = bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id );
+		$this->put_file( self::nfd() );
+		$this->put_file( self::nfd( '-two.jpg' ) );
+		$resolved = $this->create_attachment( self::nfc() );
+		$conflict = $this->create_attachment( self::nfc( '-two.jpg' ) );
+		foreach ( array( $resolved, $conflict ) as $attachment_id ) {
+			update_post_meta( $attachment_id, '_bnog_synced', true );
+			update_post_meta( $attachment_id, '_bnog_sync_skipped', BNOG_Media_Handler::NAME_IN_USE );
+		}
+		// Still on the CDN under the second name.
+		$other = $this->create_attachment( self::nfc( '-two.jpg' ) );
+		update_post_meta( $other, '_bnog_synced', true );
+		update_post_meta( $other, '_bnog_cdn_url', self::CDN . self::nfc( '-two.jpg' ) );
+		delete_option( 'bnog_upload_queue' );
 
-		$this->assertSame( 'skipped', $result );
-		$this->assertSame( 'file_not_found', get_post_meta( $attachment_id, '_bnog_sync_skipped', true ) );
-		$this->assertSame( array(), $this->requested_urls( 'PUT' ) );
+		$this->click_start_sync();
+
+		$this->assertSame( array( $resolved ), get_option( 'bnog_upload_queue' ) );
+		$this->assertSame( BNOG_Media_Handler::NAME_IN_USE, get_post_meta( $conflict, '_bnog_sync_skipped', true ) );
 	}
 
-	public function test_start_sync_retries_attachments_skipped_while_their_file_is_there() {
+	/**
+	 * Log in as an administrator and make wp_die() throw, for the Start Sync AJAX handler.
+	 */
+	private function start_sync_as_admin() {
 		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
 		$_POST['nonce'] = wp_create_nonce( 'bnog_admin_nonce' );
 		add_filter( 'wp_doing_ajax', '__return_true' );
@@ -311,6 +348,34 @@ class BNOG_Test_NFD_Filenames extends BNOG_Unit_Test_Case {
 				};
 			}
 		);
+	}
+
+	/**
+	 * Click Start Sync.
+	 */
+	private function click_start_sync() {
+		ob_start();
+		try {
+			bunny_net_offload_gelform()->media_handler->ajax_sync_media();
+		} catch ( WPDieException $e ) {
+			unset( $e );
+		} finally {
+			ob_end_clean();
+		}
+	}
+
+	public function test_still_skips_a_file_missing_in_both_forms() {
+		$attachment_id = $this->create_attachment( self::nfc() );
+
+		$result = bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id );
+
+		$this->assertSame( 'skipped', $result );
+		$this->assertSame( 'file_not_found', get_post_meta( $attachment_id, '_bnog_sync_skipped', true ) );
+		$this->assertSame( array(), $this->requested_urls( 'PUT' ) );
+	}
+
+	public function test_start_sync_retries_attachments_skipped_while_their_file_is_there() {
+		$this->start_sync_as_admin();
 
 		// Skipped by an earlier version.
 		$this->put_file( self::nfd() );
@@ -325,14 +390,7 @@ class BNOG_Test_NFD_Filenames extends BNOG_Unit_Test_Case {
 		}
 		delete_option( 'bnog_upload_queue' );
 
-		ob_start();
-		try {
-			bunny_net_offload_gelform()->media_handler->ajax_sync_media();
-		} catch ( WPDieException $e ) {
-			unset( $e );
-		} finally {
-			ob_end_clean();
-		}
+		$this->click_start_sync();
 
 		$this->assertSame( array( $found ), get_option( 'bnog_upload_queue' ) );
 		$this->assertSame( '', get_post_meta( $found, '_bnog_sync_skipped', true ) );
