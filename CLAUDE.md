@@ -35,7 +35,19 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **UIlicious E2E tests**: `tests/uilicious/*.test.js` — run via UIlicious dashboard
 - **Testing guide**: See `TESTING.md` for setup, manual checklists, and CI info
 
-## Recent Changes (v1.0.12 - v1.0.26)
+## Recent Changes (v1.0.12 - v1.0.27)
+
+### v1.0.27 - Interrupted PNG conversions, small image fixes
+- **Converted PNG deleted last (#44):** for an existing attachment, the PNG replaced by a JPEG is recorded in `_bnog_converted_png` (`CONVERTED_PNG_META`: old, new, hash, kept). `replace_file()` updates references, removes the record, then deletes the PNG. If PHP is killed in between, `finish_conversions()` resumes from `sync_attachment()` and `upload_attachment_files()`; a retry uploads everything first, finishes references, then resizes (at most one repeat).
+  - The PNG is **kept**, and uploaded to the CDN, while something still needs it: array or object post meta such as Beaver Builder's `_fl_builder_data` (searched, never changed), another attachment, the attachment's own backup sizes, or a failed update. The error code `REFERENCES_NOT_UPDATED` counts towards the 50-error pause.
+  - `handle_delete()` removes recorded PNGs, or passes the record to an attachment sharing the file.
+- **Small image fixes (#43):** images 1px over the size limit count as within it. `delete_old_temp_files()` removes `bnog_<13 hex>.<image ext>` leftovers in the folder being processed when older than a day (by name and mtime) and not used by any attachment. The recorded MIME type comes from the new file's extension.
+- **Known issues**, besides those still listed under v1.0.24 to v1.0.26:
+  - References in options (widgets, theme settings, logo) and term meta are neither updated nor keep the PNG.
+  - A kept PNG isn't passed on if its owner was edited before being deleted. References broken by earlier versions aren't repaired.
+  - Between a kill and the next sync, some links can point at a JPEG not yet on the CDN.
+  - PNGs already on the CDN stay there after conversion, even after the attachment is deleted.
+  - A resized image mapped to another format leaves its original file on disk. Types recorded wrongly by earlier versions aren't repaired.
 
 ### v1.0.26 - Failed sizes are retried, resizing can't damage images
 - **Failed sizes (#39):** a size (or GIF video file) that fails to upload leaves the attachment unsynced whatever `keep_local_files` is, so the next sync retries it. The file is recorded in `_bnog_failed_file` (one row per file), and `BNOG_URL_Rewriter` serves its local copy until it is uploaded. Check that list before using a stored `_bnog_cdn_url_{size}`: it can be of an older version.
@@ -47,9 +59,6 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **Known issues**, besides those still listed under v1.0.24 and v1.0.25:
   - Sizes that went missing under earlier versions are not repaired: those images are marked synced.
   - With `keep_local_files` off, a page cached while a size was failing points at a local file that the retry deletes.
-  - A hard kill can leave a `bnog_*` file in the uploads folder; nothing removes it.
-  - Images 1px over the size limit are neither resized nor compressed.
-  - A resized image mapped to another format keeps its old MIME type, and the original file stays on disk.
 
 ### v1.0.25 - Links whose scheme differs from the site's
 - `filter_content()` turned an `http://` media link on an https site into `http:https://…`: it matched the URL without its scheme and replaced only that part. The scheme is now part of the match (#37). Stored content was never changed.
@@ -65,7 +74,6 @@ WordPress plugin for image optimization and CDN offloading using Bunny.net with 
 - **Custom CDN domain (#35):** every save emptied it because of a broken regex.
 - **Known issues, not fixed yet:**
   - Files stranded by earlier versions with `keep_local_files` off are not repaired: they are marked synced.
-  - If PHP is killed while a PNG-to-JPEG conversion updates references, the remaining ones keep pointing at the deleted PNG.
   - Resizing with GD still drops metadata and colour profiles.
   - A new upload can take the name of an offloaded PDF preview or GIF poster and overwrite it on the CDN.
   - Purges use the b-cdn.net hostname. Whether that clears files cached under a custom domain is unverified.
