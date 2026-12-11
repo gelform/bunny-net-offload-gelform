@@ -195,9 +195,120 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 		};
 	}
 
+	/**
+	 * Count records of unfinished or kept files, not of those only waiting for their CDN copy to go.
+	 */
 	private function count_records() {
 		global $wpdb;
-		return (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_key = '_bnog_converted_png'" );
+		return (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_key = '_bnog_converted_png' AND meta_value NOT LIKE '%delete_after%'" );
+	}
+
+	/**
+	 * Records of an attachment whose references are still being updated.
+	 *
+	 * @param int $id Attachment ID.
+	 * @return array[]
+	 */
+	private function get_unfinished_records( $id ) {
+		return array_values(
+			array_filter(
+				get_post_meta( $id, '_bnog_converted_png' ),
+				function ( $record ) {
+					return ! $record['kept'] && ! isset( $record['delete_after'] );
+				}
+			)
+		);
+	}
+
+	/**
+	 * Records waiting for the CDN copy of their old file to be deleted.
+	 *
+	 * @return array[] Records by attachment ID and old name.
+	 */
+	private function get_pending_records() {
+		global $wpdb;
+		$pending = array();
+		foreach ( $wpdb->get_results( "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_bnog_converted_png'" ) as $row ) {
+			$record = maybe_unserialize( $row->meta_value );
+			if ( isset( $record['delete_after'] ) && ! $record['kept'] ) {
+				$pending[ $row->post_id ][ $record['old'] ] = $record;
+			}
+		}
+		return $pending;
+	}
+
+	/**
+	 * Run the cleanup cron job, after the grace period if so asked.
+	 *
+	 * @param bool $due Whether the grace period is over.
+	 */
+	private function run_cleanup( $due = true ) {
+		if ( $due ) {
+			foreach ( $this->get_pending_records() as $id => $records ) {
+				foreach ( $records as $record ) {
+					update_post_meta( $id, '_bnog_converted_png', array_merge( $record, array( 'delete_after' => time() - 1 ) ), $record );
+				}
+			}
+		}
+		wp_cache_flush();
+		bunny_net_offload_gelform()->media_handler->delete_replaced_files();
+		wp_cache_flush();
+	}
+
+	/**
+	 * Put the original PNGs on the CDN, as a sync without resizing would, but without
+	 * removing the local files or marking the attachments synced.
+	 *
+	 * @param int[] $ids Attachments sharing the files.
+	 */
+	private function put_pngs_on_cdn( $ids ) {
+		$cdn = 'https://test-zone.b-cdn.net/wp-content/uploads/2026/12/';
+		$this->uploaded['pnglast.png']       = true;
+		$this->uploaded['pnglast-10x10.png'] = true;
+		foreach ( $ids as $id ) {
+			update_post_meta( $id, '_bnog_cdn_url', $cdn . 'pnglast.png' );
+			update_post_meta( $id, '_bnog_cdn_url_thumbnail', $cdn . 'pnglast-10x10.png' );
+			update_post_meta( $id, '_bnog_cdn_url_small', $cdn . 'pnglast-10x10.png' );
+		}
+	}
+
+	/**
+	 * Check that the PNGs left on the CDN are used by an attachment, or kept.
+	 *
+	 * @param int[]  $ids     Attachment IDs.
+	 * @param string $message Message on failure.
+	 */
+	private function assert_only_used_pngs_on_cdn( $ids, $message = '' ) {
+		$used = array();
+		foreach ( $ids as $id ) {
+			$metadata = wp_get_attachment_metadata( $id );
+			$used     = array_merge(
+				$used,
+				array( wp_basename( get_attached_file( $id ) ) ),
+				array_column( $metadata['sizes'], 'file' ),
+				array_column( wp_list_filter( get_post_meta( $id, '_bnog_converted_png' ), array( 'kept' => true ) ), 'old' )
+			);
+		}
+		$this->assertSame( array(), array_diff( preg_grep( '/\.png$/', array_keys( $this->uploaded ) ), $used ), $message );
+	}
+
+	/**
+	 * Check that every CDN URL of the attachments names a file that is on the CDN.
+	 *
+	 * Visitors are sent there, whatever the content says.
+	 *
+	 * @param int[]  $ids     Attachment IDs.
+	 * @param string $message Message on failure.
+	 */
+	private function assert_cdn_urls_valid( $ids, $message = '' ) {
+		wp_cache_flush();
+		foreach ( $ids as $id ) {
+			foreach ( get_post_meta( $id ) as $key => $values ) {
+				if ( 0 === strpos( $key, '_bnog_cdn_url' ) ) {
+					$this->assertArrayHasKey( basename( $values[0] ), $this->uploaded, "$message: $key of $id" );
+				}
+			}
+		}
 	}
 
 	/**
@@ -283,9 +394,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 			$message
 		);
 		$this->assertSame( 0, $this->count_records(), $message );
-
-		// The old files are gone from the CDN too.
-		$this->assertSame( array(), array_diff( preg_grep( '/^pnglast/', array_keys( $this->uploaded ) ), array( $main, $size ) ), $message );
+		$this->assert_cdn_urls_valid( $attachment_ids, $message );
 	}
 
 	/**
@@ -388,11 +497,18 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 
 		$this->assert_converted( $ids, $posts, '', 'webp' );
 		$this->assertSame( array(), glob( "$this->dir/pnglast*.$ext" ) );
-		$this->assertCount( 1, $this->requested_urls( 'DELETE', "/pnglast.$ext" ) );
-		$this->assertCount( 1, $this->requested_urls( 'DELETE', "/pnglast-10x10.$ext" ) );
+		$this->assertSame( array(), $this->requested_urls( 'DELETE' ) );
 		$this->assert_local_files_exist( $posts, $ids );
 		$this->assert_visitors_get_files( $posts );
 		$this->assertSame( '1', get_post_meta( $ids[0], '_bnog_synced', true ) );
+
+		$this->run_cleanup();
+
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', "/pnglast.$ext" ) );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', "/pnglast-10x10.$ext" ) );
+		$this->assertSame( array(), preg_grep( "/\\.$ext$/", array_keys( $this->uploaded ) ) );
+		$this->assert_cdn_urls_valid( $ids );
+		$this->assert_visitors_get_files( $posts );
 	}
 
 	/**
@@ -423,81 +539,221 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * PNGs already on the CDN are deleted there too, once nothing needs them.
+	 * Convert the image and its translation after their PNGs were synced.
 	 *
-	 * Regression: they stayed on the CDN, even after the attachment was deleted.
+	 * @return array Attachment IDs and post IDs.
 	 */
-	public function test_png_already_on_the_cdn_is_deleted() {
+	private function convert_synced_image() {
 		$posts = $this->create_posts();
 		$ids   = array( $this->create_image(), $this->create_image( false ) );
-		$this->start_sync( array( $ids[0] ), false );
+		$this->start_sync( $ids, false );
 		$this->assertTrue( $this->run_cron() );
 		$this->assertSame( array( 'pnglast.png', 'pnglast-10x10.png' ), array_keys( $this->uploaded ) );
 		$this->start_sync( array( $ids[0] ) );
-
 		$this->assertTrue( $this->run_cron() );
-
 		$this->assert_converted( $ids, $posts );
-		$this->assertEqualsCanonicalizing( array( wp_basename( get_attached_file( $ids[0] ) ), wp_get_attachment_metadata( $ids[0] )['sizes']['small']['file'] ), array_keys( $this->uploaded ) );
+
+		return array( $ids, $posts );
+	}
+
+	/**
+	 * PNGs already on the CDN are deleted there too, once nothing needs them, after a grace
+	 * period for links from outside the database.
+	 *
+	 * Regression: they stayed on the CDN, even after the attachment was deleted.
+	 */
+	public function test_png_on_the_cdn_is_deleted_after_the_grace_period() {
+		list( $ids, $posts ) = $this->convert_synced_image();
+		$this->assertSame( array(), $this->requested_urls( 'DELETE' ) );
+		$this->assertArrayHasKey( 'pnglast.png', $this->uploaded );
+		$this->assertArrayHasKey( 'pnglast-10x10.png', $this->uploaded );
+		$pending = $this->get_pending_records()[ $ids[0] ];
+		$this->assertCount( 2, $pending );
+		$this->assertEqualsWithDelta( time() + 30 * DAY_IN_SECONDS, $pending['pnglast.png']['delete_after'], 5 );
+
+		// The names stay reserved meanwhile.
+		$this->assertSame( 'pnglast-1.png', wp_unique_filename( $this->dir, 'pnglast.png' ) );
+		$this->assertSame( 'pnglast-10x10-1.png', wp_unique_filename( $this->dir, 'pnglast-10x10.png' ) );
+
+		$this->run_cleanup( false );
+		$this->assertSame( array(), $this->requested_urls( 'DELETE' ) );
+		$this->assertCount( 2, $this->get_pending_records()[ $ids[0] ] );
+
+		$this->run_cleanup();
+
 		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast.png' ) );
 		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast-10x10.png' ) );
 		$this->assertCount( 1, $this->requested_urls( 'POST', 'pnglast.png' ) );
 		$this->assertCount( 1, $this->requested_urls( 'POST', 'pnglast-10x10.png' ) );
+		$this->assertEqualsCanonicalizing( array( wp_basename( get_attached_file( $ids[0] ) ), wp_get_attachment_metadata( $ids[0] )['sizes']['small']['file'] ), array_keys( $this->uploaded ) );
+		$this->assertSame( array(), $this->get_pending_records() );
+		$this->assertSame( array(), get_post_meta( $ids[0], '_bnog_converted_png' ) );
+		$this->assert_cdn_urls_valid( $ids );
+		$this->assert_visitors_get_files( $posts );
+		$this->assertSame( 'pnglast.png', wp_unique_filename( $this->dir, 'pnglast.png' ) );
+	}
+
+	public function test_grace_period_is_filterable() {
+		add_filter( 'bnog_replaced_file_grace_period', '__return_zero' );
+		list( $ids, $posts ) = $this->convert_synced_image();
+
+		$this->run_cleanup( false );
+
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+		$this->assertSame( array(), $this->get_pending_records() );
 		$this->assert_visitors_get_files( $posts );
 	}
 
 	/**
-	 * A PNG that is still needed stays on the CDN, while the others go.
+	 * Deleting the attachment doesn't wait for the grace period.
 	 */
-	public function test_kept_png_stays_on_the_cdn() {
-		$posts = $this->create_posts();
-		$id    = $this->create_image();
-		add_post_meta( $posts[0], '_fl_builder_data', array( self::URL . 'pnglast.png' ) );
-		$this->start_sync( array( $id ), false );
-		$this->assertTrue( $this->run_cron() );
-		$this->start_sync( array( $id ) );
+	public function test_old_files_go_with_the_attachment() {
+		list( $ids ) = $this->convert_synced_image();
 
-		$this->assertTrue( $this->run_cron() );
+		wp_delete_attachment( $ids[0], true );
+		$this->assertSame( array(), $this->requested_urls( 'DELETE', '/pnglast.png' ) ); // The translation took the record.
+		wp_delete_attachment( $ids[1], true );
 
-		$this->assert_kept( $id, 1 );
-		$this->assertSame( array(), $this->requested_urls( 'DELETE', '/pnglast.png' ) );
-		$this->assertArrayNotHasKey( 'pnglast-10x10.png', $this->uploaded );
-		$this->assertFileDoesNotExist( $this->dir . '/pnglast-10x10.png' );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast-10x10.png' ) );
+		$this->assertSame( array(), preg_grep( '/^pnglast/', array_keys( $this->uploaded ) ) );
+		$this->assertSame( array(), glob( $this->dir . '/pnglast*' ) );
 	}
 
 	/**
-	 * A PNG that could not be deleted from the CDN is tried again, and kept locally until then.
+	 * What decided that the PNG could go is checked again when its CDN copy is due.
+	 *
+	 * @testWith ["unsynced", false]
+	 *           ["translation's CDN URL", false]
+	 *           ["failed search", false]
+	 *           ["new reference", true]
+	 *           ["structured reference", false]
+	 *           ["another attachment", false]
+	 *           ["local copy kept", false]
+	 *
+	 * @param string $change  What changed during the grace period.
+	 * @param bool   $deleted Whether the PNG is deleted from the CDN.
+	 */
+	public function test_cleanup_checks_again( $change, $deleted ) {
+		list( $ids, $posts ) = $this->convert_synced_image();
+		$pending             = 1; // Of the main file's PNG. The size's goes, unless the whole attachment waits.
+		$kept                = 0;
+		$waits               = in_array( $change, array( 'unsynced', 'failed search' ), true );
+
+		switch ( $change ) {
+			case 'unsynced':
+				delete_post_meta( $ids[0], '_bnog_synced' );
+				break;
+			case "translation's CDN URL":
+				update_post_meta( $ids[1], '_bnog_cdn_url', 'https://test-zone.b-cdn.net/wp-content/uploads/2026/12/pnglast.png' );
+				break;
+			case 'failed search':
+				$this->fail_query( '/^SELECT ID .*post_content LIKE/s' );
+				break;
+			case 'new reference':
+				$posts[] = self::factory()->post->create( array( 'post_content' => self::URL . 'pnglast.png' ) );
+				add_post_meta( end( $posts ), 'image', self::URL . 'pnglast.png' );
+				$pending = 0;
+				break;
+			case 'structured reference':
+				add_post_meta( $posts[0], '_fl_builder_data', array( self::URL . 'pnglast.png' ) );
+				$pending = 0;
+				$kept    = 1;
+				break;
+			case 'another attachment':
+				self::factory()->attachment->create_object( '2026/12/pnglast.png', 0, array( 'post_mime_type' => 'image/png' ) );
+				$pending = 0;
+				break;
+			case 'local copy kept':
+				add_filter( 'wp_delete_file', '__return_empty_string' );
+				imagepng( imagecreatetruecolor( 40, 40 ), $this->dir . '/pnglast.png' );
+				$record = $this->get_pending_records()[ $ids[0] ]['pnglast.png'];
+				update_post_meta( $ids[0], '_bnog_converted_png', array_merge( $record, array( 'hash' => md5_file( $this->dir . '/pnglast.png' ) ) ), $record );
+				$pending = 0;
+				$kept    = 1;
+				break;
+		}
+
+		$this->run_cleanup();
+
+		$remaining = $this->get_pending_records();
+		$this->assertCount( (int) $deleted, $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+		$this->assertCount( $waits ? 0 : 1, $this->requested_urls( 'DELETE', '/pnglast-10x10.png' ) );
+		$this->assertCount( $waits ? 2 : $pending, $remaining ? $remaining[ $ids[0] ] : array() );
+		$this->assertCount( $kept, wp_list_filter( get_post_meta( $ids[0], '_bnog_converted_png' ), array( 'kept' => true ) ) );
+		$this->assert_cdn_urls_valid( $ids );
+		$this->assert_visitors_get_files( $posts );
+		if ( 'new reference' === $change ) {
+			$this->assertSame( array( self::URL . 'pnglast.jpg' ), array_values( array_unique( $this->get_stored_references( array( end( $posts ) ) ) ) ) );
+		}
+	}
+
+	/**
+	 * A failed deletion is tried again at the next run, and a file that is already gone counts as deleted.
 	 *
 	 * @testWith [403]
 	 *           [500]
+	 *           [404]
 	 *
-	 * @param int $code Response to the deletion.
+	 * @param int $code Response to the deletion of a size.
 	 */
 	public function test_failed_cdn_deletion_is_repeated( $code ) {
-		$posts = $this->create_posts();
-		$id    = $this->create_image();
-		$this->start_sync( array( $id ), false );
-		$this->assertTrue( $this->run_cron() );
-		$this->start_sync( array( $id ) );
+		list( $ids, $posts ) = $this->convert_synced_image();
 		$this->http_response_code = function ( $url, $args ) use ( $code ) {
-			return 'DELETE' === $args['method'] && false !== strpos( $url, '/pnglast.png' ) ? $code : 200;
+			return 'DELETE' === $args['method'] && false !== strpos( $url, '/pnglast-10x10.png' ) ? $code : 200;
 		};
 
-		$this->assertTrue( $this->run_cron() );
+		$this->run_cleanup();
 
-		$this->assertSame( '', get_post_meta( $id, '_bnog_synced', true ) );
-		$this->assertSame( 1, $this->count_records() );
-		$this->assertFileExists( $this->dir . '/pnglast.png' );
-		$this->assertArrayHasKey( 'pnglast.png', $this->uploaded );
-		$this->assert_local_files_exist( $posts, array( $id ) );
+		$this->assertArrayNotHasKey( 'pnglast.png', $this->uploaded );
+		$this->assertSame( '1', get_post_meta( $ids[0], '_bnog_synced', true ) );
+		if ( 404 === $code ) {
+			$this->assertSame( array(), $this->get_pending_records() );
+			return;
+		}
+		$this->assertSame( array( 'pnglast-10x10.png' ), array_keys( $this->get_pending_records()[ $ids[0] ] ) );
+		$this->assertArrayHasKey( 'pnglast-10x10.png', $this->uploaded );
 		$this->assert_visitors_get_files( $posts );
 
 		$this->http_response_code = 200;
-		$this->assertTrue( $this->run_cron() );
+		$this->run_cleanup( false );
 
-		$this->assert_converted( array( $id ), $posts );
-		$this->assertSame( array(), glob( $this->dir . '/pnglast*.png' ) );
-		$this->assertSame( '1', get_post_meta( $id, '_bnog_synced', true ) );
+		$this->assertCount( 2, $this->requested_urls( 'DELETE', '/pnglast-10x10.png' ) );
+		$this->assertArrayNotHasKey( 'pnglast-10x10.png', $this->uploaded );
+		$this->assertSame( array(), $this->get_pending_records() );
+	}
+
+	/**
+	 * The storage refuses paths that could be a folder. Asking again won't change that.
+	 */
+	public function test_path_that_cannot_be_deleted_is_kept() {
+		list( $ids ) = $this->convert_synced_image();
+		$record      = $this->get_pending_records()[ $ids[0] ]['pnglast.png'];
+		update_post_meta( $ids[0], '_bnog_converted_png', array_merge( $record, array( 'old' => 'pnglast#1.png' ) ), $record );
+
+		$this->run_cleanup();
+
+		$this->assertSame( array(), $this->requested_urls( 'DELETE', 'pnglast#1' ) );
+		$this->assertSame( array( 'pnglast#1.png' ), array_column( wp_list_filter( get_post_meta( $ids[0], '_bnog_converted_png' ), array( 'kept' => true ) ), 'old' ) );
+		$this->assertSame( array(), $this->get_pending_records() );
+	}
+
+	/**
+	 * A sync working on the records at the same time holds the lock: the cleanup comes back later.
+	 */
+	public function test_cleanup_waits_for_a_running_sync() {
+		list( $ids ) = $this->convert_synced_image();
+		$name        = $this->invoke_private( bunny_net_offload_gelform()->media_handler, 'get_queue_lock_name' );
+		$other       = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$other->get_var( $other->prepare( 'SELECT GET_LOCK( %s, 0 )', $name ) );
+
+		$this->run_cleanup();
+		$other->get_var( $other->prepare( 'SELECT RELEASE_LOCK( %s )', $name ) );
+		$other->close();
+
+		$this->assertSame( array(), $this->requested_urls( 'DELETE' ) );
+		$this->assertNotFalse( wp_next_scheduled( BNOG_Media_Handler::DELETE_REPLACED_HOOK ) );
+		$this->assertCount( 2, $this->get_pending_records()[ $ids[0] ] );
 	}
 
 	/**
@@ -545,6 +801,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 				$this->uploaded = array();
 				$posts          = $this->create_posts();
 				$ids            = array( $this->create_image(), $this->create_image( false ) );
+				$this->put_pngs_on_cdn( $ids );
 				$this->start_sync( array( $ids[0] ) );
 
 				$values = array();
@@ -571,6 +828,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 				if ( $keep_local_files || ! get_post_meta( $ids[0], '_bnog_synced', true ) ) {
 					$this->assert_local_files_exist( $posts, $ids, $message );
 				}
+				$this->assert_cdn_urls_valid( $ids, $message );
 
 				// Without resizing, an image that wasn't converted yet stays a PNG.
 				$this->start_sync( array( $ids[0] ), $resize_again );
@@ -583,6 +841,15 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 				}
 				if ( $resize_again ) {
 					$this->assert_converted( $ids, $posts, $message );
+				}
+
+				// Once due, the PNGs go from the CDN, unless still used.
+				$this->run_cleanup();
+				$this->assert_cdn_urls_valid( $ids, "$message, after the cleanup" );
+				$this->assert_visitors_get_files( $posts, "$message, after the cleanup" );
+				if ( $resize_again ) {
+					$this->assertSame( array(), preg_grep( '/\.png$/', array_keys( $this->uploaded ) ), $message );
+					$this->assertSame( array(), $this->get_pending_records(), $message );
 				}
 
 				$this->delete_files();
@@ -628,6 +895,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 				$this->uploaded = array();
 				$posts          = $this->create_posts();
 				$ids            = array( $this->create_image(), $this->create_image( false ) );
+				$this->put_pngs_on_cdn( $ids );
 				$this->start_sync( $ids );
 				$message  = "killed at $first and $second";
 				$finished = $this->run_cron_killed_at( '//', $first );
@@ -637,10 +905,12 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 					if ( $keep_local_files ) {
 						$this->assert_local_files_exist( $posts, $ids, $message );
 					}
+					$this->assert_cdn_urls_valid( $ids, $message );
 					$this->run_cron_killed_at( '//', $second );
 					if ( $keep_local_files ) {
 						$this->assert_local_files_exist( $posts, $ids, "$message, after both" );
 					}
+					$this->assert_cdn_urls_valid( $ids, "$message, after both" );
 
 					for ( $run = 1; $run <= 4; $run++ ) {
 						$this->assertTrue( $this->run_cron(), $message );
@@ -654,12 +924,17 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 						$this->assertArrayHasKey( wp_basename( $metadata['file'] ), $this->uploaded, $message );
 						$this->assertArrayHasKey( $metadata['sizes']['thumbnail']['file'], $this->uploaded, $message );
 						$this->assertSame( $metadata['sizes']['thumbnail']['file'], $metadata['sizes']['small']['file'], $message );
-						$this->assertSame( array(), wp_list_filter( get_post_meta( $id, '_bnog_converted_png' ), array( 'kept' => false ) ), $message );
+						$this->assertSame( array(), $this->get_unfinished_records( $id ), $message );
 					}
 					$this->assert_visitors_get_files( $posts, $message );
 					if ( $keep_local_files ) {
 						$this->assert_local_files_exist( $posts, $ids, "$message, at the end" );
 					}
+
+					$this->run_cleanup();
+					$this->assert_cdn_urls_valid( $ids, "$message, after the cleanup" );
+					$this->assert_visitors_get_files( $posts, "$message, after the cleanup" );
+					$this->assert_only_used_pngs_on_cdn( $ids, $message );
 				}
 
 				$this->delete_files();
@@ -757,7 +1032,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	 * @param int $count Expected number.
 	 */
 	private function assert_kept( $id, $count ) {
-		$records = get_post_meta( $id, '_bnog_converted_png' );
+		$records = wp_list_filter( get_post_meta( $id, '_bnog_converted_png' ), array( 'kept' => true ) );
 		$this->assertCount( $count, $records );
 		foreach ( $records as $record ) {
 			$this->assertTrue( $record['kept'] );

@@ -218,6 +218,7 @@ final class Bunny_Net_Offload_Gelform {
         // Clear scheduled events.
         wp_clear_scheduled_hook( 'bnog_process_queue' );
         wp_clear_scheduled_hook( 'bnog_process_repair_queue' );
+        wp_clear_scheduled_hook( 'bnog_delete_replaced_files' );
     }
 
     /**

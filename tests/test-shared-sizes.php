@@ -108,11 +108,16 @@ class BNOG_Test_Shared_Sizes extends BNOG_Unit_Test_Case {
 		$attachment_id = $this->upload_png();
 		$this->configure_plugin( array( 'convert_png_to_jpg' => true ) );
 
+		add_filter( 'bnog_replaced_file_grace_period', '__return_zero' );
+
 		$this->assertTrue( bunny_net_offload_gelform()->media_handler->sync_attachment( $attachment_id, true ) );
 
 		$this->assert_sizes_converted( $attachment_id );
 		$this->assert_each_file_uploaded_once( $attachment_id );
+		$this->assertEmpty( $this->requested_urls( 'DELETE' ), 'Old PNGs stay on the CDN until the cleanup.' );
+
 		// Each old PNG is deleted once, also the one the sizes share.
+		bunny_net_offload_gelform()->media_handler->delete_replaced_files();
 		$this->assertEqualsCanonicalizing(
 			array( 'bnog-shared.png', 'bnog-shared-150x150.png', 'bnog-shared-300x200.png', 'bnog-shared-768x512.png', 'bnog-shared-360x240.png' ),
 			array_map( 'basename', $this->requested_urls( 'DELETE' ) )
