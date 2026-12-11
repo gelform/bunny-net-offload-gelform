@@ -669,6 +669,31 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * The raw UPDATE bypasses the options API, which caches autoloaded options all together.
+	 */
+	public function test_updated_option_is_not_served_from_the_cache() {
+		global $wpdb;
+		update_option( 'test_html_option', 'old', true );
+		$this->assertSame( 'old', get_option( 'test_html_option' ) );
+
+		$result = $this->invoke_private(
+			bunny_net_offload_gelform()->media_handler,
+			'update_column_references',
+			$wpdb->options,
+			'option_value',
+			'option_name',
+			'test_html_option',
+			function () {
+				return 'new';
+			},
+			'option'
+		);
+
+		$this->assertTrue( $result );
+		$this->assertSame( 'new', get_option( 'test_html_option' ) );
+	}
+
+	/**
 	 * The translation then still uses the PNG.
 	 */
 	public function test_png_stays_if_a_translation_cannot_be_updated() {
@@ -738,6 +763,82 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * References in options and term meta. Arrays, such as widgets and theme mods, keep the PNG.
+	 * Transients are deleted, so they regenerate.
+	 *
+	 * @return array[]
+	 */
+	public function data_options_and_term_meta() {
+		$url = self::URL . 'pnglast.png';
+		$new = self::URL . 'pnglast.jpg';
+		return array(
+			'plain string option'   => array( 'option', "<img src=\"$url\">", "<img src=\"$new\">", 0 ),
+			'option with an array'  => array( 'option', array( 'url' => $url ), array( 'url' => $url ), 1 ),
+			'theme mod'             => array( 'theme_mod', $url, $url, 1 ),
+			'term meta'             => array( 'term_meta', $url, $new, 0 ),
+			'term meta with array'  => array( 'term_meta', array( $url ), array( $url ), 1 ),
+			'relative path in term' => array( 'term_meta', '2026/12/pnglast.png', '2026/12/pnglast.jpg', 0 ),
+			'transient'             => array( 'transient', $url, false, 0 ),
+			'plugin option'         => array( 'plugin_option', $url, $url, 0 ),
+		);
+	}
+
+	/**
+	 * Regression (#52): they were neither updated nor kept the PNG.
+	 *
+	 * @dataProvider data_options_and_term_meta
+	 *
+	 * @param string $where    Where the reference is stored.
+	 * @param mixed  $value    Value stored.
+	 * @param mixed  $expected Value after the sync.
+	 * @param int    $kept     Number of PNGs that must stay.
+	 */
+	public function test_references_in_options_and_term_meta( $where, $value, $expected, $kept ) {
+		$ids  = array( $this->create_image(), $this->create_image( false ) );
+		$term = self::factory()->term->create();
+		$get  = array(
+			'option'        => function () {
+				return get_option( 'test_html_option' );
+			},
+			'theme_mod'     => function () {
+				return get_theme_mod( 'header_image' );
+			},
+			'term_meta'     => function () use ( $term ) {
+				return get_term_meta( $term, 'image', true );
+			},
+			'transient'     => function () {
+				return get_transient( 'bnog_test_html' );
+			},
+			'plugin_option' => function () {
+				return get_option( 'bnog_test_file' );
+			},
+		);
+
+		if ( 'option' === $where ) {
+			update_option( 'test_html_option', $value );
+		} elseif ( 'theme_mod' === $where ) {
+			set_theme_mod( 'header_image', $value );
+		} elseif ( 'term_meta' === $where ) {
+			add_term_meta( $term, 'image', wp_slash( $value ) );
+		} elseif ( 'transient' === $where ) {
+			set_transient( 'bnog_test_html', $value );
+		} else {
+			update_option( 'bnog_test_file', $value );
+		}
+		$this->start_sync( $ids );
+
+		$this->assertTrue( $this->run_cron() );
+
+		// Read from the object cache too, which must not keep the old value.
+		$this->assertSame( $expected, $get[ $where ]() );
+		$this->reset_plugin_caches();
+		wp_cache_flush();
+		$this->assertSame( $expected, $get[ $where ]() );
+		$this->assertSame( (bool) $kept, file_exists( $this->dir . '/pnglast.png' ) );
+		$this->assert_kept( $ids[0], $kept );
+	}
+
+	/**
 	 * A later sync uploads it without searching again, and a kept PNG goes with its attachment.
 	 */
 	public function test_kept_png_that_fails_to_upload() {
@@ -770,17 +871,33 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 
 	/**
 	 * The page that needs the PNG can still show the image.
+	 *
+	 * Regression (#53): after editing, the deleted attachment has another main file than the
+	 * translation, which wasn't found then.
+	 *
+	 * @testWith [false]
+	 *           [true]
+	 *
+	 * @param bool $edited Whether the image was edited before it was deleted.
 	 */
-	public function test_kept_png_passes_to_the_translation() {
+	public function test_kept_png_passes_to_the_translation( $edited ) {
 		$posts = $this->create_posts();
 		$ids   = array( $this->create_image(), $this->create_image( false ) );
 		add_post_meta( $posts[0], '_fl_builder_data', array( self::URL . 'pnglast.png' ) );
 		$this->start_sync( array( $ids[0] ) );
 		$this->assertTrue( $this->run_cron() );
+		$this->assert_kept( $ids[0], 1 );
+
+		if ( $edited ) {
+			copy( $this->dir . '/pnglast.jpg', $this->dir . '/pnglast-e1.jpg' );
+			update_attached_file( $ids[0], $this->dir . '/pnglast-e1.jpg' );
+			update_post_meta( $ids[0], '_wp_attachment_backup_sizes', array( 'full-orig' => array( 'file' => 'pnglast.jpg' ) ) );
+		}
 
 		wp_delete_attachment( $ids[0], true );
 		$this->assertFileExists( $this->dir . '/pnglast.png' );
 		$this->assertSame( array(), $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+		$this->assertCount( 1, wp_list_filter( get_post_meta( $ids[1], '_bnog_converted_png' ), array( 'old' => 'pnglast.png', 'kept' => true ) ) );
 
 		wp_delete_attachment( $ids[1], true );
 		$this->assertFileDoesNotExist( $this->dir . '/pnglast.png' );
