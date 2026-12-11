@@ -389,6 +389,24 @@ class BNOG_Media_Handler {
      * @return string[] The names another attachment in that folder uses.
      */
     private function get_filenames_used_elsewhere( $attachment_id, $names ) {
+        $users = $this->get_attachments_using_files( $attachment_id, $names );
+
+        // Callers delete what is unused, so assume the worst if the search failed.
+        if ( null === $users ) {
+            return array_values( $names );
+        }
+
+        return array_intersect( array_values( $names ), array_merge( array(), ...array_values( $users ) ) );
+    }
+
+    /**
+     * Find the other attachments that use any of an attachment's files.
+     *
+     * @param int      $attachment_id Attachment ID.
+     * @param string[] $names         Filenames in the attachment's folder.
+     * @return array|null Lists of the names each one uses, by attachment ID, or null if the search failed.
+     */
+    private function get_attachments_using_files( $attachment_id, $names ) {
         global $wpdb;
 
         $names  = array_values( $names );
@@ -424,7 +442,7 @@ class BNOG_Media_Handler {
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
         $result = $wpdb->query(
             $wpdb->prepare(
-                "SELECT f.meta_value AS attached_file, m.meta_key, m.meta_value FROM {$wpdb->postmeta} f
+                "SELECT f.post_id, f.meta_value AS attached_file, m.meta_key, m.meta_value FROM {$wpdb->postmeta} f
                 INNER JOIN {$wpdb->posts} p ON p.ID = f.post_id AND p.post_type = 'attachment'
                 INNER JOIN {$wpdb->postmeta} m ON m.post_id = f.post_id AND m.meta_key IN ( '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_backup_sizes' )
                 WHERE f.meta_key = '_wp_attached_file' AND f.post_id <> %d AND f.meta_value LIKE %s
@@ -434,13 +452,12 @@ class BNOG_Media_Handler {
             )
         );
 
-        // Callers delete what is unused, so assume the worst if the query failed. get_results()
-        // can't tell: it returns an empty array then too.
+        // get_results() can't tell that the query failed: it returns an empty array then too.
         if ( false === $result ) {
-            return $names;
+            return null;
         }
 
-        $used = array();
+        $users = array();
 
         foreach ( $wpdb->last_result as $row ) {
             // The same name in a subfolder is another file.
@@ -448,15 +465,20 @@ class BNOG_Media_Handler {
                 continue;
             }
 
-            $used = array_merge(
-                $used,
+            $used = array_intersect(
+                $names,
                 '_wp_attached_file' === $row->meta_key
                     ? array( wp_basename( $row->meta_value ) )
                     : $this->get_filenames_in_metadata( maybe_unserialize( $row->meta_value ) )
             );
+
+            if ( $used ) {
+                $id           = (int) $row->post_id;
+                $users[ $id ] = array_values( array_unique( array_merge( isset( $users[ $id ] ) ? $users[ $id ] : array(), $used ) ) );
+            }
         }
 
-        return array_intersect( $names, $used );
+        return $users;
     }
 
     /**
@@ -962,9 +984,18 @@ class BNOG_Media_Handler {
     public function handle_delete( $attachment_id ) {
         // WordPress doesn't know about converted PNGs that are still there.
         $converted = get_post_meta( $attachment_id, self::CONVERTED_PNG_META );
-        $shared_id = $converted ? current( $this->get_attachments_sharing_file( $attachment_id ) ) : false;
         foreach ( $converted as $key => $record ) {
             // The image is still there, e.g. as a translation, so references to the PNG must work.
+            // Found by the converted file, not the main file: this one may have been edited since.
+            $users = $this->get_attachments_using_files( $attachment_id, array( $record['old'], $record['new'] ) );
+
+            // Without knowing, the PNG stays, on the CDN too.
+            if ( null === $users ) {
+                unset( $converted[ $key ] );
+                continue;
+            }
+
+            $shared_id = key( $users );
             if ( $shared_id ) {
                 add_post_meta( $shared_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
                 if ( ! $record['kept'] ) {
@@ -975,7 +1006,7 @@ class BNOG_Media_Handler {
             }
 
             $png = dirname( get_attached_file( $attachment_id ) ) . '/' . $record['old'];
-            if ( $this->is_recorded_png( $png, $record ) && ! $this->get_filenames_used_elsewhere( $attachment_id, array( $record['old'] ) ) ) {
+            if ( $this->is_recorded_png( $png, $record ) ) {
                 wp_delete_file( $png );
             }
         }
@@ -2222,7 +2253,8 @@ class BNOG_Media_Handler {
 
     /**
      * Update references to a file when it is renamed (e.g. PNG to JPEG): in post content,
-     * in post meta, and in the records of other attachments that share the file.
+     * post meta, term meta and options, and in the records of other attachments that share
+     * the file.
      *
      * Only references to this exact file change: see get_reference_replacements().
      *
@@ -2307,38 +2339,43 @@ class BNOG_Media_Handler {
             return null;
         }
 
-        foreach ( $meta_ids as $meta_id ) {
-            // Read each value (unserialized) right before writing it. The metadata API
-            // has no conditional update by meta ID, so a tiny window remains in which
-            // a concurrent save could be overwritten.
-            $meta = get_metadata_by_mid( 'post', (int) $meta_id );
+        $complete = $this->update_meta_references( 'post', $meta_ids, $old_relative, $new_relative, $replacements ) && $complete;
 
-            if ( ! $meta ) {
-                $complete = $complete && ! $wpdb->last_error;
-                continue;
-            }
+        // Term meta, such as a category image.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $meta_ids = $wpdb->get_col(
+            $wpdb->prepare(
+                "SELECT meta_id FROM {$wpdb->termmeta} WHERE " . implode( ' OR ', array_fill( 0, count( $likes ), 'meta_value LIKE %s' ) ),
+                $likes
+            )
+        );
 
-            // Arrays and objects (e.g. page builder data) are only searched, not changed.
-            $original_string = (string) maybe_serialize( $meta->meta_value );
+        if ( $wpdb->last_error ) {
+            return null;
+        }
 
-            // A value that is nothing but the uploads-relative path is a reference too.
-            $updated_string = $original_string === $old_relative
-                ? $new_relative
-                : $this->replace_references( $original_string, $replacements );
+        $complete = $this->update_meta_references( 'term', $meta_ids, $old_relative, $new_relative, $replacements ) && $complete;
 
-            if ( null === $updated_string || ( is_serialized( $original_string ) && false !== strpos( $original_string, '"' . $old_relative . '"' ) ) ) {
-                $complete = false;
-                continue;
-            }
+        // Options, such as widgets and theme mods. Transients are caches that expire, and the
+        // plugin's own options hold names of files it works on.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $option_names = $wpdb->get_col(
+            $wpdb->prepare(
+                "SELECT option_name FROM {$wpdb->options} WHERE (" . implode( ' OR ', array_fill( 0, count( $likes ), 'option_value LIKE %s' ) ) . ') AND option_name NOT LIKE %s AND option_name NOT LIKE %s AND option_name NOT LIKE %s',
+                array_merge( $likes, array( $wpdb->esc_like( '_transient_' ) . '%', $wpdb->esc_like( '_site_transient_' ) . '%', $wpdb->esc_like( 'bnog_' ) . '%' ) )
+            )
+        );
 
-            if ( $updated_string === $original_string ) {
-                continue;
-            }
+        if ( $wpdb->last_error ) {
+            return null;
+        }
 
-            // Goes through the metadata API: serializes, clears the meta cache,
-            // and fires updated_post_meta. Unlike update_post_meta(), it does
-            // not unslash, so the value is passed as-is.
-            if ( ! update_metadata_by_mid( 'post', (int) $meta_id, $updated_string ) ) {
+        foreach ( $option_names as $option_name ) {
+            $transform = function ( $value ) use ( $old_relative, $new_relative, $replacements ) {
+                return $this->get_updated_reference_value( $value, $old_relative, $new_relative, $replacements );
+            };
+
+            if ( null === $this->update_column_references( $wpdb->options, 'option_value', 'option_name', $option_name, $transform ) ) {
                 $complete = false;
             }
         }
@@ -2436,9 +2473,7 @@ class BNOG_Media_Handler {
     /**
      * Apply replacements to one post's content.
      *
-     * Not wp_update_post(): no revision, kses filtering or new modified date. The
-     * UPDATE only applies if the content is still what was read, so a save made in
-     * between is never overwritten; the replacement is then retried on the new content.
+     * Not wp_update_post(): no revision, kses filtering or new modified date.
      *
      * @param int     $post_id      Post ID.
      * @param array[] $replacements Replacements from get_reference_replacements().
@@ -2447,39 +2482,70 @@ class BNOG_Media_Handler {
     private function update_post_content_references( $post_id, $replacements ) {
         global $wpdb;
 
+        $transform = function ( $content ) use ( $replacements ) {
+            return $this->replace_references( $content, $replacements );
+        };
+
+        return $this->update_column_references( $wpdb->posts, 'post_content', 'ID', (int) $post_id, $transform );
+    }
+
+    /**
+     * Update the references in one value in the database: a post's content or an option.
+     *
+     * The UPDATE only applies if the value is still what was read, so a save made in
+     * between is never overwritten; the replacement is then retried on the new value.
+     *
+     * @param string     $table     Table name.
+     * @param string     $column    Column with the value.
+     * @param string     $id_column Column that identifies the row.
+     * @param int|string $id        Value of that column.
+     * @param callable   $transform Returns the new value, or null if it can't be updated.
+     * @return bool|null Whether the value was changed, or null if that failed.
+     */
+    private function update_column_references( $table, $column, $id_column, $id, $transform ) {
+        global $wpdb;
+
+        $placeholder = is_int( $id ) ? '%d' : '%s';
+
         for ( $attempt = 0; $attempt < 3; $attempt++ ) {
             // The hash makes the comparison byte-exact, whatever the column's charset and collation.
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-            $post = $wpdb->get_row( $wpdb->prepare( "SELECT post_content, SHA2(post_content, 256) AS content_hash FROM {$wpdb->posts} WHERE ID = %d", $post_id ) );
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+            $row = $wpdb->get_row( $wpdb->prepare( "SELECT {$column}, SHA2({$column}, 256) AS value_hash FROM {$table} WHERE {$id_column} = {$placeholder}", $id ) );
 
-            if ( ! $post ) {
+            if ( ! $row ) {
                 return $wpdb->last_error ? null : false;
             }
 
-            $new_content = $this->replace_references( $post->post_content, $replacements );
+            $value     = $row->{$column};
+            $new_value = $transform( $value );
 
-            if ( null === $new_content ) {
+            if ( null === $new_value ) {
                 return null;
             }
 
-            if ( $new_content === $post->post_content ) {
+            if ( $new_value === $value ) {
                 return false;
             }
 
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
             $result = $wpdb->query(
                 $wpdb->prepare(
-                    "UPDATE {$wpdb->posts} SET post_content = %s WHERE ID = %d AND SHA2(post_content, 256) = %s",
-                    $new_content,
-                    $post_id,
-                    $post->content_hash
+                    "UPDATE {$table} SET {$column} = %s WHERE {$id_column} = {$placeholder} AND SHA2({$column}, 256) = %s",
+                    $new_value,
+                    $id,
+                    $row->value_hash
                 )
             );
 
             if ( $result ) {
                 // The raw UPDATE bypasses WordPress, and a persistent object cache
-                // would otherwise keep serving the old content.
-                clean_post_cache( $post_id );
+                // would otherwise keep serving the old value.
+                if ( $wpdb->posts === $table ) {
+                    clean_post_cache( $id );
+                } else {
+                    wp_cache_delete( $id, 'options' );
+                    wp_cache_delete( 'alloptions', 'options' );
+                }
                 return true;
             }
 
@@ -2489,9 +2555,82 @@ class BNOG_Media_Handler {
             }
         }
 
-        bunny_net_offload_gelform()->log( sprintf( 'Could not update image references in post %d after converting a file.', $post_id ), 'error' );
+        bunny_net_offload_gelform()->log( sprintf( 'Could not update image references in %s %s after converting a file.', $table, $id ), 'error' );
 
         return null;
+    }
+
+    /**
+     * Update the references in meta values.
+     *
+     * @param string   $meta_type    'post' or 'term'.
+     * @param string[] $meta_ids     IDs of the rows that may have references.
+     * @param string   $old_relative Old path relative to uploads.
+     * @param string   $new_relative New path relative to uploads.
+     * @param array[]  $replacements Replacements from get_reference_replacements().
+     * @return bool Whether all references were updated.
+     */
+    private function update_meta_references( $meta_type, $meta_ids, $old_relative, $new_relative, $replacements ) {
+        global $wpdb;
+
+        $complete = true;
+
+        foreach ( $meta_ids as $meta_id ) {
+            // Read each value (unserialized) right before writing it. The metadata API
+            // has no conditional update by meta ID, so a tiny window remains in which
+            // a concurrent save could be overwritten.
+            $meta = get_metadata_by_mid( $meta_type, (int) $meta_id );
+
+            if ( ! $meta ) {
+                $complete = $complete && ! $wpdb->last_error;
+                continue;
+            }
+
+            $original_string = (string) maybe_serialize( $meta->meta_value );
+            $updated_string  = $this->get_updated_reference_value( $original_string, $old_relative, $new_relative, $replacements );
+
+            if ( null === $updated_string ) {
+                $complete = false;
+                continue;
+            }
+
+            if ( $updated_string === $original_string ) {
+                continue;
+            }
+
+            // Goes through the metadata API: serializes, clears the meta cache,
+            // and fires updated_{$meta_type}_meta. Unlike update_post_meta(), it does
+            // not unslash, so the value is passed as-is.
+            if ( ! update_metadata_by_mid( $meta_type, (int) $meta_id, $updated_string ) ) {
+                $complete = false;
+            }
+        }
+
+        return $complete;
+    }
+
+    /**
+     * Apply the replacements to a stored value.
+     *
+     * Arrays and objects (e.g. page builder data, theme mods) are only searched, not changed.
+     *
+     * @param string  $value        Value as stored, serialized if it is an array or object.
+     * @param string  $old_relative Old path relative to uploads.
+     * @param string  $new_relative New path relative to uploads.
+     * @param array[] $replacements Replacements from get_reference_replacements().
+     * @return string|null Updated value, or null if it has references that can't be updated.
+     */
+    private function get_updated_reference_value( $value, $old_relative, $new_relative, $replacements ) {
+        // A value that is nothing but the uploads-relative path is a reference too.
+        $updated = $value === $old_relative
+            ? $new_relative
+            : $this->replace_references( $value, $replacements );
+
+        if ( null === $updated || ( is_serialized( $value ) && false !== strpos( $value, '"' . $old_relative . '"' ) ) ) {
+            return null;
+        }
+
+        return $updated;
     }
 
     /**
