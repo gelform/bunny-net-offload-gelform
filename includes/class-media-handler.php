@@ -81,17 +81,27 @@ class BNOG_Media_Handler {
     const FAILED_FILE_META = '_bnog_failed_file';
 
     /**
-     * Post meta, one row per file: a PNG converted to JPEG whose references are still being
-     * updated. Names of the 'old' and 'new' file, and the 'hash' of the old one. The PNG is
-     * deleted last, so nothing breaks if PHP is killed before that. It is 'kept' if something
-     * still needs it after the update.
+     * Post meta, one row per file: a file saved under a new name, such as a PNG converted
+     * to JPEG or an image the site maps to another format. Named for the PNGs it was first
+     * used for. Holds the names of the 'old' and 'new' file, and the 'hash' of the old one.
+     *
+     * While references are updated, the old file stays, so nothing breaks if PHP is killed.
+     * Then the local copy is deleted, and the CDN copy is due for deletion at 'delete_after'
+     * (see delete_replaced_files()). It is 'kept' if something still needs it.
      *
      * @var string
      */
     const CONVERTED_PNG_META = '_bnog_converted_png';
 
     /**
-     * Error code if the references to a converted PNG could not be searched.
+     * Cron hook that deletes the CDN copies of replaced files once they are due.
+     *
+     * @var string
+     */
+    const DELETE_REPLACED_HOOK = 'bnog_delete_replaced_files';
+
+    /**
+     * Error code if the references to a file saved under a new name could not be searched.
      *
      * @var string
      */
@@ -180,6 +190,8 @@ class BNOG_Media_Handler {
         // Background processing cron.
         add_action( 'bnog_process_queue', array( $this, 'process_queue' ) );
         add_action( 'bnog_process_delete_local_queue', array( $this, 'process_delete_local_queue' ) );
+        add_action( self::DELETE_REPLACED_HOOK, array( $this, 'delete_replaced_files' ) );
+        add_action( 'init', array( $this, 'ensure_cleanup_scheduled' ) );
 
         // AJAX handlers for sync.
         add_action( 'wp_ajax_bnog_sync_media', array( $this, 'ajax_sync_media' ) );
@@ -445,7 +457,8 @@ class BNOG_Media_Handler {
         $taken = $this->reserve_filenames( $files, $stem );
 
         // The main file doesn't tell every name: after PNG-to-JPEG conversion,
-        // photo.jpg can still have a photo-300x300.png size or a photo.png original.
+        // photo.jpg can still have a photo-300x300.png size or a photo.png original,
+        // and a replaced photo.png may still be on the CDN.
         // Read in chunks, since a common name can match much of a large library.
         foreach ( array_chunk( array_keys( $files ), 1000 ) as $post_ids ) {
             $ids_sql = implode( ',', $post_ids );
@@ -455,7 +468,8 @@ class BNOG_Media_Handler {
             $values = $wpdb->get_col(
                 $wpdb->prepare(
                     "SELECT meta_value FROM {$wpdb->postmeta}
-                    WHERE post_id IN ({$ids_sql}) AND meta_key IN ( '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ) AND meta_value LIKE %s",
+                    WHERE post_id IN ({$ids_sql}) AND meta_key IN ( '_wp_attachment_metadata', '_wp_attachment_backup_sizes', %s ) AND meta_value LIKE %s",
+                    self::CONVERTED_PNG_META,
                     '%"' . $wpdb->esc_like( $stem ) . '%'
                 )
             );
@@ -463,7 +477,8 @@ class BNOG_Media_Handler {
             $names = array();
 
             foreach ( $values as $value ) {
-                $names = array_merge( $names, $this->get_filenames_in_metadata( maybe_unserialize( $value ) ) );
+                $value = maybe_unserialize( $value );
+                $names = array_merge( $names, isset( $value['old'] ) ? array( $value['old'] ) : $this->get_filenames_in_metadata( $value ) );
             }
 
             $taken = $this->reserve_filenames( $names, $stem, $taken );
@@ -1341,14 +1356,14 @@ class BNOG_Media_Handler {
      * @param int $attachment_id Attachment ID.
      */
     public function handle_delete( $attachment_id ) {
-        // WordPress doesn't know about converted PNGs that are still there.
+        // WordPress doesn't know about replaced files that are still there.
         $converted = get_post_meta( $attachment_id, self::CONVERTED_PNG_META );
         foreach ( $converted as $key => $record ) {
-            // The image is still there, e.g. as a translation, so references to the PNG must work.
+            // The image is still there, e.g. as a translation, so references to the old file must work.
             // Found by the converted file, not the main file: this one may have been edited since.
             $users = $this->get_attachments_using_files( $attachment_id, array( $record['old'], $record['new'] ) );
 
-            // Without knowing, the PNG stays, on the CDN too.
+            // Without knowing, the old file stays, on the CDN too.
             if ( null === $users ) {
                 unset( $converted[ $key ] );
                 continue;
@@ -1357,7 +1372,7 @@ class BNOG_Media_Handler {
             $shared_id = key( $users );
             if ( $shared_id ) {
                 add_post_meta( $shared_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
-                if ( ! $record['kept'] ) {
+                if ( ! $record['kept'] && ! isset( $record['delete_after'] ) ) {
                     delete_post_meta( $shared_id, '_bnog_synced' ); // The next sync finishes it.
                 }
                 unset( $converted[ $key ] );
@@ -2186,7 +2201,12 @@ class BNOG_Media_Handler {
         // An earlier attempt was interrupted after converting the main file. Attachments sharing a
         // size are found by their main file, so finish that before converting sizes. And as that
         // may be what kills PHP, first upload everything as it is.
-        $unfinished      = wp_list_filter( get_post_meta( $attachment_id, self::CONVERTED_PNG_META ), array( 'new' => wp_basename( $main_file ), 'kept' => false ) );
+        $unfinished      = array_filter(
+            wp_list_filter( get_post_meta( $attachment_id, self::CONVERTED_PNG_META ), array( 'new' => wp_basename( $main_file ), 'kept' => false ) ),
+            function ( $record ) {
+                return ! isset( $record['delete_after'] );
+            }
+        );
         $resize_later    = $resize_before_sync && $unfinished && ! $repeated;
         $reference_error = null;
         if ( $resize_later ) {
@@ -2194,15 +2214,15 @@ class BNOG_Media_Handler {
         }
 
         $process_options = array(
-            'attachment_id'    => $attachment_id,
-            'on_png_converted' => function ( $png, $new_file ) use ( $attachment_id ) {
+            'attachment_id' => $attachment_id,
+            'on_converted'  => function ( $old_file, $new_file ) use ( $attachment_id ) {
                 $record = array(
-                    'old'  => wp_basename( $png ),
+                    'old'  => wp_basename( $old_file ),
                     'new'  => wp_basename( $new_file ),
-                    'hash' => md5_file( $png ),
+                    'hash' => md5_file( $old_file ),
                     'kept' => false,
                 );
-                // A record of an earlier attempt names a JPEG that was never used.
+                // A record of an earlier attempt names a file that was never used.
                 foreach ( wp_list_filter( get_post_meta( $attachment_id, self::CONVERTED_PNG_META ), array( 'old' => $record['old'] ) ) as $outdated ) {
                     delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $outdated ) );
                 }
@@ -2218,7 +2238,7 @@ class BNOG_Media_Handler {
                 bunny_net_offload_gelform()->log( 'Image processing failed during sync: ' . $processed->get_error_message(), 'warning' );
                 // Continue with original file.
             } else {
-                // If the file path changed (e.g. PNG to JPEG conversion), update WordPress records.
+                // If the file was saved under a new name (PNG to JPEG, or a mapped format), update WordPress records.
                 if ( $processed !== $main_file ) {
                     $old_file_basename = basename( $main_file );
                     $new_file_basename = basename( $processed );
@@ -2340,9 +2360,9 @@ class BNOG_Media_Handler {
                         }
                         $metadata_updated = true;
 
-                        // If path changed (PNG to JPEG), update references and tracking.
+                        // If it was saved under a new name, update references and tracking.
                         if ( $thumb_converted ) {
-                            // Save this before the PNG is deleted, in case PHP is killed during this loop.
+                            // Save this before the old file is deleted, in case PHP is killed during this loop.
                             wp_update_attachment_metadata( $attachment_id, $metadata );
                             $reference_error = $this->replace_file( $thumb_file, $processed, $attachment_id );
                             if ( $reference_error ) {
@@ -2412,7 +2432,7 @@ class BNOG_Media_Handler {
             return $this->sync_attachment( $attachment_id, true, true );
         }
 
-        // After PNG-to-JPEG conversion, attachments sharing the file still have the old URLs.
+        // After a file was saved under a new name, attachments sharing it still have the old URLs.
         foreach ( $this->get_attachments_sharing_file( $attachment_id ) as $shared_id ) {
             if ( get_post_meta( $shared_id, '_bnog_cdn_url', true ) ) {
                 $this->copy_cdn_urls( $attachment_id, $shared_id );
@@ -2515,7 +2535,8 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Update the references to a file that got a new name, then delete it if it is a converted PNG.
+     * Update the references to a file that got a new name. If it was recorded as replaced and
+     * nothing still needs it, delete it locally, and later from the CDN.
      *
      * @param string $old_file      Old file path.
      * @param string $new_file      New file path, in the same directory.
@@ -2524,7 +2545,7 @@ class BNOG_Media_Handler {
      */
     private function replace_file( $old_file, $new_file, $attachment_id ) {
         $updated = $this->update_content_references( $old_file, $new_file, $attachment_id );
-        $error   = new WP_Error( self::REFERENCES_NOT_UPDATED, 'Could not update the references to a converted image.' );
+        $error   = new WP_Error( self::REFERENCES_NOT_UPDATED, 'Could not update the references to a file saved under a new name.' );
 
         if ( null === $updated ) {
             return $error;
@@ -2535,16 +2556,18 @@ class BNOG_Media_Handler {
                 continue;
             }
 
-            // Something still needs the PNG, such as a translation with another main file, or
+            // Something still needs the old file, such as a translation with another main file, or
             // "Restore image" after the image was edited.
             $backups = $this->get_filenames_in_metadata( get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true ) );
             if ( ! $updated || in_array( $record['old'], $backups, true ) || $this->get_filenames_used_elsewhere( $attachment_id, array( $record['old'] ) ) ) {
                 return $this->keep_png( $attachment_id, $record ) ? null : $error;
             }
 
-            // Remove the record first. The other way round, a new upload could get the name of the
-            // deleted PNG and be taken for it.
-            if ( ! delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) ) ) {
+            // The CDN copy stays for a while: the new file isn't uploaded yet, and page caches,
+            // shared links and tables this plugin doesn't search may still point at the old one.
+            // The record keeps its name reserved, see get_attachment_filenames().
+            $pending = array_merge( $record, array( 'delete_after' => time() + $this->get_grace_period() ) );
+            if ( ! update_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $pending ), $record ) ) {
                 return $error;
             }
 
@@ -2555,7 +2578,22 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Record that a converted PNG stays, until the attachment is deleted.
+     * Seconds the CDN copy of a replaced file stays after nothing in the database needs it.
+     *
+     * @return int
+     */
+    private function get_grace_period() {
+        /**
+         * Filters how long the CDN copy of a file saved under a new name stays, for links from
+         * outside the database such as page caches and shared links.
+         *
+         * @param int $seconds Default 30 days.
+         */
+        return max( 0, (int) apply_filters( 'bnog_replaced_file_grace_period', 30 * DAY_IN_SECONDS ) );
+    }
+
+    /**
+     * Record that a replaced file stays, until the attachment is deleted.
      *
      * @param int   $attachment_id Attachment ID.
      * @param array $record        Current record.
@@ -2566,7 +2604,8 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Finish PNG-to-JPEG conversions that were interrupted, and upload the PNGs that are still needed.
+     * Finish replacements of files saved under a new name that were interrupted, and upload
+     * the old files that are still needed.
      *
      * Runs after the other uploads: if this is what kills PHP, the new files are at least on the CDN.
      *
@@ -2579,7 +2618,20 @@ class BNOG_Media_Handler {
         foreach ( get_post_meta( $attachment_id, self::CONVERTED_PNG_META ) as $record ) {
             $old_file = dirname( $main_file ) . '/' . $record['old'];
             $new_file = dirname( $main_file ) . '/' . $record['new'];
+
             $metadata = wp_get_attachment_metadata( $attachment_id, true );
+
+            // Finished, but for the CDN copy, see delete_replaced_files().
+            if ( isset( $record['delete_after'] ) ) {
+                // The attachment has the name again, e.g. after regenerating thumbnails. The
+                // CDN copy is overwritten with the new file.
+                if ( in_array( $record['old'], array_merge( array( wp_basename( $main_file ) ), $this->get_filenames_in_metadata( $metadata ) ), true ) ) {
+                    delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
+                } elseif ( ! $record['kept'] && $this->is_recorded_png( $old_file, $record ) && ! $this->get_filenames_used_elsewhere( $attachment_id, array( $record['old'] ) ) ) {
+                    wp_delete_file( $old_file ); // PHP was killed before it was deleted.
+                }
+                continue;
+            }
 
             // PHP may have been killed between the updates of the attachment itself.
             if ( $main_file === $new_file && ! $record['kept'] ) {
@@ -2587,8 +2639,8 @@ class BNOG_Media_Handler {
                     $metadata['file'] = _wp_relative_upload_path( $new_file );
                     wp_update_attachment_metadata( $attachment_id, $metadata );
                 }
-                if ( 'image/png' === get_post_mime_type( $attachment_id ) ) {
-                    $file_type = wp_check_filetype( $new_file, wp_get_mime_types() );
+                $file_type = wp_check_filetype( $new_file, wp_get_mime_types() );
+                if ( $file_type['type'] && get_post_mime_type( $attachment_id ) !== $file_type['type'] ) {
                     wp_update_post( array( 'ID' => $attachment_id, 'post_mime_type' => $file_type['type'] ) );
                 }
                 $this->update_attachment_dimensions( $attachment_id, $new_file );
@@ -2597,8 +2649,8 @@ class BNOG_Media_Handler {
             $in_use  = array_merge( array( wp_basename( $main_file ) ), $this->get_filenames_in_metadata( $metadata ) );
             $backups = $this->get_filenames_in_metadata( get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true ) );
 
-            // PHP was killed before the attachment got the new name, or the PNG is gone or was
-            // replaced since. Whatever is there now stays.
+            // PHP was killed before the attachment got the new name, or the old file is gone or
+            // was replaced since. Whatever is there now stays.
             if ( in_array( $record['old'], $in_use, true ) || ! $this->is_recorded_png( $old_file, $record ) ) {
                 delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
                 continue;
@@ -2608,7 +2660,7 @@ class BNOG_Media_Handler {
                 continue;
             }
 
-            // The attachment may have got other files since. Then the PNG is the better one to refer to.
+            // The attachment may have got other files since. Then the old file is the better one to refer to.
             if ( ! in_array( $record['new'], array_merge( $in_use, $backups ), true ) ) {
                 $this->keep_png( $attachment_id, $record );
                 continue;
@@ -2620,9 +2672,13 @@ class BNOG_Media_Handler {
             }
         }
 
-        // Links in content go to the CDN, where the PNG may never have been.
+        // Links in content go to the CDN, where the old file may never have been. One kept after its
+        // local copy was deleted is only on the CDN, see delete_replaced_file().
         foreach ( wp_list_filter( get_post_meta( $attachment_id, self::CONVERTED_PNG_META ), array( 'kept' => true ) ) as $record ) {
             $old_file = dirname( $main_file ) . '/' . $record['old'];
+            if ( isset( $record['delete_after'] ) ) {
+                continue;
+            }
             $cdn_url  = bunny_net_offload_gelform()->storage->upload( $old_file, bunny_net_offload_gelform()->storage->path_to_remote_path( $old_file ) );
             if ( is_wp_error( $cdn_url ) ) {
                 return $cdn_url;
@@ -2633,7 +2689,7 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Whether a file is still the PNG that was converted, not another one with its name.
+     * Whether a file is still the one that was saved under a new name, not another one with its name.
      *
      * @param string $file   File path.
      * @param array  $record Record of the conversion.
@@ -2641,6 +2697,306 @@ class BNOG_Media_Handler {
      */
     private function is_recorded_png( $file, $record ) {
         return is_readable( $file ) && md5_file( $file ) === $record['hash'];
+    }
+
+    /**
+     * Schedule the daily deletion of replaced files' CDN copies, if it is missing.
+     */
+    public function ensure_cleanup_scheduled() {
+        if ( bunny_net_offload_gelform()->is_configured() && ! wp_next_scheduled( self::DELETE_REPLACED_HOOK ) ) {
+            wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', self::DELETE_REPLACED_HOOK );
+        }
+    }
+
+    /**
+     * Delete the CDN copies of replaced files that are due (cron job).
+     *
+     * Runs as long as the time budget allows, and continues in a few minutes if that isn't enough.
+     * A file that has to wait is checked again a day later, so it can't hold up the others.
+     */
+    public function delete_replaced_files() {
+        global $wpdb;
+
+        if ( ! bunny_net_offload_gelform()->is_configured() ) {
+            return;
+        }
+
+        // Check Files takes the queue lock for a moment per attachment it requeues, and pauses if
+        // it can't too often. It ends, and leaves pending records alone, so this can wait.
+        if ( $this->is_repair_running() ) {
+            wp_schedule_single_event( time() + HOUR_IN_SECONDS, self::DELETE_REPLACED_HOOK );
+            return;
+        }
+
+        // A sync may be working on the same records.
+        if ( ! $this->hold_queue_lock() ) {
+            wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::DELETE_REPLACED_HOOK );
+            return;
+        }
+
+        // Often in the same cron request as process_queue(), so its time counts too.
+        $start  = isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : microtime( true );
+        $budget = $this->get_time_budget();
+
+        try {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            $rows = $wpdb->get_results(
+                $wpdb->prepare(
+                    "SELECT pm.post_id, pm.meta_value FROM {$wpdb->postmeta} pm
+                    INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'attachment'
+                    WHERE pm.meta_key = %s AND pm.meta_value LIKE %s ORDER BY pm.meta_id",
+                    self::CONVERTED_PNG_META,
+                    '%' . $wpdb->esc_like( '"delete_after"' ) . '%'
+                )
+            );
+
+            // An attachment's files are searched for together.
+            $due = array();
+            foreach ( $rows as $row ) {
+                $record = maybe_unserialize( $row->meta_value );
+                if ( is_array( $record ) && isset( $record['delete_after'] ) && empty( $record['kept'] ) && $record['delete_after'] <= time() ) {
+                    $due[ (int) $row->post_id ][] = $record;
+                }
+            }
+
+            foreach ( $due as $attachment_id => $records ) {
+                // wpdb may have reconnected, which drops the lock.
+                if ( microtime( true ) - $start > $budget || ! $this->hold_queue_lock() || $this->is_repair_running() ) {
+                    wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::DELETE_REPLACED_HOOK );
+                    break;
+                }
+
+                $this->delete_replaced_files_of( $attachment_id, $records );
+            }
+        } finally {
+            $this->release_queue_lock();
+        }
+    }
+
+    /**
+     * Whether Check Files is running.
+     *
+     * @return bool
+     */
+    private function is_repair_running() {
+        $repair = bunny_net_offload_gelform()->repair;
+
+        return $repair && $repair->is_running();
+    }
+
+    /**
+     * Delete the CDN copies of an attachment's replaced files, if nothing needs them any more.
+     *
+     * Everything that decided that their local copies could go is checked again, as it may
+     * have changed since. When in doubt, a file waits a day.
+     *
+     * @param int     $attachment_id Attachment ID.
+     * @param array[] $records       Its due records.
+     */
+    private function delete_replaced_files_of( $attachment_id, $records ) {
+        $ready = array();
+        foreach ( $records as $record ) {
+            if ( $this->is_replaced_file_unused( $attachment_id, $record ) ) {
+                $ready[] = $record;
+            }
+        }
+
+        if ( ! $ready ) {
+            return;
+        }
+
+        // References added since are updated too. Searching for each file means scanning
+        // posts, meta and options every time, so first look for any of them at once.
+        $dir   = dirname( get_attached_file( $attachment_id ) );
+        $found = $this->has_content_references( $dir, array_column( $ready, 'old' ) );
+
+        foreach ( $ready as $record ) {
+            $old_file = $dir . '/' . $record['old'];
+
+            if ( null === $found ) {
+                $this->postpone_replaced_file( $attachment_id, $record );
+                continue;
+            }
+
+            if ( $found ) {
+                $updated = $this->update_content_references( $old_file, $dir . '/' . $record['new'], $attachment_id );
+                if ( null === $updated ) {
+                    $this->postpone_replaced_file( $attachment_id, $record );
+                    continue;
+                }
+                if ( ! $updated ) {
+                    $this->keep_png( $attachment_id, $record );
+                    continue;
+                }
+            }
+
+            // A path that can't be deleted never will be. Other errors are tried again later;
+            // a file that is already gone counts as deleted.
+            $storage     = bunny_net_offload_gelform()->storage;
+            $remote_path = $storage->path_to_remote_path( $old_file );
+            $deleted     = $storage->delete( $remote_path );
+            if ( is_wp_error( $deleted ) ) {
+                if ( 'invalid_path' === $deleted->get_error_code() ) {
+                    $this->keep_png( $attachment_id, $record );
+                } else {
+                    $this->postpone_replaced_file( $attachment_id, $record );
+                }
+                continue;
+            }
+
+            bunny_net_offload_gelform()->api->purge_url( $storage->get_cdn_url( $remote_path ), true );
+            delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
+        }
+    }
+
+    /**
+     * Check whether the CDN copy of a replaced file may go, apart from references in content.
+     *
+     * Records that settle it otherwise are dropped, kept, or put off for a day.
+     *
+     * @param int   $attachment_id Attachment ID.
+     * @param array $record        Its record, with 'delete_after'.
+     * @return bool Whether only references in content are left to check.
+     */
+    private function is_replaced_file_unused( $attachment_id, $record ) {
+        $main_file = get_attached_file( $attachment_id );
+        $old_file  = dirname( $main_file ) . '/' . $record['old'];
+        $in_use    = array_merge( array( wp_basename( $main_file ) ), $this->get_filenames_in_metadata( wp_get_attachment_metadata( $attachment_id, true ) ) );
+        $backups   = $this->get_filenames_in_metadata( get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true ) );
+
+        // The attachment uses the name again, e.g. after regenerating thumbnails: the CDN copy is its own.
+        if ( ! $main_file || in_array( $record['old'], $in_use, true ) ) {
+            delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
+            return false;
+        }
+
+        // Another attachment uses it, and deletes it with itself.
+        $users = $this->get_attachments_using_files( $attachment_id, array( $record['old'] ) );
+        if ( null === $users ) {
+            $this->postpone_replaced_file( $attachment_id, $record );
+            return false;
+        }
+        if ( $users ) {
+            delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
+            return false;
+        }
+
+        // PHP was killed before the local copy was deleted, or another plugin kept it from being
+        // deleted, for a reason of its own.
+        if ( $this->is_recorded_png( $old_file, $record ) ) {
+            wp_delete_file( $old_file );
+            clearstatcache();
+            if ( file_exists( $old_file ) ) {
+                $this->keep_png( $attachment_id, $record );
+                return false;
+            }
+        }
+
+        // Another file has the name now, which nothing records: leave its CDN copy alone.
+        if ( file_exists( $old_file ) ) {
+            delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
+            return false;
+        }
+
+        // "Restore image" needs it, or references would go to a file the attachment no longer has.
+        if ( in_array( $record['old'], $backups, true ) || ! in_array( $record['new'], array_merge( $in_use, $backups ), true ) ) {
+            $this->keep_png( $attachment_id, $record );
+            return false;
+        }
+
+        // Visitors are sent to the CDN URLs of attachments. Those name the new file only once
+        // it is uploaded, also for translations.
+        if ( ! get_post_meta( $attachment_id, '_bnog_synced', true ) || $this->is_cdn_url_recorded( bunny_net_offload_gelform()->storage->path_to_remote_path( $old_file ) ) ) {
+            $this->postpone_replaced_file( $attachment_id, $record );
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Check a replaced file again a day later.
+     *
+     * @param int   $attachment_id Attachment ID.
+     * @param array $record        Its record.
+     */
+    private function postpone_replaced_file( $attachment_id, $record ) {
+        update_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( array_merge( $record, array( 'delete_after' => time() + DAY_IN_SECONDS ) ) ), $record );
+    }
+
+    /**
+     * Whether any post, meta or option may refer to some of an attachment's old files.
+     *
+     * Searches like update_content_references(), without the patterns that decide, so a
+     * match may be a false one.
+     *
+     * @param string   $dir   Folder of the files.
+     * @param string[] $names Filenames.
+     * @return bool|null Null if searching failed.
+     */
+    private function has_content_references( $dir, $names ) {
+        global $wpdb;
+
+        $base_dir = trailingslashit( wp_normalize_path( wp_get_upload_dir()['basedir'] ) );
+        $likes    = array();
+
+        foreach ( $names as $name ) {
+            $file = wp_normalize_path( $dir . '/' . $name );
+            if ( 0 !== strpos( $file, $base_dir ) ) {
+                continue;
+            }
+            foreach ( $this->get_reference_replacements( substr( $file, strlen( $base_dir ) ), $name ) as $replacement ) {
+                $likes[] = '%' . str_replace( '-', '%', $wpdb->esc_like( $replacement['search'] ) ) . '%';
+            }
+        }
+
+        if ( ! $likes ) {
+            return false;
+        }
+
+        $queries = array(
+            array( "SELECT 1 FROM {$wpdb->posts} WHERE (%s) LIMIT 1", 'post_content', array() ),
+            array( "SELECT 1 FROM {$wpdb->postmeta} WHERE (%s) AND meta_key NOT LIKE %%s AND meta_key NOT IN ('_wp_attached_file', '_wp_attachment_metadata') LIMIT 1", 'meta_value', array( '_bnog_%' ) ),
+            array( "SELECT 1 FROM {$wpdb->termmeta} WHERE (%s) LIMIT 1", 'meta_value', array() ),
+            array( "SELECT 1 FROM {$wpdb->options} WHERE (%s) AND option_name NOT LIKE %%s LIMIT 1", 'option_value', array( $wpdb->esc_like( 'bnog_' ) . '%' ) ),
+        );
+
+        foreach ( $queries as list( $sql, $column, $args ) ) {
+            $condition = implode( ' OR ', array_fill( 0, count( $likes ), "{$column} LIKE %s" ) );
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
+            $result = $wpdb->query( $wpdb->prepare( sprintf( $sql, $condition ), array_merge( $likes, $args ) ) );
+
+            if ( false === $result ) {
+                return null;
+            }
+            if ( $result ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether any attachment's CDN URLs still name a file.
+     *
+     * @param string $remote_path Path of the file on the CDN.
+     * @return bool True if they do, or if that could not be checked.
+     */
+    private function is_cdn_url_recorded( $remote_path ) {
+        global $wpdb;
+
+        // By path: the CDN domain may have changed since the URL was saved.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $result = $wpdb->query(
+            $wpdb->prepare(
+                "SELECT 1 FROM {$wpdb->postmeta} WHERE meta_key LIKE %s AND meta_value LIKE %s LIMIT 1",
+                $wpdb->esc_like( '_bnog_cdn_url' ) . '%',
+                '%/' . $wpdb->esc_like( ltrim( $remote_path, '/' ) )
+            )
+        );
+
+        return false === $result || 0 < $result;
     }
 
     /**

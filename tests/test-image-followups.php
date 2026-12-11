@@ -334,7 +334,8 @@ class BNOG_Test_Image_Followups extends BNOG_Unit_Test_Case {
 			$this->assertSame( $file, $medium['file'] );
 			$this->assertSame( $new_type, $medium['mime-type'] );
 		}
-		$this->assertSame( 'jpg' === $from, file_exists( $main ) );
+		$this->assertFileDoesNotExist( $main );
+		$this->assertFileDoesNotExist( $size );
 	}
 
 	public function test_upload_records_the_type_of_the_new_file() {
@@ -346,6 +347,7 @@ class BNOG_Test_Image_Followups extends BNOG_Unit_Test_Case {
 		$upload = bunny_net_offload_gelform()->media_handler->handle_upload( array( 'file' => $file, 'url' => 'https://example.org/photo.jpg', 'type' => 'image/jpeg' ) );
 
 		$this->assertSame( array( 'file' => $this->dir . '/photo.webp', 'url' => 'https://example.org/photo.webp', 'type' => 'image/webp' ), $upload );
+		$this->assertFileDoesNotExist( $file );
 	}
 
 	private function map_jpeg_to_webp( $mapped ) {
