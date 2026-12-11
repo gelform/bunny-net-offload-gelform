@@ -360,23 +360,13 @@ class BNOG_Image_Processor {
     /**
      * Check if a file exists, or existed before an attachment's local files were removed.
      *
+     * Covers every file of an attachment: sizes, PDF previews and GIF posters too.
+     *
      * @param string $file_path Path to the file.
      * @return bool
      */
     private function is_name_taken( $file_path ) {
-        global $wpdb;
-
-        if ( file_exists( $file_path ) ) {
-            return true;
-        }
-
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-        return (bool) $wpdb->get_var(
-            $wpdb->prepare(
-                "SELECT 1 FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value = %s LIMIT 1",
-                _wp_relative_upload_path( $file_path )
-            )
-        );
+        return file_exists( $file_path ) || bunny_net_offload_gelform()->media_handler->is_attachment_filename( $file_path );
     }
 
     /**
