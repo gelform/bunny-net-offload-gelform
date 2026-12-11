@@ -311,11 +311,17 @@ class BNOG_Media_Handler {
      * which attachment. The PDF's own preview must not count as taken there, or every
      * regeneration would rename it.
      *
+     * The REST API applies this filter too, to list missing sizes, so only count it
+     * from wp_generate_attachment_metadata(). Core offers no hook at its start.
+     *
      * @param string[] $sizes Image size names.
      * @return string[] Unchanged.
      */
     public function start_pdf_preview( $sizes ) {
-        $this->pdf_preview = true;
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace
+        $callers = array_column( debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS ), 'function' );
+
+        $this->pdf_preview = in_array( 'wp_generate_attachment_metadata', $callers, true ) ? true : null;
 
         return $sizes;
     }
@@ -349,15 +355,16 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Check whether any attachment uses exactly this file name, on disk or only on the CDN.
+     * Check whether another attachment uses this file name, or one derived from it, on disk or only on the CDN.
      *
-     * For files that are renamed after they were written, where wp_unique_filename()
-     * would also count names merely derived from this one.
+     * For files that are renamed after they were written. Unlike wp_unique_filename(),
+     * the files of the attachment being changed don't count.
      *
-     * @param string $file_path Absolute path.
+     * @param string $file_path     Absolute path.
+     * @param int    $attachment_id Attachment whose own files don't count, or 0.
      * @return bool
      */
-    public function is_attachment_filename( $file_path ) {
+    public function is_attachment_filename( $file_path, $attachment_id = 0 ) {
         $base_dir = trailingslashit( wp_normalize_path( wp_get_upload_dir()['basedir'] ) );
         $dir      = trailingslashit( wp_normalize_path( dirname( $file_path ) ) );
         $name     = wp_basename( $file_path );
@@ -367,7 +374,7 @@ class BNOG_Media_Handler {
             return false;
         }
 
-        $taken = $this->get_attachment_filenames( substr( $dir, strlen( $base_dir ) ), substr( $name, 0, $dot ), '', false );
+        $taken = $this->get_attachment_filenames( substr( $dir, strlen( $base_dir ) ), substr( $name, 0, $dot ), '', $attachment_id );
 
         return isset( $taken[ strtolower( $name ) ] );
     }
@@ -380,10 +387,10 @@ class BNOG_Media_Handler {
      * @param string $subdir  Folder relative to uploads, with trailing slash (empty for uploads itself).
      * @param string $stem    Filename without number and extension.
      * @param string $pdf     Normalized path of a PDF whose preview WordPress is making, or empty.
-     * @param bool   $derived Whether names derived from used names count too (see reserve_filenames()).
+     * @param int    $exclude Attachment whose files don't count, or 0.
      * @return array Lowercase filenames as keys.
      */
-    private function get_attachment_filenames( $subdir, $stem, $pdf = '', $derived = true ) {
+    private function get_attachment_filenames( $subdir, $stem, $pdf = '', $exclude = 0 ) {
         global $wpdb;
 
         // photo-300x200 can be a generated size of photo.jpg.
@@ -423,7 +430,7 @@ class BNOG_Media_Handler {
             $file = substr( $row->meta_value, strlen( $subdir ) );
 
             // Skip files in subfolders.
-            if ( false !== strpos( $file, '/' ) ) {
+            if ( false !== strpos( $file, '/' ) || (int) $row->post_id === (int) $exclude ) {
                 continue;
             }
 
@@ -435,7 +442,7 @@ class BNOG_Media_Handler {
             $files[ (int) $row->post_id ] = $file;
         }
 
-        $taken = $this->reserve_filenames( $files, $stem, array(), $derived );
+        $taken = $this->reserve_filenames( $files, $stem );
 
         // The main file doesn't tell every name: after PNG-to-JPEG conversion,
         // photo.jpg can still have a photo-300x300.png size or a photo.png original.
@@ -459,7 +466,7 @@ class BNOG_Media_Handler {
                 $names = array_merge( $names, $this->get_filenames_in_metadata( maybe_unserialize( $value ) ) );
             }
 
-            $taken = $this->reserve_filenames( $names, $stem, $taken, $derived );
+            $taken = $this->reserve_filenames( $names, $stem, $taken );
         }
 
         return $taken;
@@ -599,13 +606,12 @@ class BNOG_Media_Handler {
      * and photo-e1765300000123.jpg (edited) all reserve photo.jpg, whose own
      * generated files could otherwise overwrite them.
      *
-     * @param string[] $files   Filenames.
-     * @param string   $stem    Only keep this name and its numbered variants, in any extension.
-     * @param array    $taken   Lookup to add to.
-     * @param bool     $derived Whether to reserve the names files derive from too.
+     * @param string[] $files Filenames.
+     * @param string   $stem  Only keep this name and its numbered variants, in any extension.
+     * @param array    $taken Lookup to add to.
      * @return array Lowercase filenames as keys.
      */
-    private function reserve_filenames( $files, $stem, $taken = array(), $derived = true ) {
+    private function reserve_filenames( $files, $stem, $taken = array() ) {
         $variant = '/^' . preg_quote( strtolower( $stem ), '/' ) . '(?:-\d+)?(?:\.[^.]+)?$/';
 
         foreach ( $files as $file ) {
@@ -617,7 +623,7 @@ class BNOG_Media_Handler {
                 }
 
                 $file = preg_replace( '/-(?:\d+x\d+|scaled|rotated|e\d{13})(\.[^.]+)$/', '$1', $file, 1, $count );
-            } while ( $count && $derived );
+            } while ( $count );
         }
 
         return $taken;
@@ -2187,6 +2193,7 @@ class BNOG_Media_Handler {
         }
 
         $process_options = array(
+            'attachment_id'    => $attachment_id,
             'on_png_converted' => function ( $png, $new_file ) use ( $attachment_id ) {
                 $record = array(
                     'old'  => wp_basename( $png ),

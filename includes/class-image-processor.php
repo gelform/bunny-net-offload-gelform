@@ -105,6 +105,7 @@ class BNOG_Image_Processor {
      * @param string $file_path Path to the image file.
      * @param array  $options   Optional. Processing options. 'on_png_converted' is called with the
      *                          old and new path instead of deleting a PNG converted to JPEG.
+     *                          'attachment_id' is the attachment the file belongs to, if it has one.
      * @return string|WP_Error Path to processed file or WP_Error on failure.
      */
     public function process( $file_path, $options = array() ) {
@@ -136,6 +137,7 @@ class BNOG_Image_Processor {
             'jpeg_quality'    => isset( $config['jpeg_quality'] ) ? $config['jpeg_quality'] : 85,
             'png_compression' => isset( $config['png_compression'] ) ? $config['png_compression'] : 6,
             'webp_quality'    => isset( $config['webp_quality'] ) ? $config['webp_quality'] : 82,
+            'attachment_id'   => 0,
         );
 
         $options = wp_parse_args( $options, $defaults );
@@ -238,14 +240,14 @@ class BNOG_Image_Processor {
                 add_filter( 'jpeg_quality', $quality, PHP_INT_MAX );
 
                 try {
-                    $output_file = $this->save_image( $editor, $file_path, 'image/jpeg', true );
+                    $output_file = $this->save_image( $editor, $file_path, 'image/jpeg', true, (int) $options['attachment_id'] );
                 } finally {
                     remove_filter( 'wp_editor_set_quality', $quality, PHP_INT_MAX );
                     remove_filter( 'jpeg_quality', $quality, PHP_INT_MAX );
                 }
             } else {
                 // Replace the original file.
-                $output_file = $this->save_image( $editor, $file_path, $mime_type );
+                $output_file = $this->save_image( $editor, $file_path, $mime_type, false, (int) $options['attachment_id'] );
             }
 
             if ( is_wp_error( $output_file ) ) {
@@ -282,13 +284,14 @@ class BNOG_Image_Processor {
      * The image is written to a temporary file, which is moved into place only once it is
      * known to be complete: PHP can be killed, or the disk fill up, during the write.
      *
-     * @param WP_Image_Editor $editor    Editor with the processed image.
-     * @param string          $file_path Path to the original file.
-     * @param string          $mime_type MIME type to save as.
-     * @param bool            $convert   Optional. Save under a new, unique name instead of replacing the file.
+     * @param WP_Image_Editor $editor        Editor with the processed image.
+     * @param string          $file_path     Path to the original file.
+     * @param string          $mime_type     MIME type to save as.
+     * @param bool            $convert       Optional. Save under a new, unique name instead of replacing the file.
+     * @param int             $attachment_id Optional. Attachment the file belongs to, whose own files are no clash.
      * @return string|WP_Error Path to the saved image, or WP_Error if nothing was changed.
      */
-    private function save_image( $editor, $file_path, $mime_type, $convert = false ) {
+    private function save_image( $editor, $file_path, $mime_type, $convert = false, $attachment_id = 0 ) {
         // Replace the file a link points to, not the link.
         $target    = ! $convert && is_link( $file_path ) ? realpath( $file_path ) : $file_path;
         $extension = $convert ? 'jpg' : strtolower( pathinfo( $file_path, PATHINFO_EXTENSION ) );
@@ -333,7 +336,7 @@ class BNOG_Image_Processor {
                 // Pick the unique name only now, as nothing reserves it while the image is being written.
                 // wp_unique_filename() counts the original and its sizes as clashes when the site maps
                 // formats, so a resized image is only numbered if its name is really taken.
-                if ( $convert || $this->is_name_taken( $dir . '/' . $filename ) ) {
+                if ( $convert || $this->is_name_taken( $dir . '/' . $filename, $attachment_id ) ) {
                     $filename = wp_unique_filename( $dir, $filename );
                 }
 
@@ -362,11 +365,12 @@ class BNOG_Image_Processor {
      *
      * Covers every file of an attachment: sizes, PDF previews and GIF posters too.
      *
-     * @param string $file_path Path to the file.
+     * @param string $file_path     Path to the file.
+     * @param int    $attachment_id Attachment whose own files are no clash, or 0.
      * @return bool
      */
-    private function is_name_taken( $file_path ) {
-        return file_exists( $file_path ) || bunny_net_offload_gelform()->media_handler->is_attachment_filename( $file_path );
+    private function is_name_taken( $file_path, $attachment_id = 0 ) {
+        return file_exists( $file_path ) || bunny_net_offload_gelform()->media_handler->is_attachment_filename( $file_path, $attachment_id );
     }
 
     /**
