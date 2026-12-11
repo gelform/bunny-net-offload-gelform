@@ -2167,10 +2167,11 @@ class BNOG_Media_Handler {
 
         // A re-sync (e.g. Resize & re-sync) overwrites objects at the same remote
         // paths, so the edge cache must be purged afterwards. A failed sync removes
-        // _bnog_synced, so _bnog_cdn_url also counts as already uploaded.
+        // _bnog_synced, so _bnog_cdn_url also counts as already uploaded. So do files that
+        // failed or that Check Files found missing: the edge may have cached their 404.
         $was_synced   = (bool) get_post_meta( $attachment_id, '_bnog_synced', true );
         $had_cdn_url  = (bool) get_post_meta( $attachment_id, '_bnog_cdn_url', true );
-        $was_uploaded = $was_synced || $had_cdn_url;
+        $was_uploaded = $was_synced || $had_cdn_url || (bool) get_post_meta( $attachment_id, self::FAILED_FILE_META, true );
 
         // Get config for keep_local_files option.
         $config           = bunny_net_offload_gelform()->get_config();

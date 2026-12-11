@@ -30,7 +30,6 @@ delete_option( 'bnog_upload_queue' );
 delete_option( 'bnog_delete_local_status' );
 delete_option( 'bnog_delete_local_queue' );
 delete_option( 'bnog_repair_status' );
-delete_option( 'bnog_repair_queue' );
 
 // Delete transients.
 delete_transient( 'bnog_cdn_available' );

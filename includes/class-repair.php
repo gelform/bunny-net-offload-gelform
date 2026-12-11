@@ -27,14 +27,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 class BNOG_Repair {
 
     /**
-     * Option: IDs of the attachments still to check.
-     *
-     * @var string
-     */
-    const QUEUE_OPTION = 'bnog_repair_queue';
-
-    /**
-     * Option: progress and results of the current or last check.
+     * Option: progress and results of the current or last check. 'last_id' is the last
+     * attachment checked: the check goes through attachments by ID.
      *
      * @var string
      */
@@ -53,6 +47,13 @@ class BNOG_Repair {
      * @var int
      */
     const MAX_UNCHECKED_IN_ROW = 10;
+
+    /**
+     * Seconds to wait for the CDN to answer about one file.
+     *
+     * @var int
+     */
+    const HEAD_TIMEOUT = 5;
 
     /**
      * How many problems the status keeps to list on the Status tab. All are counted.
@@ -83,11 +84,26 @@ class BNOG_Repair {
     const UNKNOWN = 'unknown';
 
     /**
-     * Whether the last update_references() call changed anything.
+     * Whether the CDN failed to answer about a file of the attachment being checked.
+     * Its other files aren't asked about then.
      *
      * @var bool
      */
-    private $last_update_changed = false;
+    private $cdn_failed = false;
+
+    /**
+     * Time after which no more files are asked about, or null to finish the attachment.
+     *
+     * @var float|null
+     */
+    private $deadline = null;
+
+    /**
+     * Whether the check of the current attachment ran out of time, so it must be repeated.
+     *
+     * @var bool
+     */
+    private $out_of_time = false;
 
     /**
      * Constructor.
@@ -108,9 +124,17 @@ class BNOG_Repair {
     public function is_running() {
         $status = get_option( self::STATUS_OPTION, array() );
 
-        return ! empty( $status['running'] )
-            && ! empty( get_option( self::QUEUE_OPTION, array() ) )
-            && wp_next_scheduled( self::CRON_HOOK );
+        return ! empty( $status['running'] ) && wp_next_scheduled( self::CRON_HOOK );
+    }
+
+    /**
+     * Whether the last check was paused or interrupted, and can be continued.
+     *
+     * @param array $status Check status.
+     * @return bool
+     */
+    private function can_continue( $status ) {
+        return ! empty( $status['check_id'] ) && empty( $status['finished'] ) && ! $this->is_running();
     }
 
     /**
@@ -137,31 +161,23 @@ class BNOG_Repair {
             wp_send_json_error( array( 'message' => __( 'Please wait until the sync or the deletion of local files has finished.', 'bunny-net-offload-gelform' ) ) );
         }
 
-        $queue  = $media->get_fresh_option( self::QUEUE_OPTION );
         $status = $media->get_fresh_option( self::STATUS_OPTION );
 
-        if ( ! empty( $_POST['continue'] ) && $queue ) {
-            $status['running'] = true;
-            unset( $status['paused_reason'] );
+        if ( ! empty( $_POST['continue'] ) && $this->can_continue( $status ) ) {
+            $status['running']          = true;
             $status['unchecked_in_row'] = 0;
+            unset( $status['paused_reason'] );
         } else {
             global $wpdb;
 
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-            $queue = array_map(
-                'intval',
-                $wpdb->get_col(
-                    "SELECT DISTINCT pm.post_id FROM {$wpdb->postmeta} pm
-                    INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
-                    WHERE pm.meta_key = '_bnog_synced'
-                    AND p.post_type = 'attachment'
-                    AND p.post_status = 'inherit'
-                    ORDER BY pm.post_id"
-                )
+            $total = (int) $wpdb->get_var(
+                "SELECT COUNT(*) FROM {$wpdb->posts} p
+                WHERE p.post_type = 'attachment' AND p.post_status = 'inherit'
+                AND EXISTS ( SELECT 1 FROM {$wpdb->postmeta} pm WHERE pm.post_id = p.ID AND pm.meta_key = '_bnog_synced' )"
             );
 
-            if ( ! $queue ) {
-                delete_option( self::QUEUE_OPTION );
+            if ( ! $total ) {
                 wp_send_json_success(
                     array(
                         'message' => __( 'There is nothing to check: no files are on the CDN yet.', 'bunny-net-offload-gelform' ),
@@ -174,27 +190,24 @@ class BNOG_Repair {
                 'running'  => true,
                 'check_id' => wp_generate_uuid4(),
                 'started'  => time(),
-                'total'    => count( $queue ),
+                'total'    => $total,
+                'last_id'  => 0,
             );
         }
 
-        update_option( self::QUEUE_OPTION, $queue, false );
         update_option( self::STATUS_OPTION, $status, false );
-
-        if ( ! wp_next_scheduled( self::CRON_HOOK ) ) {
-            wp_schedule_single_event( time(), self::CRON_HOOK );
-        }
+        $this->schedule_next( 0 );
 
         wp_send_json_success(
             array(
                 'message' => __( 'Checking files in the background. The page will refresh.', 'bunny-net-offload-gelform' ),
-                'total'   => count( $queue ),
+                'total'   => (int) $status['total'],
             )
         );
     }
 
     /**
-     * AJAX: stop the check. Repairs made so far stay.
+     * AJAX: stop the check, or discard a paused one. Repairs made so far stay.
      */
     public function ajax_stop() {
         if ( ! isset( $_POST['nonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['nonce'] ) ), 'bnog_admin_nonce' ) ) {
@@ -205,20 +218,31 @@ class BNOG_Repair {
             wp_send_json_error( array( 'message' => __( 'Permission denied.', 'bunny-net-offload-gelform' ) ) );
         }
 
-        delete_option( self::QUEUE_OPTION );
         wp_clear_scheduled_hook( self::CRON_HOOK );
 
         $status             = bunny_net_offload_gelform()->media_handler->get_fresh_option( self::STATUS_OPTION );
         $status['running']  = false;
         $status['stopped']  = true;
         $status['finished'] = time();
+        unset( $status['paused_reason'] );
         update_option( self::STATUS_OPTION, $status, false );
 
         wp_send_json_success( array( 'message' => __( 'Check stopped.', 'bunny-net-offload-gelform' ) ) );
     }
 
     /**
-     * Check queued attachments until all are done, the check is stopped or time is up (cron job).
+     * Make sure the next run is scheduled.
+     *
+     * @param int $delay Seconds from now.
+     */
+    private function schedule_next( $delay ) {
+        if ( ! wp_next_scheduled( self::CRON_HOOK ) ) {
+            wp_schedule_single_event( time() + $delay, self::CRON_HOOK );
+        }
+    }
+
+    /**
+     * Check attachments until all are done, the check is stopped or time is up (cron job).
      */
     public function process_queue() {
         $media       = bunny_net_offload_gelform()->media_handler;
@@ -230,8 +254,10 @@ class BNOG_Repair {
             return;
         }
 
-        // A run that takes longer than a minute can overlap with the next one.
+        // Another run is still busy. Cron has used up the event that started this request,
+        // and that run may be about to end: make sure there is a next one.
         if ( ! $this->take_lock() ) {
+            $this->schedule_next( MINUTE_IN_SECONDS );
             return;
         }
 
@@ -240,22 +266,16 @@ class BNOG_Repair {
 
         try {
             // Schedule the next run first, so the check goes on even if this one is killed.
-            if ( ! wp_next_scheduled( self::CRON_HOOK ) ) {
-                wp_schedule_single_event( time() + 1, self::CRON_HOOK );
-            }
+            $this->schedule_next( 1 );
 
-            $this->recover_interrupted_item();
+            if ( ! $this->recover_interrupted_item() ) {
+                return;
+            }
 
             $checked = 0;
 
             while ( true ) {
-                $queue  = $media->get_fresh_option( self::QUEUE_OPTION );
                 $status = $media->get_fresh_option( self::STATUS_OPTION );
-
-                if ( ! $queue ) {
-                    $this->finish();
-                    return;
-                }
 
                 // Stopped, or paused.
                 if ( empty( $status['running'] ) ) {
@@ -265,29 +285,53 @@ class BNOG_Repair {
 
                 // Always check one: the request may have used up its time before it got here.
                 if ( $checked && microtime( true ) - $start_time >= $time_budget ) {
+                    $this->schedule_next( 1 );
                     return;
                 }
 
-                $attachment_id = (int) reset( $queue );
-                $check_id      = $status['check_id'];
+                $attachment_id = $this->get_next_id( isset( $status['last_id'] ) ? (int) $status['last_id'] : 0 );
+
+                // The query failed: try again later.
+                if ( null === $attachment_id ) {
+                    wp_clear_scheduled_hook( self::CRON_HOOK );
+                    $this->schedule_next( MINUTE_IN_SECONDS );
+                    return;
+                }
+
+                if ( ! $attachment_id ) {
+                    $this->finish();
+                    return;
+                }
+
+                $check_id = $status['check_id'];
 
                 // Note what is being checked, for the next run in case this one is killed.
                 $status['current'] = $attachment_id;
                 update_option( self::STATUS_OPTION, $status, false );
-                update_option( self::QUEUE_OPTION, array_values( array_diff( $queue, array( $attachment_id ) ) ), false );
 
-                $result = $this->check_attachment( $attachment_id );
+                // Only the first attachment of a run is always finished. The others stop asking
+                // the CDN when time is up, and are checked again by the next run.
+                $this->deadline = $checked ? $start_time + $time_budget : null;
+                $result         = $this->check_attachment( $attachment_id );
+                $this->deadline = null;
                 ++$checked;
 
-                // A new check has started since: its results are its own.
+                // Write nothing back if a new check has started since, or this was stopped.
                 $status = $media->get_fresh_option( self::STATUS_OPTION );
-                if ( empty( $status['check_id'] ) || $check_id !== $status['check_id'] ) {
+                if ( empty( $status['check_id'] ) || $check_id !== $status['check_id'] || ! empty( $status['finished'] ) ) {
                     return;
                 }
 
                 unset( $status['current'] );
-                $status = $this->add_result( $status, $attachment_id, $result );
-                update_option( self::STATUS_OPTION, $status, false );
+
+                if ( $this->out_of_time ) {
+                    update_option( self::STATUS_OPTION, $status, false );
+                    $this->schedule_next( 1 );
+                    return;
+                }
+
+                $status['last_id'] = $attachment_id;
+                update_option( self::STATUS_OPTION, $this->add_result( $status, $attachment_id, $result ), false );
             }
         } finally {
             $this->release_lock();
@@ -295,25 +339,60 @@ class BNOG_Repair {
     }
 
     /**
-     * Count the attachment that a killed run was checking as a problem.
+     * Get the next synced attachment to check.
+     *
+     * @param int $last_id ID of the last attachment checked.
+     * @return int|null Attachment ID, 0 if there are no more, or null if the query failed.
+     */
+    private function get_next_id( $last_id ) {
+        global $wpdb;
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $id = $wpdb->get_var(
+            $wpdb->prepare(
+                "SELECT p.ID FROM {$wpdb->posts} p
+                WHERE p.ID > %d AND p.post_type = 'attachment' AND p.post_status = 'inherit'
+                AND EXISTS ( SELECT 1 FROM {$wpdb->postmeta} pm WHERE pm.post_id = p.ID AND pm.meta_key = '_bnog_synced' )
+                ORDER BY p.ID LIMIT 1",
+                $last_id
+            )
+        );
+
+        if ( $wpdb->last_error ) {
+            return null;
+        }
+
+        return (int) $id;
+    }
+
+    /**
+     * Count the attachment that a killed run was checking as a problem, and go past it.
+     *
+     * @return bool Whether the check continues.
      */
     private function recover_interrupted_item() {
         $status = bunny_net_offload_gelform()->media_handler->get_fresh_option( self::STATUS_OPTION );
 
         if ( empty( $status['current'] ) ) {
-            return;
+            return true;
         }
 
         $attachment_id = (int) $status['current'];
         unset( $status['current'] );
 
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-        error_log( sprintf( '[Bunny.net Offload] PHP was stopped while checking the files of attachment %d, probably at its memory or time limit.', $attachment_id ) );
+        error_log( sprintf( '[Bunny.net Offload] PHP was stopped while checking the files of attachment %d, probably at its memory or time limit, or while waiting for the CDN.', $attachment_id ) );
 
+        // Counts towards pausing: a CDN that doesn't answer gets runs killed one after another.
         $result = $this->new_result();
         $this->add_problem( $result, '', 'interrupted' );
+        $result['unchecked'] = true;
 
-        update_option( self::STATUS_OPTION, $this->add_result( $status, $attachment_id, $result ), false );
+        $status['last_id'] = max( $attachment_id, isset( $status['last_id'] ) ? (int) $status['last_id'] : 0 );
+        $status            = $this->add_result( $status, $attachment_id, $result );
+        update_option( self::STATUS_OPTION, $status, false );
+
+        return ! empty( $status['running'] );
     }
 
     /**
@@ -415,7 +494,9 @@ class BNOG_Repair {
      * @return array Result: what was repaired, and the problems that remain.
      */
     public function check_attachment( $attachment_id ) {
-        $result = $this->new_result();
+        $result            = $this->new_result();
+        $this->cdn_failed  = false;
+        $this->out_of_time = false;
 
         if ( ! get_post_meta( $attachment_id, '_wp_attached_file', true ) ) {
             $this->add_problem( $result, '', 'no_file' );
@@ -529,10 +610,23 @@ class BNOG_Repair {
 
         // Links to the PNG, also in the records of attachments sharing it.
         foreach ( $renames as $png => $converted ) {
-            if ( true !== $this->update_references( $dir . '/' . $png, $dir . '/' . $converted, $attachment_id ) ) {
+            if ( true !== $media->update_content_references( $dir . '/' . $png, $dir . '/' . $converted, $attachment_id ) ) {
                 $this->add_problem( $result, $png, 'references' );
             }
         }
+
+        // Whatever the CDN has under the new names, the attachment's URLs now come from a sync.
+        // Synced without them, Delete Local Files would remove the only copies it serves.
+        $this->requeue(
+            $attachment_id,
+            array_map(
+                function ( $name ) use ( $dir ) {
+                    return $dir . '/' . $name;
+                },
+                array_values( $renames )
+            )
+        );
+        $result['requeued'] = true;
     }
 
     /**
@@ -735,7 +829,9 @@ class BNOG_Repair {
     private function requeue( $attachment_id, $files ) {
         delete_post_meta( $attachment_id, '_bnog_synced' );
 
-        // Until then visitors get the local copies, see BNOG_URL_Rewriter. The sync replaces this list.
+        // Until then visitors get the local copies, see BNOG_URL_Rewriter. The sync replaces this
+        // list, and purges the edge cache, which may have kept the CDN's 404. The rewriter reads
+        // at most BNOG_URL_Rewriter::MAX_FAILED_FILES of these.
         $recorded = get_post_meta( $attachment_id, BNOG_Media_Handler::FAILED_FILE_META );
         foreach ( $files as $file ) {
             $relative = _wp_relative_upload_path( $file );
@@ -745,12 +841,8 @@ class BNOG_Repair {
         }
         bunny_net_offload_gelform()->url_rewriter->clear_failed_files_cache();
 
-        // A running sync takes it too. Not bulk processing: that would also resize it.
-        $media       = bunny_net_offload_gelform()->media_handler;
-        $sync_status = $media->get_fresh_option( BNOG_Media_Handler::STATUS_OPTION );
-        if ( ! empty( $sync_status['running'] ) && empty( $sync_status['resize_before_sync'] ) && $media->get_fresh_option( BNOG_Media_Handler::QUEUE_OPTION ) ) {
-            $media->add_to_queue( $attachment_id );
-        }
+        // Not added to a running sync's queue, which that sync may be rewriting: the next
+        // sync finds it, as it isn't synced anymore. The check doesn't start while one runs.
 
         bunny_net_offload_gelform()->log( sprintf( 'Check Files: attachment %d needs to upload %s.', $attachment_id, implode( ', ', array_map( 'wp_basename', $files ) ) ), 'info' );
     }
@@ -758,8 +850,9 @@ class BNOG_Repair {
     /**
      * Update links to PNGs that a killed conversion deleted before v1.0.27, where the attachment already uses the JPEG.
      *
-     * Only for attachments uploaded as PNG, as their GUID tells, so links to an unrelated
-     * PNG of the same name aren't touched.
+     * Only for attachments uploaded as PNG, as their GUID tells. Even then a later, unrelated
+     * PNG may have had the name, so links are only changed where they can be tied to this
+     * attachment; other links are reported.
      *
      * @param int   $attachment_id Attachment ID.
      * @param array $result        Result to add to.
@@ -807,12 +900,19 @@ class BNOG_Repair {
 
         $candidates = array_diff_key( $candidates, array_flip( $media->get_filenames_used_elsewhere( $attachment_id, array_keys( $candidates ) ) ) );
 
-        if ( ! $candidates || ! $this->may_have_references( array_keys( $candidates ) ) ) {
-            return;
-        }
-
         foreach ( $candidates as $png => $name ) {
-            // Links to a PNG on the CDN still work.
+            $found = $this->find_references( $attachment_id, $png );
+
+            if ( null === $found ) {
+                $this->add_problem( $result, $png, 'references' );
+                continue;
+            }
+
+            if ( ! $found ) {
+                continue;
+            }
+
+            // Links to a PNG on the CDN still work. Asked only now: most names have no links.
             $state = $this->get_cdn_state( $dir . '/' . $png );
 
             if ( self::UNKNOWN === $state ) {
@@ -824,74 +924,39 @@ class BNOG_Repair {
                 continue;
             }
 
-            $updated = $this->update_references( $dir . '/' . $png, $dir . '/' . $name, $attachment_id );
+            if ( 'tied' !== $found ) {
+                $this->add_problem( $result, $png, 'references_unclear' );
+                continue;
+            }
 
-            if ( true !== $updated ) {
-                $this->add_problem( $result, $png, 'references' );
-            } elseif ( $this->last_update_changed ) {
+            if ( true === $media->update_content_references( $dir . '/' . $png, $dir . '/' . $name, $attachment_id ) ) {
                 $result['references_fixed'] = true;
+            } else {
+                $this->add_problem( $result, $png, 'references' );
             }
         }
     }
 
     /**
-     * Update the references to a file through the media handler, noting whether anything changed.
+     * Find the links to a file in the places BNOG_Media_Handler::update_content_references()
+     * updates, and whether they belong to an attachment.
      *
-     * @param string $old_file      Old file path.
-     * @param string $new_file      New file path, in the same folder.
-     * @param int    $attachment_id Attachment that has the new file.
-     * @return bool|null Whether all references were updated, or null if searching for them failed.
+     * Links belong to it if they are only in post content that also names the attachment by
+     * ID, as images inserted by the editors do (class wp-image-123, block attribute "id":123).
+     * Transients don't count: the media handler deletes them.
+     *
+     * @param int    $attachment_id Attachment ID.
+     * @param string $name          Filename.
+     * @return string|false|null 'tied', 'untied', false if there are no links, null if the search failed.
      */
-    private function update_references( $old_file, $new_file, $attachment_id ) {
-        $this->last_update_changed = false;
-
-        // The media handler doesn't count its updates, but every one goes through the cache or meta API.
-        $note = function () {
-            $this->last_update_changed = true;
-        };
-        $hooks = array( 'clean_post_cache', 'updated_post_meta', 'updated_option', 'updated_term_meta' );
-
-        foreach ( $hooks as $hook ) {
-            add_action( $hook, $note );
-        }
-
-        try {
-            return bunny_net_offload_gelform()->media_handler->update_content_references( $old_file, $new_file, $attachment_id );
-        } finally {
-            foreach ( $hooks as $hook ) {
-                remove_action( $hook, $note );
-            }
-        }
-    }
-
-    /**
-     * Whether content may refer to any of the given files: a quick test before the real search.
-     *
-     * Looks for what the names have in common followed by "png", in the places the media handler
-     * searches. Hyphens can be stored escaped, so they match anything.
-     *
-     * @param string[] $names Filenames in one folder.
-     * @return bool False only if there are certainly no references.
-     */
-    private function may_have_references( $names ) {
+    private function find_references( $attachment_id, $name ) {
         global $wpdb;
 
-        $start = pathinfo( $names[0], PATHINFO_FILENAME );
-        foreach ( $names as $name ) {
-            while ( '' !== $start && ( 0 !== strpos( $name, $start ) || ! preg_match( '//u', $start ) ) ) {
-                $start = (string) substr( $start, 0, -1 );
-            }
-        }
-
-        if ( '' === $start ) {
-            return true;
-        }
-
-        // Names can be stored raw, URL-encoded or JSON-escaped.
+        // Like the media handler: the name raw, URL-encoded or JSON-escaped, hyphens possibly escaped.
         $likes = array();
-        foreach ( array_unique( array( $start, rawurlencode( $start ), strtolower( rawurlencode( $start ) ), trim( (string) wp_json_encode( $start ), '"' ) ) ) as $encoded ) {
+        foreach ( array_unique( array( $name, rawurlencode( $name ), strtolower( rawurlencode( $name ) ), trim( (string) wp_json_encode( $name ), '"' ) ) ) as $encoded ) {
             if ( '' !== $encoded ) {
-                $likes[] = '%' . str_replace( '-', '%', $wpdb->esc_like( $encoded ) ) . '%png%';
+                $likes[] = '%' . str_replace( '-', '%', $wpdb->esc_like( $encoded ) ) . '%';
             }
         }
 
@@ -900,18 +965,50 @@ class BNOG_Repair {
         };
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
-        $found = $wpdb->get_var(
+        $elsewhere = $wpdb->get_var(
             $wpdb->prepare(
-                "SELECT EXISTS( SELECT 1 FROM {$wpdb->posts} WHERE " . $where( 'post_content' ) . ' )
-                OR EXISTS( SELECT 1 FROM ' . $wpdb->postmeta . ' WHERE ' . $where( 'meta_value' ) . " AND meta_key NOT IN ( '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ) )
-                OR EXISTS( SELECT 1 FROM {$wpdb->options} WHERE " . $where( 'option_value' ) . ' )
-                OR EXISTS( SELECT 1 FROM ' . $wpdb->termmeta . ' WHERE ' . $where( 'meta_value' ) . ' )',
-                array_merge( $likes, $likes, $likes, $likes )
+                'SELECT EXISTS( SELECT 1 FROM ' . $wpdb->postmeta . ' WHERE ' . $where( 'meta_value' ) . " AND meta_key NOT LIKE %s AND meta_key NOT IN ( '_wp_attached_file', '_wp_attachment_metadata' ) )
+                OR EXISTS( SELECT 1 FROM {$wpdb->termmeta} WHERE " . $where( 'meta_value' ) . " )
+                OR EXISTS( SELECT 1 FROM {$wpdb->options} WHERE " . $where( 'option_value' ) . ' AND option_name NOT LIKE %s AND option_name NOT LIKE %s AND option_name NOT LIKE %s )',
+                array_merge(
+                    $likes,
+                    array( $wpdb->esc_like( '_bnog_' ) . '%' ),
+                    $likes,
+                    $likes,
+                    array( $wpdb->esc_like( 'bnog_' ) . '%', $wpdb->esc_like( '_transient_' ) . '%', $wpdb->esc_like( '_site_transient_' ) . '%' )
+                )
             )
         );
 
-        // If the query failed, let the real search decide.
-        return null === $found || '0' !== (string) $found;
+        if ( $wpdb->last_error || null === $elsewhere ) {
+            return null;
+        }
+
+        // A name that is everywhere can't be tied to one image anyway.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
+        $contents = $wpdb->get_col( $wpdb->prepare( "SELECT post_content FROM {$wpdb->posts} WHERE " . $where( 'post_content' ) . ' LIMIT 101', $likes ) );
+
+        if ( $wpdb->last_error ) {
+            return null;
+        }
+
+        if ( ! $contents && ! $elsewhere ) {
+            return false;
+        }
+
+        if ( $elsewhere || count( $contents ) > 100 ) {
+            return 'untied';
+        }
+
+        $own = '/(?:\bwp-image-' . (int) $attachment_id . '|"id":' . (int) $attachment_id . ')(?!\d)/';
+
+        foreach ( $contents as $content ) {
+            if ( ! preg_match( $own, $content ) ) {
+                return 'untied';
+            }
+        }
+
+        return 'tied';
     }
 
     /**
@@ -924,32 +1021,41 @@ class BNOG_Repair {
      * @return string ON_CDN, NOT_ON_CDN or UNKNOWN.
      */
     private function get_cdn_state( $file ) {
+        // If the CDN hangs, asking about every file would take a timeout each.
+        if ( $this->cdn_failed || $this->out_of_time ) {
+            return self::UNKNOWN;
+        }
+
+        if ( null !== $this->deadline && microtime( true ) >= $this->deadline ) {
+            $this->out_of_time = true;
+            return self::UNKNOWN;
+        }
+
         $storage = bunny_net_offload_gelform()->storage;
-        $url     = $storage->get_cdn_url( $storage->path_to_remote_path( $file ) );
+        $path    = implode( '/', array_map( 'rawurlencode', explode( '/', $storage->path_to_remote_path( $file ) ) ) );
+        $url     = $storage->get_cdn_url( $path );
+        $state   = self::UNKNOWN;
 
-        if ( ! $url ) {
-            return self::UNKNOWN;
+        if ( $url ) {
+            $response = wp_remote_head(
+                $url,
+                array(
+                    'timeout'     => self::HEAD_TIMEOUT,
+                    'redirection' => 0,
+                )
+            );
+            $code     = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+
+            if ( 200 === $code ) {
+                $state = self::ON_CDN;
+            } elseif ( 404 === $code ) {
+                $state = self::NOT_ON_CDN;
+            }
         }
 
-        $response = wp_remote_head(
-            $url,
-            array(
-                'timeout'     => 10,
-                'redirection' => 0,
-            )
-        );
+        $this->cdn_failed = self::UNKNOWN === $state;
 
-        if ( is_wp_error( $response ) ) {
-            return self::UNKNOWN;
-        }
-
-        $code = (int) wp_remote_retrieve_response_code( $response );
-
-        if ( 200 === $code ) {
-            return self::ON_CDN;
-        }
-
-        return 404 === $code ? self::NOT_ON_CDN : self::UNKNOWN;
+        return $state;
     }
 
     /**
@@ -1001,17 +1107,19 @@ class BNOG_Repair {
     private function get_reason_message( $reason ) {
         switch ( $reason ) {
             case 'missing':
-                return __( 'Missing on this server and on the CDN. Upload the file again.', 'bunny-net-offload-gelform' );
+                return __( 'Missing on this server and on the CDN, so it can\'t be repaired here. Uploading the file again creates a new media item; links to this one stay broken.', 'bunny-net-offload-gelform' );
             case 'missing_size':
-                return __( 'Missing on this server and on the CDN. Regenerating the thumbnails of this image recreates it.', 'bunny-net-offload-gelform' );
+                return __( 'Missing on this server and on the CDN. Regenerating the thumbnails of this image recreates it, with a plugin such as Regenerate Thumbnails or with WP-CLI (wp media regenerate).', 'bunny-net-offload-gelform' );
             case 'not_uploadable':
                 return __( 'Only on this server, and can\'t be uploaded because the main file is missing.', 'bunny-net-offload-gelform' );
             case 'references':
                 return __( 'Some links to this deleted PNG could not be updated. Run the check again; if this stays, change them by hand.', 'bunny-net-offload-gelform' );
+            case 'references_unclear':
+                return __( 'There are links to this deleted PNG that can\'t be tied to this image, so they were left alone. If they should show this image, change them to its JPEG by hand.', 'bunny-net-offload-gelform' );
             case 'unchecked':
                 return __( 'Could not check its files on the CDN. Run the check again later.', 'bunny-net-offload-gelform' );
             case 'interrupted':
-                return __( 'The check stopped while checking this item, probably at the server\'s PHP memory or time limit.', 'bunny-net-offload-gelform' );
+                return __( 'The check stopped while checking this item, probably at the server\'s PHP memory or time limit, or while waiting for the CDN.', 'bunny-net-offload-gelform' );
             case 'no_file':
                 return __( 'Has no file.', 'bunny-net-offload-gelform' );
         }
@@ -1024,8 +1132,8 @@ class BNOG_Repair {
      */
     public function render_section() {
         $status  = get_option( self::STATUS_OPTION, array() );
-        $queue   = get_option( self::QUEUE_OPTION, array() );
-        $running = $this->is_running();
+        $running   = $this->is_running();
+        $resumable = $this->can_continue( $status );
         ?>
         <hr class="bnog-divider">
 
@@ -1056,17 +1164,30 @@ class BNOG_Repair {
                     </button>
                 </div>
             <?php else : ?>
-                <?php if ( ! empty( $status['paused_reason'] ) && $queue ) : ?>
-                    <div class="notice notice-error inline"><p><?php echo esc_html( $status['paused_reason'] ); ?></p></div>
+                <?php if ( $resumable ) : ?>
+                    <div class="notice notice-warning inline"><p>
+                        <?php
+                        echo esc_html(
+                            ! empty( $status['paused_reason'] )
+                                ? $status['paused_reason']
+                                : __( 'The check was interrupted, probably because the site\'s scheduled tasks (WP-Cron) stopped running. Continue it, or stop it to start over later.', 'bunny-net-offload-gelform' )
+                        );
+                        ?>
+                    </p></div>
                 <?php endif; ?>
-                <button type="button" class="button" id="bnog-check-files-btn" data-continue="<?php echo $queue ? '1' : '0'; ?>">
-                    <?php echo $queue ? esc_html__( 'Continue Check', 'bunny-net-offload-gelform' ) : esc_html__( 'Check Files', 'bunny-net-offload-gelform' ); ?>
+                <button type="button" class="button" id="bnog-check-files-btn" data-continue="<?php echo $resumable ? '1' : '0'; ?>">
+                    <?php echo $resumable ? esc_html__( 'Continue Check', 'bunny-net-offload-gelform' ) : esc_html__( 'Check Files', 'bunny-net-offload-gelform' ); ?>
                 </button>
+                <?php if ( $resumable ) : ?>
+                    <button type="button" class="button bnog-stop-check-btn">
+                        <?php esc_html_e( 'Stop Check', 'bunny-net-offload-gelform' ); ?>
+                    </button>
+                <?php endif; ?>
                 <span class="spinner"></span>
                 <span class="bnog-status-message" role="status"></span>
             <?php endif; ?>
             <p class="description">
-                <?php esc_html_e( 'Checks that every synced file is on the CDN, and repairs what earlier versions of this plugin left behind: files that are only on this server are queued for the next sync, wrong file types are corrected, and links to PNG images that were converted to JPEG are updated. Nothing is deleted. It runs in the background, and takes a while on a large library.', 'bunny-net-offload-gelform' ); ?>
+                <?php esc_html_e( 'Checks that every synced file is on the CDN, and repairs what earlier versions of this plugin left behind: files that are only on this server are left to the next sync, which you start with "Start Sync of Existing Files", wrong file types are corrected, and links to PNG images that were converted to JPEG are updated. Nothing is deleted. It runs in the background, and takes a while on a large library.', 'bunny-net-offload-gelform' ); ?>
             </p>
             <?php $this->render_results( $status, $running ); ?>
         </div>
@@ -1105,7 +1226,7 @@ class BNOG_Repair {
 
         $counts = array(
             /* translators: %s: number of items */
-            'requeued'         => _n_noop( '%s item has files that were not on the CDN. Start a sync to upload them.', '%s items have files that were not on the CDN. Start a sync to upload them.', 'bunny-net-offload-gelform' ),
+            'requeued'         => _n_noop( '%s item has files to upload: click "Start Sync of Existing Files" above. Until then visitors get the copies on this server.', '%s items have files to upload: click "Start Sync of Existing Files" above. Until then visitors get the copies on this server.', 'bunny-net-offload-gelform' ),
             /* translators: %s: number of items */
             'records_fixed'    => _n_noop( '%s item named a PNG that was converted to JPEG, and now uses the JPEG.', '%s items named a PNG that was converted to JPEG, and now use the JPEG.', 'bunny-net-offload-gelform' ),
             /* translators: %s: number of items */
