@@ -797,6 +797,42 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * Check Files leaves records waiting for the cleanup alone, and doesn't count their PNGs as broken links.
+	 */
+	public function test_check_files_leaves_pending_records_alone() {
+		list( $ids, $posts ) = $this->convert_synced_image();
+		$records             = get_post_meta( $ids[0], '_bnog_converted_png' );
+		$this->http_requests = array();
+
+		$result = bunny_net_offload_gelform()->repair->check_attachment( $ids[0] );
+
+		$this->assertSame( $records, get_post_meta( $ids[0], '_bnog_converted_png' ) );
+		$this->assertEmpty( $result['records_fixed'] );
+		$this->assertEmpty( $result['references_fixed'] );
+		$this->assertSame( array(), $this->requested_urls( 'DELETE' ) );
+		$this->assert_visitors_get_files( $posts );
+	}
+
+	/**
+	 * Check Files can't requeue while the cleanup holds the queue lock, so the cleanup waits for it.
+	 */
+	public function test_cleanup_waits_for_check_files() {
+		list( $ids ) = $this->convert_synced_image();
+		update_option( BNOG_Repair::STATUS_OPTION, array( 'running' => true ) );
+		wp_schedule_single_event( time() + 60, BNOG_Repair::CRON_HOOK );
+
+		$this->run_cleanup();
+
+		$this->assertSame( array(), $this->requested_urls( 'DELETE' ) );
+		$this->assertGreaterThan( time() + 30 * MINUTE_IN_SECONDS, wp_next_scheduled( BNOG_Media_Handler::DELETE_REPLACED_HOOK ) );
+		$this->assertCount( 2, $this->get_pending_records()[ $ids[0] ] );
+
+		wp_clear_scheduled_hook( BNOG_Repair::CRON_HOOK );
+		$this->run_cleanup( false );
+		$this->assertCount( 1, $this->requested_urls( 'DELETE', '/pnglast.png' ) );
+	}
+
+	/**
 	 * A sync working on the records at the same time holds the lock: the cleanup comes back later.
 	 */
 	public function test_cleanup_waits_for_a_running_sync() {

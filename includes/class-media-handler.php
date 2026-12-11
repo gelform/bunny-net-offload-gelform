@@ -2721,6 +2721,13 @@ class BNOG_Media_Handler {
             return;
         }
 
+        // Check Files takes the queue lock for a moment per attachment it requeues, and pauses if
+        // it can't too often. It ends, and leaves pending records alone, so this can wait.
+        if ( $this->is_repair_running() ) {
+            wp_schedule_single_event( time() + HOUR_IN_SECONDS, self::DELETE_REPLACED_HOOK );
+            return;
+        }
+
         // A sync may be working on the same records.
         if ( ! $this->hold_queue_lock() ) {
             wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::DELETE_REPLACED_HOOK );
@@ -2754,7 +2761,7 @@ class BNOG_Media_Handler {
 
             foreach ( $due as $attachment_id => $records ) {
                 // wpdb may have reconnected, which drops the lock.
-                if ( microtime( true ) - $start > $budget || ! $this->hold_queue_lock() ) {
+                if ( microtime( true ) - $start > $budget || ! $this->hold_queue_lock() || $this->is_repair_running() ) {
                     wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::DELETE_REPLACED_HOOK );
                     break;
                 }
@@ -2764,6 +2771,17 @@ class BNOG_Media_Handler {
         } finally {
             $this->release_queue_lock();
         }
+    }
+
+    /**
+     * Whether Check Files is running.
+     *
+     * @return bool
+     */
+    private function is_repair_running() {
+        $repair = bunny_net_offload_gelform()->repair;
+
+        return $repair && $repair->is_running();
     }
 
     /**
