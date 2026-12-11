@@ -52,30 +52,37 @@ Extend `BNOG_Unit_Test_Case` (`tests/includes/class-bnog-unit-test-case.php`), n
 
 | File | Class | What It Tests |
 |---|---|---|
-| `tests/test-bunny-api.php` | `BNOG_Test_Bunny_API` | `purge_url()` request format, API error handling, missing API key |
+| `tests/test-bunny-api.php` | `BNOG_Test_Bunny_API` | `purge_url()` request format, purging the custom CDN domain too, API error handling, missing API key |
+| `tests/test-cdn-links.php` | `BNOG_Test_CDN_Links` | Links go to the CDN only for files with no local copy or recorded as uploaded; query counts and the `bnog_cdn_files` cache |
 | `tests/test-cdn-folder-safety.php` | `BNOG_Test_CDN_Folder_Safety` | No DELETE can ever target a folder on the CDN |
 | `tests/test-cdn-purge.php` | `BNOG_Test_CDN_Purge` | Delete and re-sync purge the edge cache (v1.0.22 regression) |
 | `tests/test-conversion-references.php` | `BNOG_Test_Conversion_References` | PNG-to-JPEG updates references to exactly the converted file, in every stored encoding |
 | `tests/test-custom-cdn-domain.php` | `BNOG_Test_Custom_CDN_Domain` | The settings form saves the custom CDN domain, and URLs use it |
-| `tests/test-filename-collision.php` | `BNOG_Test_Filename_Collision` | New uploads avoid filenames that exist only on the CDN |
+| `tests/test-filename-collision.php` | `BNOG_Test_Filename_Collision` | New uploads avoid filenames that exist only on the CDN, including PDF previews and GIF posters named after their main file; format-mapped resizes check every file's name |
+| `tests/test-files-changed.php` | `BNOG_Test_Files_Changed` | Edited, regenerated or replaced files unsync the attachment and go through the queue; changes during a sync; kept files and their expiry |
 | `tests/test-http-isolation.php` | `BNOG_Test_HTTP_Isolation` | Tests can never send a request to a real host |
-| `tests/test-delete-png-last.php` | `BNOG_Test_Delete_PNG_Last` | A converted PNG is deleted only after references are updated; interrupted conversions finish on the next sync; PNGs still in use are kept |
+| `tests/test-delete-png-last.php` | `BNOG_Test_Delete_PNG_Last` | A converted PNG is deleted only after references are updated; interrupted conversions finish on the next sync; PNGs still in use are kept (also for options and term meta, and after the owner was edited); old CDN copies deleted after the grace period, with every check repeated |
 | `tests/test-image-compression.php` | `BNOG_Test_Image_Compression` | Compression within the size limits, replacing images only with complete files, metadata and colour profiles, EXIF rotation (some cases need the Imagick extension; CI has it) |
 | `tests/test-image-followups.php` | `BNOG_Test_Image_Followups` | Images 1px over the limit, removal of old `bnog_*` temporary files, MIME type of images mapped to another format |
 | `tests/test-image-processor.php` | `BNOG_Test_Image_Processor` | PNG transparency detection, image processing errors, MIME type detection |
 | `tests/test-local-file-safety.php` | `BNOG_Test_Local_File_Safety` | No local file is deleted unless everything uploaded; retries, pausing and stopping the queue |
 | `tests/test-media-handler.php` | `BNOG_Test_Media_Handler` | Queue management, content reference updates, time budget |
+| `tests/test-nfd-filenames.php` | `BNOG_Test_NFD_Filenames` | Files whose name on disk is in another Unicode form get the stored name and are synced; never onto a name in use (some cases run only on Linux CI) |
 | `tests/test-offload-only-uploads.php` | `BNOG_Test_Offload_Only_Uploads` | New uploads with local files off: browser processing, PDF, GIF video, shared files |
 | `tests/test-queue-robustness.php` | `BNOG_Test_Queue_Robustness` | Killed and overlapping queue runs, Delete Local Files, notices |
 | `tests/test-queue-schedule.php` | `BNOG_Test_Queue_Schedule` | The recurring queue job is restored when missing |
 | `tests/test-regenerate-purge.php` | `BNOG_Test_Regenerate_Purge` | Regenerating thumbnails purges the edge cache |
+| `tests/test-repair.php` | `BNOG_Test_Repair` | Check Files finds files missing on the CDN, re-queues or reports them, repairs PNG records, links and MIME types, pauses and recovers |
+| `tests/test-resize-metadata.php` | `BNOG_Test_Resize_Metadata` | Resized JPEGs keep metadata and colour profile, lose their location unless filtered, are tagged upright; gain maps; write failures leave the original (some cases need Imagick) |
 | `tests/test-resize-missing-local.php` | `BNOG_Test_Resize_Missing_Local` | "Resize and Compress Files" skips images with no local file |
 | `tests/test-resize-resync.php` | `BNOG_Test_Resize_Resync` | "Resize and Compress Files" end to end (button, queue, resize, upload, purge) against an in-memory storage zone and edge cache |
 | `tests/test-retry-failed-sizes.php` | `BNOG_Test_Retry_Failed_Sizes` | Sizes that fail to upload are retried, and visitors get the local copy until then |
-| `tests/test-shared-sizes.php` | `BNOG_Test_Shared_Sizes` | Image sizes sharing one file all follow a PNG-to-JPEG conversion |
+| `tests/test-shared-sizes.php` | `BNOG_Test_Shared_Sizes` | Image sizes sharing one file all follow a PNG-to-JPEG conversion; the cleanup deletes each old PNG once |
 | `tests/test-url-rewriter.php` | `BNOG_Test_URL_Rewriter` | CDN URL rewriting, custom domain, CDN-unavailable fallback, Beaver Builder exclusions |
 
-Not yet covered: `BNOG_Bunny_Auth` (OAuth flow, encryption), `BNOG_Admin` AJAX handlers,
+`test-local-file-safety.php` and `test-offload-only-uploads.php` now expect a size that failed and was retried to stay on disk (kept file).
+
+Not yet covered: `BNOG_Bunny_Auth` (OAuth flow, encryption), `BNOG_Admin` AJAX handlers (including Check Files),
 `BNOG_GitHub_Updater`, and most of `BNOG_Bunny_Storage` beyond what the purge tests exercise.
 
 ### UIlicious Tests
@@ -97,6 +104,31 @@ End-to-end UI tests located in `tests/uilicious/`. These test the admin settings
 3. Run from UIlicious dashboard or CLI
 
 ## Manual Testing Checklist
+
+### v1.0.28 Changes
+
+Use a test site with a backup. Test both with "Keep local copies" on and, with files you can afford to lose, off.
+
+- [ ] **Check Files**
+  - Delete one thumbnail from the storage zone and run Check Files → the image is listed as queued, the page still shows that size from the site, and a sync uploads it
+  - Delete a thumbnail both locally and from the zone → it is listed as a problem
+  - Stop a running check → the Start button comes back
+  - Set a wrong pull zone → the check pauses, and continues once it is fixed
+- [ ] **Location removed from resized photos** (host with GD only): upload a Display P3 JPEG with an IPTC caption and a GPS location, larger than the size limit → colours, caption and copyright survive and the location is gone. Upload a phone photo with EXIF orientation 6 and an Ultra HDR photo → both show upright with the right colours
+- [ ] **Edited images are uploaded again:** rotate a synced image in the image editor and save → it shows as waiting, and within about two minutes the edited file is on the CDN (Status tab shows a short sync)
+- [ ] **Regenerate while Bunny rejects uploads** → the image is unsynced and queued, and Delete Local Files skips it
+- [ ] **Kept files** (local copies off): make a size fail, then succeed → its local file stays, the page shows the CDN URL, and the Status tab counts 1 kept file. With `add_filter( 'bnog_kept_file_lifetime', '__return_zero' );` and `wp cron event run bnog_expire_kept_files` → the local file is deleted
+- [ ] **Grace period for old CDN copies** (local copies on, PNG-to-JPEG on)
+  - Sync an opaque PNG without resizing, then run Resize and re-sync → the local PNG is gone, the PNG stays on Bunny storage
+  - With `add_filter( 'bnog_replaced_file_grace_period', '__return_zero' );` and `wp cron event run bnog_delete_replaced_files` → the PNG and its sizes are removed from storage, and pages still show the JPEG
+  - The same with a JPEG-to-WebP mapping and a max width below the image's width
+  - Delete a converted attachment before the date → its old PNGs are removed from storage at once
+- [ ] **Converted PNG references:** put a converted PNG's URL in a Custom HTML widget and as a header image → both keep working, and the PNG stays on disk and on the CDN. In a plain-string option or term meta → it gets the JPEG URL. With WPML/Polylang, crop the original, delete it → the PNG is still served for the translation
+- [ ] **Links, local copies on:** put a file in uploads by FTP (not an attachment) and link it in a post → it loads from the site. Synced images load from the CDN (or the custom domain). Remove one size's `_bnog_cdn_url_{size}` row → that size loads locally in `src` and `srcset`
+- [ ] **Links, local copies off:** upload an image → while it waits to sync it loads from the site, afterwards from the CDN, and no link on the page is broken
+- [ ] **Custom domain purge:** with `WP_DEBUG` on, delete an image → two purge calls, one per hostname, both accepted
+- [ ] **PDF preview names** (local copies off, "sync all files" on): upload `report.pdf`, then a JPEG named `report-pdf.jpg` → it becomes `report-pdf-1.jpg`, and the PDF's preview still shows the PDF. With local copies on, `wp media regenerate <pdf id>` twice → the preview keeps its name
+- [ ] **Unicode names** (Linux host with intl): put `café.jpg` in NFD form (`printf 'cafe\xcc\x81.jpg'`) in an uploads folder with the attachment stored as NFC, Start Sync → the file is renamed to NFC and loads from the CDN
 
 ### v1.0.27 Changes
 

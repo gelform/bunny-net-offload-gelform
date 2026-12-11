@@ -4,7 +4,7 @@ Tags: cdn, bunny, image optimization, performance, offload
 Requires at least: 5.8
 Tested up to: 6.7
 Requires PHP: 7.4
-Stable tag: 1.0.18
+Stable tag: 1.0.28
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -78,6 +78,58 @@ Yes! You can configure a custom CDN domain in the Advanced settings tab. First s
 3. Dashboard - manage your CDN settings
 
 == Changelog ==
+
+= 1.0.28 =
+* New Check Files button on the Status tab: finds files that earlier versions left off the CDN, re-uploads the ones still on the server, repairs records and links left by an interrupted PNG-to-JPEG conversion, and lists what it can't repair
+* Edited, regenerated or replaced images are uploaded again automatically
+* Pages only link to files that are on the CDN; files not uploaded yet are served from the site
+* Purges also clear the custom CDN domain
+* Resized JPEGs keep their metadata and colour profile with GD too. The photo's location is removed from resized JPEGs (the `bnog_keep_location_metadata` filter keeps it)
+* Old files replaced by a PNG-to-JPEG conversion or a format mapping are removed from the CDN after 30 days
+* With local copies off, a thumbnail that failed and was then uploaded keeps its local copy for 30 days, so pages cached in the meantime still work
+* Files whose name is stored in another Unicode form (for example from a Mac) are synced instead of skipped
+* New uploads no longer take the name of an offloaded PDF preview or GIF poster
+* PNG-to-JPEG conversion also updates references in plain-text options and term meta, and keeps the PNG for widgets and theme settings
+
+= 1.0.27 =
+* A PNG converted to JPEG is deleted only after every reference is updated, and an interrupted conversion is finished on the next sync
+* PNGs still used by page builder data, another attachment or a failed update are kept and uploaded
+* Leftover temporary files are cleaned up; images 1px over the size limit are no longer resized
+
+= 1.0.26 =
+* A thumbnail that fails to upload is retried on the next sync, and visitors get the local copy until then
+* Resized images are saved to a temporary file and checked before they replace the original
+
+= 1.0.25 =
+* Fix `http://` media links on https sites being turned into broken URLs
+
+= 1.0.24 =
+* The sync queue job is restored automatically when it goes missing
+* Killed or overlapping sync runs no longer repeat or lose work
+* With local copies off, new uploads (including browser-processed uploads in WordPress 7.1+, PDF previews and GIF videos) are offloaded once WordPress has finished with them
+* Files shared by translations (WPML, Polylang) are kept on the CDN when one translation is deleted
+* Fix the custom CDN domain being emptied on every save
+
+= 1.0.23 =
+* Fix deleting an attachment with an unnamed image size deleting a whole folder on the CDN
+* Local files are deleted only after every file is uploaded; failed uploads are retried up to 3 times, and the Status tab shows why a sync paused and which files were given up
+* New uploads no longer take the name of a file that exists only on the CDN
+* PNG-to-JPEG conversion updates only references to the converted file
+* JPEG and WebP images are compressed when that saves enough space, keeping metadata and colour profile; resized photos are turned upright
+* Regenerated thumbnails purge the CDN cache
+
+= 1.0.22 =
+* Deleting an attachment purges its files from the CDN cache, so a re-upload with the same name shows the new file
+* Fix purge requests being rejected by Bunny.net
+
+= 1.0.21 =
+* The Refresh button keeps the active tab
+
+= 1.0.20 =
+* Syncs run several batches per cron run, within the server's time limit
+
+= 1.0.19 =
+* Fix uploads being rejected on hosts where `realpath()` fails (`open_basedir`, symlinks)
 
 = 1.0.18 =
 * PNG-to-JPEG conversion for non-transparent PNGs to reduce file size
@@ -164,6 +216,9 @@ Yes! You can configure a custom CDN domain in the Advanced settings tab. First s
 * Admin dashboard for settings management
 
 == Upgrade Notice ==
+
+= 1.0.28 =
+Run Check Files on the Status tab once after updating to find files that earlier versions left off the CDN.
 
 = 1.0.18 =
 PNG-to-JPEG conversion, safer meta updates, and production logging improvements.
