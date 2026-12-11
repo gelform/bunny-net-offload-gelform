@@ -768,8 +768,16 @@ class BNOG_URL_Rewriter {
 
             $this->cdn_files[ $blog_id ][ $key ] = $recorded;
             // Not known after an error: the local link is used, but not remembered.
-            if ( ! $error ) {
-                wp_cache_set( $cache_keys[ $key ], $recorded ? 'yes' : 'no', self::CDN_FILES_CACHE_GROUP, DAY_IN_SECONDS );
+            if ( $error ) {
+                continue;
+            }
+
+            if ( $recorded ) {
+                wp_cache_set( $cache_keys[ $key ], 'yes', self::CDN_FILES_CACHE_GROUP, DAY_IN_SECONDS );
+            } else {
+                // Add, not set: a sync may have recorded the file since the query, and
+                // note_added_record()'s "yes" must win.
+                wp_cache_add( $cache_keys[ $key ], 'no', self::CDN_FILES_CACHE_GROUP, DAY_IN_SECONDS );
             }
         }
     }

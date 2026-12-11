@@ -489,12 +489,53 @@ class BNOG_Test_CDN_Links extends BNOG_Unit_Test_Case {
 
 	/**
 	 * Sizes of a rotated image are named after the original.
+	 *
+	 * @dataProvider data_rotated_main_files
+	 *
+	 * @param string $main Main file name.
 	 */
-	public function test_size_link_of_rotated_image_finds_its_attachment() {
+	public function test_size_link_of_rotated_image_finds_its_attachment( $main ) {
 		$id = $this->make_image( 'turned', array( 'medium' ) );
-		update_post_meta( $id, '_wp_attached_file', 'bnoglinks/turned-scaled-rotated.jpg' );
+		update_post_meta( $id, '_wp_attached_file', 'bnoglinks/' . $main );
 
 		$this->assertSame( '<a href="' . self::CDN . 'turned-300x200.jpg">x</a>', $this->rewriter->filter_content( $this->link( 'turned-300x200.jpg' ) ) );
+	}
+
+	public function data_rotated_main_files() {
+		return array(
+			'rotated'        => array( 'turned-rotated.jpg' ),
+			'scaled-rotated' => array( 'turned-scaled-rotated.jpg' ),
+		);
+	}
+
+	/**
+	 * A lookup that started before a sync recorded the file doesn't overwrite the record's "yes".
+	 */
+	public function test_late_no_does_not_overwrite_new_record() {
+		$this->make_files( 'race.jpg' );
+		$id = self::factory()->attachment->create_object( 'bnoglinks/race.jpg', 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		$this->invoke_private( $this->rewriter, 'get_failed_files' );
+
+		// The sync records the file while the page's query is running.
+		add_filter(
+			'query',
+			function ( $query ) use ( $id ) {
+				static $done = false;
+				if ( ! $done && false !== strpos( $query, 'STRAIGHT_JOIN' ) ) {
+					$done = true;
+					update_post_meta( $id, '_bnog_cdn_url', self::CDN . 'race.jpg' );
+					// The query saw the table before that.
+					return str_replace( "a.meta_key = '_wp_attached_file'", "a.meta_key = 'none'", $query );
+				}
+				return $query;
+			}
+		);
+
+		$this->assertSame( $this->link( 'race.jpg' ), $this->rewriter->filter_content( $this->link( 'race.jpg' ) ) );
+
+		// Another request, from the object cache.
+		$this->set_private_cdn_files( array() );
+		$this->assertSame( '<a href="' . self::CDN . 'race.jpg">x</a>', $this->rewriter->filter_content( $this->link( 'race.jpg' ) ) );
 	}
 
 	/**
