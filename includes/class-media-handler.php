@@ -270,7 +270,7 @@ class BNOG_Media_Handler {
         // Continue core's numbering (photo-1 -> photo-2, not photo-1-1).
         $stem       = '' === $number ? $name : preg_replace( '/-' . (int) $number . '$/', '', $name );
         $extensions = array_unique( array_merge( array( $ext ), array_keys( (array) $alt_filenames ) ) );
-        $taken      = $this->get_attachment_filenames( substr( $full_dir, strlen( $base_dir ) ), $stem );
+        $taken      = $this->get_attachment_filenames( substr( $full_dir, strlen( $base_dir ) ), $stem, $full_dir );
 
         if ( ! $this->is_filename_taken( $name, $extensions, $taken ) ) {
             return $filename;
@@ -291,33 +291,43 @@ class BNOG_Media_Handler {
     /**
      * Get the filenames used by attachments in a folder that could clash with a name.
      *
-     * Covers every numbered variant of the name at once. PDF previews
-     * (report-pdf.jpg for report.pdf) are deliberately not looked up: core asks for
-     * that name again whenever it regenerates the preview, without saying for which
-     * attachment, so the PDF would clash with itself and be renamed each time.
+     * Covers every numbered variant of the name at once.
      *
      * @param string $subdir Folder relative to uploads, with trailing slash (empty for uploads itself).
      * @param string $stem   Filename without number and extension.
+     * @param string $dir    Absolute path of the folder, with trailing slash.
      * @return array Lowercase filenames as keys.
      */
-    private function get_attachment_filenames( $subdir, $stem ) {
+    private function get_attachment_filenames( $subdir, $stem, $dir ) {
         global $wpdb;
 
         // photo-300x200 can be a generated size of photo.jpg.
-        $root = preg_replace( '/-\d+x\d+(?:-\d+)?$/', '', $stem );
-        $path = $wpdb->esc_like( $subdir . $root );
+        $root   = preg_replace( '/-\d+x\d+(?:-\d+)?$/', '', $stem );
+        $path   = $wpdb->esc_like( $subdir . $root );
+        $where  = array( 'pm.meta_value = %s', 'pm.meta_value LIKE %s', 'pm.meta_value LIKE %s' );
+        $values = array( $subdir . $root, $path . '.%', $path . '-%' );
+
+        // Some files are named after their attachment's main file plus a suffix: report.pdf
+        // has the preview report-pdf.jpg, an animated GIF can have a poster like
+        // anim-poster.jpg. So also find main files named like the start of the name.
+        $prefix = $root;
+        $hyphen = strrpos( $prefix, '-' );
+        while ( $hyphen ) {
+            $prefix   = substr( $prefix, 0, $hyphen );
+            $where[]  = 'pm.meta_value LIKE %s';
+            $values[] = $wpdb->esc_like( $subdir . $prefix ) . '.%';
+            $hyphen   = strrpos( $prefix, '-' );
+        }
 
         // Joining posts ignores meta left behind by deleted attachments. Any status
         // counts: a trashed attachment still owns its files.
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT pm.post_id, pm.meta_value FROM {$wpdb->postmeta} pm
+                "SELECT pm.post_id, pm.meta_value, p.post_mime_type FROM {$wpdb->postmeta} pm
                 INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'attachment'
-                WHERE pm.meta_key = '_wp_attached_file' AND ( pm.meta_value = %s OR pm.meta_value LIKE %s OR pm.meta_value LIKE %s )",
-                $subdir . $root,
-                $path . '.%',
-                $path . '-%'
+                WHERE pm.meta_key = '_wp_attached_file' AND ( " . implode( ' OR ', $where ) . ' )',
+                $values
             )
         );
 
@@ -327,9 +337,24 @@ class BNOG_Media_Handler {
             $file = substr( $row->meta_value, strlen( $subdir ) );
 
             // Skip files in subfolders.
-            if ( false === strpos( $file, '/' ) ) {
-                $files[ (int) $row->post_id ] = $file;
+            if ( false !== strpos( $file, '/' ) ) {
+                continue;
             }
+
+            // WordPress asks for report-pdf.jpg whenever it makes the preview of report.pdf,
+            // without saying for which attachment, and it can only do that while report.pdf
+            // is on disk. Its own preview names must not count, or every regeneration would
+            // rename the preview. Files are deleted only once all of them are on the CDN,
+            // and the main file first, so a PDF on disk has its preview on disk too, where
+            // WordPress itself keeps any other upload off its name.
+            if ( 'application/pdf' === $row->post_mime_type
+                && pathinfo( $file, PATHINFO_FILENAME ) . '-pdf' === $stem
+                && file_exists( $dir . $file )
+            ) {
+                continue;
+            }
+
+            $files[ (int) $row->post_id ] = $file;
         }
 
         $taken = $this->reserve_filenames( $files, $stem );

@@ -62,12 +62,13 @@ class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 	/**
 	 * Create an attachment record with no file on disk, as after offloading.
 	 *
-	 * @param string $file     Path relative to uploads.
-	 * @param array  $metadata Extra attachment metadata.
+	 * @param string $file      Path relative to uploads.
+	 * @param array  $metadata  Extra attachment metadata.
+	 * @param string $mime_type MIME type.
 	 * @return int Attachment ID.
 	 */
-	private function create_offloaded( $file, $metadata = array() ) {
-		$attachment_id = self::factory()->attachment->create_object( $file, 0, array( 'post_mime_type' => 'image/jpeg' ) );
+	private function create_offloaded( $file, $metadata = array(), $mime_type = 'image/jpeg' ) {
+		$attachment_id = self::factory()->attachment->create_object( $file, 0, array( 'post_mime_type' => $mime_type ) );
 		wp_update_attachment_metadata( $attachment_id, array_merge( array( 'file' => $file ), $metadata ) );
 
 		return $attachment_id;
@@ -210,6 +211,87 @@ class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 			'size converted from PNG'              => array( 'photo.jpg', $sizes( 'photo-300x200-1.jpg' ), 'photo-300x200.jpg', 'photo-300x200-2.jpg' ),
 			'original of a converted -scaled file' => array( 'big-scaled-1.jpg', array( 'original_image' => 'big.png' ), 'big.png', 'big-1.png' ),
 		);
+	}
+
+	/**
+	 * Files named after their attachment's main file plus a suffix.
+	 *
+	 * @dataProvider data_suffixed_names
+	 *
+	 * @param string $main      Main file of the offloaded attachment.
+	 * @param string $mime_type Its MIME type.
+	 * @param array  $metadata  Its metadata.
+	 * @param string $name      Requested name.
+	 * @param string $expected  Name that should be given.
+	 */
+	public function test_suffixed_names_in_metadata_are_taken( $main, $mime_type, $metadata, $name, $expected ) {
+		$this->create_offloaded( '2026/12/' . $main, $metadata, $mime_type );
+
+		$this->assertSame( $expected, wp_unique_filename( $this->dir, $name ) );
+	}
+
+	public function data_suffixed_names() {
+		$preview = function ( $stem ) {
+			return array(
+				'sizes' => array(
+					'full'      => array( 'file' => "{$stem}-pdf.jpg" ),
+					'thumbnail' => array( 'file' => "{$stem}-pdf-116x150.jpg" ),
+				),
+			);
+		};
+		$gif     = array(
+			'animated_video'        => 'anim-video.mp4',
+			'animated_video_poster' => 'anim-poster.jpg',
+		);
+
+		return array(
+			'PDF preview'                   => array( 'report.pdf', 'application/pdf', $preview( 'report' ), 'report-pdf.jpg', 'report-pdf-1.jpg' ),
+			'preview of a numbered PDF'     => array( 'report-1.pdf', 'application/pdf', $preview( 'report-1' ), 'report-1-pdf.jpg', 'report-1-pdf-1.jpg' ),
+			'preview of a hyphenated PDF'   => array( 'annual-report.pdf', 'application/pdf', $preview( 'annual-report' ), 'annual-report-pdf.jpg', 'annual-report-pdf-1.jpg' ),
+			'GIF poster'                    => array( 'anim.gif', 'image/gif', $gif, 'anim-poster.jpg', 'anim-poster-1.jpg' ),
+			'GIF video'                     => array( 'anim.gif', 'image/gif', $gif, 'anim-video.mp4', 'anim-video-1.mp4' ),
+			'suffix the attachment lacks'   => array( 'report.pdf', 'application/pdf', $preview( 'report' ), 'report-summary.jpg', 'report-summary.jpg' ),
+			'prefix in another folder'      => array( 'sub/report.pdf', 'application/pdf', $preview( 'report' ), 'report-pdf.jpg', 'report-pdf.jpg' ),
+		);
+	}
+
+	/**
+	 * The preview of a PDF that is still on disk is on disk too, where WordPress sees it.
+	 */
+	public function test_own_preview_name_is_free_for_a_pdf_on_disk() {
+		$this->create_offloaded( '2026/12/report.pdf', array( 'sizes' => array( 'full' => array( 'file' => 'report-pdf.jpg' ) ) ), 'application/pdf' );
+		file_put_contents( $this->dir . '/report.pdf', '%PDF-1.4' );
+
+		$this->assertSame( 'report-pdf.jpg', wp_unique_filename( $this->dir, 'report-pdf.jpg' ) );
+	}
+
+	/**
+	 * An image uploaded under the name of an offloaded PDF's preview gets another name.
+	 */
+	public function test_upload_does_not_overwrite_offloaded_pdf_preview() {
+		$this->configure_plugin(
+			array(
+				'sync_all_files'   => true,
+				'keep_local_files' => false,
+			)
+		);
+		add_filter(
+			'wp_image_editors',
+			function () {
+				return array( 'BNOG_Fake_PDF_Editor' );
+			}
+		);
+		file_put_contents( $this->dir . '/report.pdf', '%PDF-1.4' );
+		$pdf = self::factory()->attachment->create_object( '2026/12/report.pdf', 0, array( 'post_mime_type' => 'application/pdf' ) );
+		wp_update_attachment_metadata( $pdf, wp_generate_attachment_metadata( $pdf, $this->dir . '/report.pdf' ) );
+		$this->assertSame( 'report-pdf.jpg', $this->size_files( $pdf )['full'] );
+		$this->assertFileDoesNotExist( $this->dir . '/report-pdf.jpg' );
+
+		$image = $this->upload( 'report-pdf.jpg' );
+
+		$this->assertSame( 'report-pdf-1.jpg', basename( get_attached_file( $image ) ) );
+		$puts = $this->requested_urls( 'PUT' );
+		$this->assertSame( array_unique( $puts ), $puts, 'No CDN object may be written twice.' );
 	}
 
 	/**
