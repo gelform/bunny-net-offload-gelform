@@ -65,11 +65,39 @@ class BNOG_URL_Rewriter {
     const MAX_FAILED_FILES = 1000;
 
     /**
+     * Object cache group for which files the plugin recorded as uploaded.
+     *
+     * @var string
+     */
+    const CDN_FILES_CACHE_GROUP = 'bnog_cdn_files';
+
+    /**
+     * How many remote paths to look up in one query.
+     *
+     * @var int
+     */
+    const CDN_FILES_QUERY_SIZE = 200;
+
+    /**
+     * Whether the plugin recorded a file as uploaded: remote path => bool, per blog ID.
+     *
+     * @var array
+     */
+    private $cdn_files = array();
+
+    /**
      * Constructor.
      */
     public function __construct() {
         // Only hook if configured.
         add_action( 'init', array( $this, 'setup_filters' ) );
+
+        // Lookups of uploaded files are cached; forget them when the records change.
+        add_action( 'added_post_meta', array( $this, 'maybe_clear_cdn_files_cache' ), 10, 3 );
+        add_action( 'updated_post_meta', array( $this, 'maybe_clear_cdn_files_cache' ), 10, 3 );
+        add_action( 'deleted_post_meta', array( $this, 'maybe_clear_cdn_files_cache' ), 10, 3 );
+        // handle_delete() removes the size records with a query that fires no meta hooks.
+        add_action( 'clean_post_cache', array( $this, 'maybe_clear_cdn_files_cache_for_post' ), 10, 2 );
     }
 
     /**
@@ -208,9 +236,8 @@ class BNOG_URL_Rewriter {
             return $sources;
         }
 
-        // Get upload directory info.
-        $upload_dir = wp_upload_dir();
-        $base_url   = $upload_dir['baseurl'];
+        // One lookup for all sources.
+        $this->load_cdn_files( array_column( $sources, 'url' ) );
 
         foreach ( $sources as $width => $source ) {
             $failed_file_url = $this->get_failed_file_url( $source['url'] );
@@ -259,10 +286,6 @@ class BNOG_URL_Rewriter {
 
         $content = $this->replace_cdn_urls_of_failed_files( $content );
 
-        // First, process img tags with wp-image-X class (like WP Offload Media).
-        // This allows us to get the attachment ID directly.
-        $content = $this->filter_img_tags( $content );
-
         // Get upload directory info.
         $upload_dir = wp_upload_dir();
         $base_url   = $upload_dir['baseurl'];
@@ -284,6 +307,15 @@ class BNOG_URL_Rewriter {
         }
 
         $pattern = '/(' . $base_pattern . '\/[^\s"\'<>\)]+\.(?:' . $extensions . '))(?=["\'\s<>\)]|$)/i';
+
+        // Look up all links of the content at once, instead of one query per link.
+        if ( preg_match_all( $pattern, $content, $links ) ) {
+            $this->load_cdn_files( $links[1] );
+        }
+
+        // First, process img tags with wp-image-X class (like WP Offload Media).
+        // This allows us to get the attachment ID directly.
+        $content = $this->filter_img_tags( $content );
 
         return preg_replace_callback(
             $pattern,
@@ -438,49 +470,243 @@ class BNOG_URL_Rewriter {
         $upload_dir = wp_upload_dir();
         $base_url   = $upload_dir['baseurl'];
 
-        // Create variations of base URL (with http, https, and scheme-less).
-        $base_url_https     = preg_replace( '/^http:/', 'https:', $base_url );
-        $base_url_http      = preg_replace( '/^https:/', 'http:', $base_url );
-        $base_url_no_scheme = preg_replace( '/^https?:/', '', $base_url );
+        $relative = $this->get_uploads_relative_url( $local_url );
 
-        // Check against all variations of upload URL.
-        $relative = null;
+        if ( null !== $relative ) {
+            // Not recognised as the uploads URL: the URL has another host, or none.
+            if ( false === strpos( $local_url, preg_replace( '/^https?:/', '', $base_url ) ) ) {
+                $failed_file_url = $this->get_failed_file_url( $base_url . $relative );
+                if ( $failed_file_url ) {
+                    return $failed_file_url;
+                }
+            }
 
-        if ( strpos( $local_url, $base_url_https ) !== false ) {
-            $relative = str_replace( $base_url_https, '', $local_url );
-        } elseif ( strpos( $local_url, $base_url_http ) !== false ) {
-            $relative = str_replace( $base_url_http, '', $local_url );
-        } elseif ( strpos( $local_url, $base_url_no_scheme ) !== false ) {
-            $relative = str_replace( $base_url_no_scheme, '', $local_url );
-        } elseif ( strpos( $local_url, '/wp-content/uploads/' ) !== false ) {
-            // Fallback: check for relative uploads path.
-            $pos = strpos( $local_url, '/wp-content/uploads/' );
-            $relative = substr( $local_url, $pos + strlen( '/wp-content/uploads' ) );
+            $remote_path = 'wp-content/uploads' . $relative;
+            $local_file  = $upload_dir['basedir'] . $relative;
+        } else {
+            // Try site URL replacement.
+            $site_url           = site_url();
+            $site_url_no_scheme = preg_replace( '/^https?:/', '', $site_url );
 
-            // Not recognised above: the URL has another host, or none.
-            $failed_file_url = $this->get_failed_file_url( $base_url . $relative );
-            if ( $failed_file_url ) {
-                return $failed_file_url;
+            if ( strpos( $local_url, $site_url ) !== false ) {
+                $relative = str_replace( $site_url, '', $local_url );
+            } elseif ( strpos( $local_url, $site_url_no_scheme ) !== false ) {
+                $relative = str_replace( $site_url_no_scheme, '', $local_url );
+            } else {
+                return $local_url;
+            }
+
+            $remote_path = ltrim( $relative, '/' );
+            $local_file  = ABSPATH . $remote_path;
+        }
+
+        if ( ! $this->may_be_on_cdn( $remote_path, $local_file ) ) {
+            return $local_url;
+        }
+
+        return trailingslashit( $cdn_base_url ) . $remote_path;
+    }
+
+    /**
+     * Get the part of an uploads URL after the uploads folder, such as /2026/12/photo.jpg.
+     *
+     * @param string $url URL with any scheme, or none.
+     * @return string|null The relative URL, still encoded, or null if it isn't in uploads.
+     */
+    private function get_uploads_relative_url( $url ) {
+        $upload_dir = wp_upload_dir();
+
+        // With http, https, or no scheme.
+        $base_url_no_scheme = preg_replace( '/^https?:/', '', $upload_dir['baseurl'] );
+        $position           = strpos( $url, $base_url_no_scheme );
+
+        if ( false !== $position ) {
+            return substr( $url, $position + strlen( $base_url_no_scheme ) );
+        }
+
+        // Fallback: check for relative uploads path.
+        $position = strpos( $url, '/wp-content/uploads/' );
+
+        if ( false !== $position ) {
+            return substr( $url, $position + strlen( '/wp-content/uploads' ) );
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether a link to a file may go to the CDN.
+     *
+     * Only files the plugin recorded as uploaded are on the CDN. A link to any other
+     * file that is here stays local, or visitors would get a 404 from the CDN. A file
+     * that isn't here may still be on the CDN, uploaded before uploads were recorded,
+     * and the local link wouldn't work anyway.
+     *
+     * @param string $remote_path Path on the CDN, as in a URL (encoded, maybe with a query).
+     * @param string $local_file  Path of the local file, as in a URL.
+     * @return bool
+     */
+    private function may_be_on_cdn( $remote_path, $local_file ) {
+        if ( $this->is_recorded_on_cdn( $remote_path ) ) {
+            return true;
+        }
+
+        return ! file_exists( $this->strip_url_suffix( $local_file ) );
+    }
+
+    /**
+     * Remove a query or fragment from a path taken from a URL, and decode it.
+     *
+     * @param string $path Path from a URL.
+     * @return string
+     */
+    private function strip_url_suffix( $path ) {
+        return rawurldecode( preg_replace( '/[?#].*$/s', '', $path ) );
+    }
+
+    /**
+     * Whether the plugin recorded a file as uploaded to the CDN.
+     *
+     * @param string $remote_path Path on the CDN, as in a URL.
+     * @return bool
+     */
+    private function is_recorded_on_cdn( $remote_path ) {
+        $remote_path = ltrim( $this->strip_url_suffix( $remote_path ), '/' );
+        $blog_id     = get_current_blog_id();
+
+        if ( ! isset( $this->cdn_files[ $blog_id ][ $remote_path ] ) ) {
+            $this->load_cdn_files( array( $remote_path ), false );
+        }
+
+        return ! empty( $this->cdn_files[ $blog_id ][ $remote_path ] );
+    }
+
+    /**
+     * Look up which files the plugin recorded as uploaded, with one query for many.
+     *
+     * The records are the CDN URLs that sync stores per attachment and size
+     * (_bnog_cdn_url, _bnog_cdn_url_{size}). They are cached in the object cache until
+     * they change.
+     *
+     * @param string[] $paths    Uploads URLs (any scheme), or remote paths if $are_urls is false.
+     * @param bool     $are_urls Whether $paths are URLs.
+     */
+    private function load_cdn_files( $paths, $are_urls = true ) {
+        global $wpdb;
+
+        $blog_id = get_current_blog_id();
+        $storage = bunny_net_offload_gelform()->storage;
+        $wanted  = array(); // Stored CDN URL => remote path.
+
+        foreach ( $paths as $path ) {
+            if ( $are_urls ) {
+                $relative = $this->get_uploads_relative_url( $path );
+                if ( null === $relative ) {
+                    continue;
+                }
+                $path = 'wp-content/uploads' . $relative;
+            }
+
+            $remote_path = ltrim( $this->strip_url_suffix( $path ), '/' );
+
+            if ( '' === $remote_path || isset( $this->cdn_files[ $blog_id ][ $remote_path ] ) ) {
+                continue;
+            }
+
+            $cdn_url = $storage->get_cdn_url( $remote_path );
+
+            if ( ! $cdn_url ) {
+                return;
+            }
+
+            $wanted[ $cdn_url ] = $remote_path;
+        }
+
+        if ( ! $wanted ) {
+            return;
+        }
+
+        // Keys include the CDN URL: they change with the pull zone.
+        $last_changed = wp_cache_get_last_changed( self::CDN_FILES_CACHE_GROUP );
+        $cache_keys   = array();
+        foreach ( array_keys( $wanted ) as $cdn_url ) {
+            $cache_keys[ $cdn_url ] = md5( $cdn_url ) . ':' . $last_changed;
+        }
+
+        $cached = function_exists( 'wp_cache_get_multiple' ) ? wp_cache_get_multiple( array_values( $cache_keys ), self::CDN_FILES_CACHE_GROUP ) : array();
+        $todo   = array();
+
+        foreach ( $wanted as $cdn_url => $remote_path ) {
+            $value = isset( $cached[ $cache_keys[ $cdn_url ] ] ) ? $cached[ $cache_keys[ $cdn_url ] ] : false;
+
+            if ( false === $value ) {
+                $todo[] = $cdn_url;
+            } else {
+                $this->cdn_files[ $blog_id ][ $remote_path ] = 'yes' === $value;
             }
         }
 
-        if ( null !== $relative ) {
-            return trailingslashit( $cdn_base_url ) . 'wp-content/uploads' . $relative;
+        foreach ( array_chunk( $todo, self::CDN_FILES_QUERY_SIZE ) as $chunk ) {
+            // meta_value has no index, but meta_key does, so only the plugin's rows are read.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+            $found = $wpdb->get_col(
+                $wpdb->prepare(
+                    "SELECT DISTINCT meta_value FROM {$wpdb->postmeta} WHERE meta_key LIKE %s AND meta_value IN (" . implode( ', ', array_fill( 0, count( $chunk ), '%s' ) ) . ')',
+                    array_merge( array( $wpdb->esc_like( '_bnog_cdn_url' ) . '%' ), $chunk )
+                )
+            );
+
+            if ( null === $found || $wpdb->last_error ) {
+                // Not known: leave it to the local file check, and don't cache.
+                foreach ( $chunk as $cdn_url ) {
+                    $this->cdn_files[ $blog_id ][ $wanted[ $cdn_url ] ] = false;
+                }
+                continue;
+            }
+
+            // Compare again in PHP: the database collation ignores case and accents.
+            $found = array_fill_keys( $found, true );
+
+            foreach ( $chunk as $cdn_url ) {
+                $recorded = isset( $found[ $cdn_url ] );
+
+                $this->cdn_files[ $blog_id ][ $wanted[ $cdn_url ] ] = $recorded;
+                wp_cache_set( $cache_keys[ $cdn_url ], $recorded ? 'yes' : 'no', self::CDN_FILES_CACHE_GROUP, DAY_IN_SECONDS );
+            }
         }
+    }
 
-        // Try site URL replacement.
-        $site_url            = site_url();
-        $site_url_no_scheme  = preg_replace( '/^https?:/', '', $site_url );
-
-        if ( strpos( $local_url, $site_url ) !== false ) {
-            $relative = str_replace( $site_url, '', $local_url );
-            return trailingslashit( $cdn_base_url ) . ltrim( $relative, '/' );
-        } elseif ( strpos( $local_url, $site_url_no_scheme ) !== false ) {
-            $relative = str_replace( $site_url_no_scheme, '', $local_url );
-            return trailingslashit( $cdn_base_url ) . ltrim( $relative, '/' );
+    /**
+     * Forget which files are recorded as uploaded, when a record changes.
+     *
+     * @param int|int[] $meta_ids  Meta ID(s).
+     * @param int       $object_id Post ID.
+     * @param string    $meta_key  Meta key.
+     */
+    public function maybe_clear_cdn_files_cache( $meta_ids, $object_id, $meta_key ) {
+        if ( is_string( $meta_key ) && 0 === strpos( $meta_key, '_bnog_cdn_url' ) ) {
+            $this->clear_cdn_files_cache();
         }
+    }
 
-        return $local_url;
+    /**
+     * Forget which files are recorded as uploaded, when an attachment changes or is deleted.
+     *
+     * @param int     $post_id Post ID.
+     * @param WP_Post $post    Post.
+     */
+    public function maybe_clear_cdn_files_cache_for_post( $post_id, $post ) {
+        if ( $post instanceof WP_Post && 'attachment' === $post->post_type ) {
+            $this->clear_cdn_files_cache();
+        }
+    }
+
+    /**
+     * Forget which files are recorded as uploaded.
+     */
+    public function clear_cdn_files_cache() {
+        $this->cdn_files = array();
+        wp_cache_set( 'last_changed', microtime(), self::CDN_FILES_CACHE_GROUP );
     }
 
     /**
@@ -638,6 +864,17 @@ class BNOG_URL_Rewriter {
 
         $sources = explode( ', ', $srcset );
 
+        $this->load_cdn_files(
+            array_filter(
+                array_map(
+                function ( $source ) {
+                    return strtok( trim( $source ), " \t\n" );
+                },
+                $sources
+                )
+            )
+        );
+
         foreach ( $sources as $index => $source ) {
             $parts = preg_split( '/\s+/', trim( $source ) );
 
@@ -764,6 +1001,7 @@ class BNOG_URL_Rewriter {
         delete_transient( 'bnog_cdn_available' );
         $this->availability_cache = array();
         $this->effective_cdn_url  = null;
+        $this->cdn_files          = array();
     }
 
     /**

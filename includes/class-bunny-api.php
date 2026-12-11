@@ -298,14 +298,47 @@ class BNOG_Bunny_API {
      * a JSON body is rejected with "must contain at least one and no more
      * than 50 URLs".
      *
+     * A URL on the pull zone's b-cdn.net hostname is also purged on the custom CDN
+     * domain, if one is set. Bunny's documentation doesn't say whether a purge on one
+     * hostname clears the others, and with "Vary by request hostname" each hostname
+     * is cached separately.
+     *
      * @param string $url   The URL to purge.
      * @param bool   $async Return immediately and let Bunny purge in the background.
-     * @return array|WP_Error
+     * @return array|WP_Error The first error, or the response of the last purge.
      */
     public function purge_url( $url, $async = false ) {
-        $endpoint = '/purge?url=' . rawurlencode( $url ) . '&async=' . ( $async ? 'true' : 'false' );
+        $result = null;
 
-        return $this->request( $endpoint, 'POST' );
+        foreach ( $this->get_hostname_variants( $url ) as $variant ) {
+            $endpoint = '/purge?url=' . rawurlencode( $variant ) . '&async=' . ( $async ? 'true' : 'false' );
+            $response = $this->request( $endpoint, 'POST' );
+
+            // Keep going: the other hostname should still be purged.
+            if ( ! is_wp_error( $result ) ) {
+                $result = $response;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Get a CDN URL on each hostname visitors can load it from.
+     *
+     * @param string $url URL on the b-cdn.net hostname, or any other URL.
+     * @return string[] The URL, followed by the same URL on the custom CDN domain if one is set.
+     */
+    private function get_hostname_variants( $url ) {
+        $config  = bunny_net_offload_gelform()->get_config();
+        $urls    = array( $url );
+        $cdn_url = ! empty( $config['cdn_url'] ) ? trailingslashit( $config['cdn_url'] ) : '';
+
+        if ( ! empty( $config['custom_cdn_domain'] ) && $cdn_url && 0 === strpos( $url, $cdn_url ) ) {
+            $urls[] = 'https://' . $config['custom_cdn_domain'] . '/' . substr( $url, strlen( $cdn_url ) );
+        }
+
+        return array_unique( $urls );
     }
 
     /**
