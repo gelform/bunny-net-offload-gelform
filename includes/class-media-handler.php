@@ -1171,13 +1171,20 @@ class BNOG_Media_Handler {
     /**
      * Stop keeping files whose time is up, or that are no longer sizes of their attachment (cron job).
      *
-     * Whatever doesn't fit in the time available waits for the next day, which goes on
-     * from there (bnog_kept_files_cursor: the last attachment ID looked at).
+     * Whatever doesn't fit in the time available is done a few minutes later, from where it
+     * stopped (bnog_kept_files_cursor: the last attachment ID looked at).
      */
     public function expire_kept_files() {
         global $wpdb;
 
-        $start  = microtime( true );
+        // Check Files may be recording failed files. Tomorrow will do.
+        if ( $this->is_repair_running() ) {
+            return;
+        }
+
+        // Often in the same cron request as process_queue() or delete_replaced_files(), so their
+        // time counts too.
+        $start  = isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : microtime( true );
         $budget = $this->get_time_budget();
         $cursor = (int) get_option( 'bnog_kept_files_cursor', 0 );
 
@@ -1186,8 +1193,10 @@ class BNOG_Media_Handler {
             $ids = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND post_id > %d ORDER BY post_id LIMIT 100", self::KEPT_FILE_META, $cursor ) );
 
             foreach ( array_map( 'intval', $ids ) as $attachment_id ) {
+                // Go on in a few minutes, so a busy cron request (a sync) can't put this off for days.
                 if ( microtime( true ) - $start >= $budget ) {
                     update_option( 'bnog_kept_files_cursor', $cursor, false );
+                    wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, 'bnog_expire_kept_files' );
                     return;
                 }
 
@@ -1248,6 +1257,34 @@ class BNOG_Media_Handler {
     }
 
     /**
+     * Whether visitors may get a file from this server: it is kept for cached pages, or it
+     * failed to upload and is served locally now, for an attachment or one sharing its files.
+     *
+     * Such a file stays when it is replaced by one with a new name, such as a converted PNG.
+     * After a failed upload, set_failed_files() then keeps it once the new file is uploaded.
+     *
+     * @param int    $attachment_id Attachment ID.
+     * @param string $file          Local path.
+     * @return bool
+     */
+    private function is_served_locally( $attachment_id, $file ) {
+        $relative = _wp_relative_upload_path( $file );
+
+        foreach ( array_merge( array( $attachment_id ), $this->get_attachments_sharing_file( $attachment_id ) ) as $id ) {
+            if ( in_array( $relative, get_post_meta( $id, self::FAILED_FILE_META ), true ) ) {
+                return true;
+            }
+            foreach ( get_post_meta( $id, self::KEPT_FILE_META ) as $row ) {
+                if ( $row['file'] === $relative && time() < $row['until'] ) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Whether the attachments with a kept file are still synced, without changes since
      * their versions were read, and without a failed upload of the file.
      *
@@ -1287,6 +1324,13 @@ class BNOG_Media_Handler {
         // "Restore image" after editing needs it.
         if ( in_array( $name, $this->get_filenames_in_metadata( get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true ) ), true ) ) {
             return false;
+        }
+
+        // A file saved under a new name: its record decides, see delete_replaced_files().
+        foreach ( array_merge( array( $attachment_id ), $this->get_attachments_sharing_file( $attachment_id ) ) as $id ) {
+            if ( wp_list_filter( get_post_meta( $id, self::CONVERTED_PNG_META ), array( 'old' => $name ) ) ) {
+                return false;
+            }
         }
 
         // Other attachments may need it. Attachments sharing the files (translations) are
@@ -3155,7 +3199,10 @@ class BNOG_Media_Handler {
                 return $error;
             }
 
-            wp_delete_file( $old_file );
+            // Pages cached while visitors got the local copy still link to it. Deleted with the CDN copy.
+            if ( ! $this->is_served_locally( $attachment_id, $old_file ) ) {
+                wp_delete_file( $old_file );
+            }
         }
 
         return null;
@@ -3211,7 +3258,7 @@ class BNOG_Media_Handler {
                 // CDN copy is overwritten with the new file.
                 if ( in_array( $record['old'], array_merge( array( wp_basename( $main_file ) ), $this->get_filenames_in_metadata( $metadata ) ), true ) ) {
                     delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
-                } elseif ( ! $record['kept'] && $this->is_recorded_png( $old_file, $record ) && ! $this->get_filenames_used_elsewhere( $attachment_id, array( $record['old'] ) ) ) {
+                } elseif ( ! $record['kept'] && $this->is_recorded_png( $old_file, $record ) && ! $this->is_served_locally( $attachment_id, $old_file ) && ! $this->get_filenames_used_elsewhere( $attachment_id, array( $record['old'] ) ) ) {
                     wp_delete_file( $old_file ); // PHP was killed before it was deleted.
                 }
                 continue;
@@ -3462,6 +3509,12 @@ class BNOG_Media_Handler {
         }
         if ( $users ) {
             delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
+            return false;
+        }
+
+        // Cached pages may link to the local copy, see is_served_locally(). Both copies wait.
+        if ( $this->is_served_locally( $attachment_id, $old_file ) ) {
+            $this->postpone_replaced_file( $attachment_id, $record );
             return false;
         }
 

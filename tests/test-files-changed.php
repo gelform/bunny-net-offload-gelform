@@ -40,6 +40,9 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 
 		require_once ABSPATH . 'wp-admin/includes/image.php';
 		require_once ABSPATH . 'wp-admin/includes/image-edit.php';
+
+		// Cron jobs count their time from the start of the request.
+		$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true );
 	}
 
 	public function tear_down() {
@@ -957,6 +960,20 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * A cron request that a sync used up must not put the expiry off until the next day.
+	 */
+	public function test_expiry_without_time_left_goes_on_soon() {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+		$this->expire( $attachment_id );
+		$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true ) - 60;
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertCount( 1, $this->kept_files( $attachment_id ) );
+		$this->assertEqualsWithDelta( time() + 5 * MINUTE_IN_SECONDS, wp_next_scheduled( 'bnog_expire_kept_files' ), 5 );
+	}
+
+	/**
 	 * Check Files must not run alongside a sync. The attachment is queued for the next one.
 	 */
 	public function test_change_during_check_files_does_not_start_a_sync() {
@@ -992,5 +1009,65 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 		$this->assertSame( array( '2026/12/' . self::THUMB ), $this->kept_files( $attachment_id ) );
 		$this->assertFileExists( $this->dir . '/' . self::THUMB );
 		$this->assertFileDoesNotExist( $this->dir . '/' . self::MAIN );
+	}
+
+	/**
+	 * Make the replaced-file records of an attachment due.
+	 *
+	 * @param int $attachment_id Attachment ID.
+	 */
+	private function make_replaced_files_due( $attachment_id ) {
+		foreach ( get_post_meta( $attachment_id, BNOG_Media_Handler::CONVERTED_PNG_META ) as $record ) {
+			if ( isset( $record['delete_after'] ) ) {
+				update_post_meta( $attachment_id, BNOG_Media_Handler::CONVERTED_PNG_META, array_merge( $record, array( 'delete_after' => time() - 1 ) ), $record );
+			}
+		}
+	}
+
+	/**
+	 * A size that failed and was served locally, then converted to JPEG by Resize & re-sync.
+	 * Cached pages link to the local PNG, so it stays as long as any kept file. Then the
+	 * cleanup of replaced files deletes it, with its CDN copy.
+	 */
+	public function test_converted_size_served_locally_stays_until_it_is_no_longer_kept() {
+		$this->configure_plugin(
+			array(
+				'keep_local_files'   => false,
+				'convert_png_to_jpg' => true,
+			)
+		);
+		$png   = 'changed-png-150x150.png';
+		imagepng( imagecreatetruecolor( 640, 480 ), $this->dir . '/changed-png.png' );
+		$attachment_id            = self::factory()->attachment->create_object( '2026/12/changed-png.png', 0, array( 'post_mime_type' => 'image/png' ) );
+		$this->http_response_code = function ( $url ) use ( $png ) {
+			return self::STORAGE . $png === $url ? 403 : 200;
+		};
+		wp_update_attachment_metadata( $attachment_id, wp_generate_attachment_metadata( $attachment_id, get_attached_file( $attachment_id ) ) );
+		$this->assertSame( array( '2026/12/' . $png ), get_post_meta( $attachment_id, BNOG_Media_Handler::FAILED_FILE_META ) );
+
+		$this->http_response_code = 200;
+		$this->assertTrue( $this->handler()->sync_attachment( $attachment_id, true ) );
+
+		$this->assertSame( 'changed-png.jpg', wp_basename( get_attached_file( $attachment_id ) ) );
+		$this->assertFileExists( $this->dir . '/' . $png );
+		$this->assertSame( array( '2026/12/' . $png ), $this->kept_files( $attachment_id ) );
+
+		// Due, but still kept: both copies wait.
+		$this->make_replaced_files_due( $attachment_id );
+		$this->http_requests = array();
+		$this->handler()->delete_replaced_files();
+		$this->assertFileExists( $this->dir . '/' . $png );
+		$this->assertSame( array(), $this->requested_urls( 'DELETE', $png ) );
+
+		// The kept file's time is up. Its record decides, so the expiry leaves the file.
+		$this->expire( $attachment_id );
+		do_action( 'bnog_expire_kept_files' );
+		$this->assertSame( array(), $this->kept_files( $attachment_id ) );
+		$this->assertFileExists( $this->dir . '/' . $png );
+
+		$this->make_replaced_files_due( $attachment_id );
+		$this->handler()->delete_replaced_files();
+		$this->assertFileDoesNotExist( $this->dir . '/' . $png );
+		$this->assertSame( array( self::STORAGE . $png ), $this->requested_urls( 'DELETE', $png ) );
 	}
 }
