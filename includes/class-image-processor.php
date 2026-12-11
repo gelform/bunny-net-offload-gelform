@@ -650,10 +650,11 @@ class BNOG_Image_Processor {
      *
      * @param string $file_path   Path to the JPEG file.
      * @param bool   $any_content Optional. Accept content that re-encoding would lose.
+     * @param bool   $trailing    Optional. Accept data after the image, such as a gain map or a video.
      * @return array|false Raw segments grouped by marker and identifier (e.g. "\xE1Exif"), or false
      *                     if the file is malformed or has content that re-encoding would lose.
      */
-    private function get_jpeg_metadata( $file_path, $any_content = false ) {
+    private function get_jpeg_metadata( $file_path, $any_content = false, $trailing = false ) {
         $handle = fopen( $file_path, 'rb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 
         if ( ! $handle ) {
@@ -669,7 +670,7 @@ class BNOG_Image_Processor {
 
                 // End of image: nothing may follow, such as a second image or a video.
                 if ( "\xFF\xD9" === $header ) {
-                    $valid = '' === (string) fread( $handle, 1 );
+                    $valid = $trailing || '' === (string) fread( $handle, 1 );
                     break;
                 }
 
@@ -797,31 +798,52 @@ class BNOG_Image_Processor {
     /**
      * Give a resized JPEG the metadata segments of its original, in place of any the editor wrote.
      *
-     * GD drops them all, and Imagick all but the colour profile. If the pixels were rotated upright,
-     * the orientation tags are reset so that viewers don't rotate them again. A colour profile that
-     * doesn't fit the new image is left out: GD saves greyscale and CMYK as RGB. So is the index of
-     * the other images in the file (MPF), which the editor doesn't keep.
+     * GD drops them all; Imagick keeps them. Either way the result is the original's metadata, made
+     * to fit the new image: orientation tags are reset if the pixels were rotated upright, so viewers
+     * don't rotate them again, and the location is removed unless the bnog_keep_location_metadata
+     * filter says otherwise. Left out: a colour profile that doesn't fit (GD saves greyscale and CMYK
+     * as RGB), the index of other images in the file (MPF), and XMP that points to them (gain maps,
+     * motion photo videos), as the editor keeps none of those images.
      *
      * @param string $original  Path to the original JPEG.
      * @param string $file_path Path to the resized JPEG.
      * @param array  $size      'width' and 'height' of the resized image.
      * @param bool   $upright   The pixels were rotated by their EXIF orientation.
-     * @return bool False if the file could not be written. Metadata that can't be read is left out.
+     * @return bool False if the file could not be read or written.
      */
     private function copy_jpeg_metadata( $original, $file_path, $size, $upright ) {
-        $metadata = $this->get_jpeg_metadata( $original, true );
+        /**
+         * Filters whether a resized image keeps the location (GPS) where the photo was taken.
+         *
+         * The resized image replaces the original and is offloaded to the CDN, where anyone can read it.
+         *
+         * @param bool   $keep     Whether to keep the location. Default false.
+         * @param string $original Path to the original image.
+         */
+        $strip_location = ! apply_filters( 'bnog_keep_location_metadata', false, $original );
 
-        // Also false for data after the image, such as the video of a motion photo, which its XMP points to.
+        // What the editor kept, used where the original's metadata can't be.
+        $own = $this->get_jpeg_metadata( $file_path, true );
+
+        if ( false === $own ) {
+            bunny_net_offload_gelform()->log( sprintf( 'Image not resized: unexpected output for %s', $original ), 'warning' );
+            return false;
+        }
+
+        // Data after the image, such as a gain map or the video of a motion photo, is allowed.
+        $metadata = $this->get_jpeg_metadata( $original, true, true );
+
         if ( false === $metadata ) {
-            bunny_net_offload_gelform()->log( sprintf( 'Metadata not kept: could not read it from %s', $original ), 'warning' );
+            bunny_net_offload_gelform()->log( sprintf( 'Metadata not copied: could not read it from %s', $original ), 'warning' );
+            $metadata = $own;
+        }
+
+        // Nothing to copy: whatever the editor wrote didn't come from the original.
+        if ( array() === $metadata ) {
             return true;
         }
 
         unset( $metadata["\xE2MPF"] );
-
-        if ( empty( $metadata ) ) {
-            return true;
-        }
 
         if ( isset( $metadata["\xE2ICC_PROFILE"] ) && ! $this->profile_fits( $metadata["\xE2ICC_PROFILE"], $this->get_channels( $file_path ) ) ) {
             unset( $metadata["\xE2ICC_PROFILE"] );
@@ -829,24 +851,42 @@ class BNOG_Image_Processor {
         }
 
         if ( isset( $metadata["\xE1Exif"] ) ) {
-            foreach ( $metadata["\xE1Exif"] as $i => $segment ) {
-                $segment = $this->update_exif( $segment, $size, $upright );
+            $exif = $this->update_exif_segments( $metadata["\xE1Exif"], $size, $upright, $strip_location );
 
-                // Better no EXIF than a photo turned twice.
+            // Better the editor's EXIF (Imagick resets the orientation itself), or none, than a photo turned twice.
+            if ( false === $exif ) {
+                $exif = isset( $own["\xE1Exif"] ) ? $this->update_exif_segments( $own["\xE1Exif"], $size, $upright, $strip_location ) : false;
+                bunny_net_offload_gelform()->log( sprintf( 'EXIF of %s could not be updated, %s', $original, $exif ? "the editor's is kept" : 'it is left out' ), 'warning' );
+            }
+
+            $metadata["\xE1Exif"] = $exif ? $exif : array();
+        }
+
+        $xmp      = "\xE1http://ns.adobe.com/xap/1.0/";
+        $extended = "\xE1http://ns.adobe.com/xmp/extension/";
+
+        if ( isset( $metadata[ $xmp ] ) ) {
+            foreach ( $metadata[ $xmp ] as $i => $segment ) {
+                $segment = $this->is_xmp_of_other_images( $segment ) ? false : $this->update_xmp( $segment, $upright, $strip_location );
+
                 if ( false === $segment ) {
-                    unset( $metadata["\xE1Exif"][ $i ] );
-                    bunny_net_offload_gelform()->log( sprintf( 'EXIF not kept: could not reset the orientation of %s', $original ), 'warning' );
+                    unset( $metadata[ $xmp ][ $i ] );
                 } else {
-                    $metadata["\xE1Exif"][ $i ] = $segment;
+                    $metadata[ $xmp ][ $i ] = $segment;
                 }
             }
         }
 
-        // XMP repeats the orientation. One digit replaces another, so the segment keeps its length.
-        $xmp = "\xE1http://ns.adobe.com/xap/1.0/";
-        if ( $upright && isset( $metadata[ $xmp ] ) ) {
-            $metadata[ $xmp ] = preg_replace( '/(tiff:Orientation\s*(?:=\s*["\']|>\s*))[2-8](?![0-9])/', '${1}1', $metadata[ $xmp ] );
+        // Extended XMP is checked by a hash of its content, so it can't be changed: keep it whole or not at all.
+        if ( isset( $metadata[ $extended ] ) ) {
+            $data = implode( '', $metadata[ $extended ] );
+
+            if ( empty( $metadata[ $xmp ] ) || $this->is_xmp_of_other_images( $data ) || ( $strip_location && preg_match( '/:GPS[A-Z]/', $data ) ) ) {
+                unset( $metadata[ $extended ] );
+            }
         }
+
+        $metadata = array_filter( $metadata );
 
         $image = file_get_contents( $file_path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
         $head  = '';
@@ -854,8 +894,8 @@ class BNOG_Image_Processor {
         // Keep the editor's segments up to the image data, except metadata.
         for ( $offset = 2; "\xFF\xDA" !== substr( $image, $offset, 2 ); $offset += $length ) {
             if ( "\xFF" !== substr( $image, $offset, 1 ) || 4 !== strlen( substr( $image, $offset, 4 ) ) ) {
-                bunny_net_offload_gelform()->log( sprintf( 'Metadata not kept: unexpected output for %s', $original ), 'warning' );
-                return true;
+                bunny_net_offload_gelform()->log( sprintf( 'Image not resized: unexpected output for %s', $original ), 'warning' );
+                return false;
             }
 
             $length = 2 + unpack( 'n', substr( $image, $offset + 2, 2 ) )[1];
@@ -869,8 +909,91 @@ class BNOG_Image_Processor {
         $after = "\xFF\xE0" === substr( $head, 0, 2 ) ? 2 + unpack( 'n', substr( $head, 2, 2 ) )[1] : 0;
         $image = "\xFF\xD8" . substr( $head, 0, $after ) . implode( '', array_merge( ...array_values( $metadata ) ) ) . substr( $head, $after ) . substr( $image, $offset );
 
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-        return strlen( $image ) === file_put_contents( $file_path, $image );
+        // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+        return strlen( $image ) === @file_put_contents( $file_path, $image );
+    }
+
+    /**
+     * Update EXIF segments for a resized image, see update_exif().
+     *
+     * @param array $segments       Raw EXIF segments.
+     * @param array $size           'width' and 'height' of the image.
+     * @param bool  $upright        Reset the orientation to upright.
+     * @param bool  $strip_location Remove the location.
+     * @return array|false The segments, or false if one of them can't be updated.
+     */
+    private function update_exif_segments( $segments, $size, $upright, $strip_location ) {
+        foreach ( $segments as $i => $segment ) {
+            $segments[ $i ] = $this->update_exif( $segment, $size, $upright, $strip_location );
+
+            if ( false === $segments[ $i ] ) {
+                return false;
+            }
+        }
+
+        return $segments;
+    }
+
+    /**
+     * Check if XMP describes images or video stored after the main image, such as a gain map.
+     *
+     * @param string $data XMP, or a segment of it.
+     * @return bool
+     */
+    private function is_xmp_of_other_images( $data ) {
+        // Gain maps (Adobe/Android Ultra HDR and Apple), Google's container and motion photo tags.
+        return (bool) preg_match( '#ns\.adobe\.com/hdr-gain-map/|ns\.google\.com/photos/1\.0/container|ns\.apple\.com/HDRGainMap/|MicroVideoOffset|MotionPhoto#', $data );
+    }
+
+    /**
+     * Update an XMP segment for a resized image: reset its orientation, and remove the location.
+     *
+     * @param string $segment        Raw XMP segment.
+     * @param bool   $upright        Reset the orientation to upright.
+     * @param bool   $strip_location Remove the location.
+     * @return string|false The segment, or false if the location can't be removed.
+     */
+    private function update_xmp( $segment, $upright, $strip_location ) {
+        $data = (string) substr( $segment, 4 );
+
+        // Properties are named by whichever prefix the file binds to their namespace.
+        $prefixes = function ( $namespace ) use ( &$data ) {
+            preg_match_all( '/xmlns:([A-Za-z_][\w.-]*)\s*=\s*["\']' . preg_quote( $namespace, '/' ) . '["\']/', $data, $matches );
+            return array_map(
+                function ( $prefix ) {
+                    return preg_quote( $prefix, '/' );
+                },
+                array_unique( $matches[1] )
+            );
+        };
+
+        if ( $upright ) {
+            foreach ( $prefixes( 'http://ns.adobe.com/tiff/1.0/' ) as $prefix ) {
+                $data = (string) preg_replace( '/((?<![\w.-])' . $prefix . ':Orientation\s*(?:=\s*["\']|>\s*))[2-8](?![0-9])/', '${1}1', $data );
+            }
+        }
+
+        if ( $strip_location ) {
+            foreach ( $prefixes( 'http://ns.adobe.com/exif/1.0/' ) as $prefix ) {
+                $data = (string) preg_replace(
+                    array(
+                        // Elements, empty or not, then attributes.
+                        '/<' . $prefix . ':GPS\w*\b[^>]*\/>/',
+                        '/<(' . $prefix . ':GPS\w*)\b[^>]*(?<!\/)>.*?<\/\1\s*>/s',
+                        '/\s+' . $prefix . ':GPS\w*\s*=\s*(?:"[^"]*"|\'[^\']*\')/',
+                    ),
+                    '',
+                    $data
+                );
+            }
+
+            // Anything left, or a failed replacement: leave the XMP out.
+            if ( '' === $data || preg_match( '/:GPS[A-Z]/', $data ) ) {
+                return false;
+            }
+        }
+
+        return '' === $data ? false : "\xFF\xE1" . pack( 'n', strlen( $data ) + 2 ) . $data;
     }
 
     /**
@@ -900,20 +1023,24 @@ class BNOG_Image_Processor {
     }
 
     /**
-     * Update the orientation and pixel size in a JPEG's EXIF segment, without changing its length.
+     * Update a JPEG's EXIF segment for a resized image, without changing its length.
      *
-     * @param string $segment Raw APP1 segment, starting with "Exif\0\0".
-     * @param array  $size    'width' and 'height' of the image.
-     * @param bool   $upright Reset the orientation to upright.
-     * @return string|false The segment, or false if it has to be reset but can't be read.
+     * Resets the orientation, updates the pixel size, and removes the location: the GPS IFD and
+     * the values it points to are zeroed, and the pointer to it is taken out of the first IFD.
+     *
+     * @param string $segment        Raw APP1 segment, starting with "Exif\0\0".
+     * @param array  $size           'width' and 'height' of the image.
+     * @param bool   $upright        Reset the orientation to upright.
+     * @param bool   $strip_location Optional. Remove the location.
+     * @return string|false The segment, or false if it has to be changed but can't be read.
      */
-    private function update_exif( $segment, $size, $upright ) {
+    private function update_exif( $segment, $size, $upright, $strip_location = false ) {
         // After the marker, length and "Exif\0\0" comes a TIFF header: byte order, 42 and the offset of the first IFD.
         $tiff  = (string) substr( $segment, 10 );
         $order = substr( $tiff, 0, 2 );
 
         if ( 'II' !== $order && 'MM' !== $order ) {
-            return $upright ? false : $segment;
+            return $upright || $strip_location ? false : $segment;
         }
 
         $formats = 'II' === $order ? array( 2 => 'v', 4 => 'V' ) : array( 2 => 'n', 4 => 'N' );
@@ -955,6 +1082,10 @@ class BNOG_Image_Processor {
         $ifd0        = 42 === $read( 2, 2 ) ? $read( 4, 4 ) : null;
         $orientation = null === $ifd0 ? false : $find( $ifd0, 0x0112 );
 
+        if ( $strip_location && false === $orientation ) {
+            return false;
+        }
+
         if ( $upright && ( false === $orientation || ( null !== $orientation && ! $write( $orientation, 1 ) ) ) ) {
             return false;
         }
@@ -970,6 +1101,49 @@ class BNOG_Image_Processor {
                     $write( $entry, (int) $size[ $dimension ] );
                 }
             }
+        }
+
+        $pointer = $strip_location ? $find( $ifd0, 0x8825 ) : null;
+
+        if ( $pointer ) {
+            $gps   = $read( $pointer + 8, 4 );
+            $count = null === $gps ? null : $read( $gps, 2 );
+            $end   = $ifd0 + 2 + $read( $ifd0, 2 ) * 12;
+
+            // The GPS IFD, with the pointer to the next IFD, and the first IFD's pointer to the next.
+            if ( null === $count || $gps + 6 + $count * 12 > strlen( $tiff ) || $end + 4 > strlen( $tiff ) ) {
+                return false;
+            }
+
+            // Bytes per value of each type: BYTE, ASCII, SHORT, LONG, RATIONAL, UNDEFINED, SLONG, SRATIONAL.
+            $type_sizes = array( 1 => 1, 2 => 1, 3 => 2, 4 => 4, 5 => 8, 7 => 1, 9 => 4, 10 => 8 );
+
+            for ( $entry = $gps + 2; $entry < $gps + 2 + $count * 12; $entry += 12 ) {
+                $type  = $read( $entry + 2, 2 );
+                $bytes = isset( $type_sizes[ $type ] ) ? $type_sizes[ $type ] * $read( $entry + 4, 4 ) : null;
+
+                if ( null === $bytes ) {
+                    return false;
+                }
+
+                // Values over 4 bytes are stored elsewhere.
+                if ( $bytes > 4 ) {
+                    $value = $read( $entry + 8, 4 );
+
+                    if ( null === $value || $value + $bytes > strlen( $tiff ) ) {
+                        return false;
+                    }
+
+                    $tiff = substr_replace( $tiff, str_repeat( "\0", $bytes ), $value, $bytes );
+                }
+            }
+
+            $tiff = substr_replace( $tiff, str_repeat( "\0", 6 + $count * 12 ), $gps, 6 + $count * 12 );
+
+            // Move the entries after the pointer, and the pointer to the next IFD, up by one entry.
+            $rest = substr( $tiff, $pointer + 12, $end + 4 - $pointer - 12 );
+            $tiff = substr_replace( $tiff, $rest . str_repeat( "\0", 12 ), $pointer, strlen( $rest ) + 12 );
+            $tiff = substr_replace( $tiff, pack( $formats[2], $read( $ifd0, 2 ) - 1 ), $ifd0, 2 );
         }
 
         return substr( $segment, 0, 10 ) . $tiff;
