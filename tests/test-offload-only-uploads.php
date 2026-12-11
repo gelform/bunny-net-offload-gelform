@@ -471,7 +471,8 @@ class BNOG_Test_Offload_Only_Uploads extends BNOG_Unit_Test_Case {
 		$this->http_response_code = 200;
 		$this->assertTrue( $this->handler()->sync_attachment( $id ) );
 
-		$this->assertSame( array(), $this->local_files() );
+		// Visitors got the local copy while it failed. Cached pages may still link to it.
+		$this->assertSame( array( 'offload-150x150.jpg' ), $this->local_files() );
 		$this->assertSame( self::CDN . 'offload-150x150.jpg', get_post_meta( $id, '_bnog_cdn_url_thumbnail', true ) );
 		$this->assertSame( 0, $this->handler()->get_unsynced_count() );
 	}

@@ -207,6 +207,11 @@ final class Bunny_Net_Offload_Gelform {
             wp_schedule_event( time(), 'every_minute', 'bnog_process_queue' );
         }
 
+        // Deactivating stopped the expiry of files kept for cached pages.
+        if ( $this->media_handler && $this->media_handler->get_kept_file_count() ) {
+            $this->media_handler->schedule_kept_files_expiry();
+        }
+
         // Flush rewrite rules.
         flush_rewrite_rules();
     }
@@ -219,6 +224,7 @@ final class Bunny_Net_Offload_Gelform {
         wp_clear_scheduled_hook( 'bnog_process_queue' );
         wp_clear_scheduled_hook( 'bnog_process_repair_queue' );
         wp_clear_scheduled_hook( 'bnog_delete_replaced_files' );
+        wp_clear_scheduled_hook( 'bnog_expire_kept_files' );
     }
 
     /**

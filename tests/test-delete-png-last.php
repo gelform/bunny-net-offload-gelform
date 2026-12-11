@@ -1764,6 +1764,8 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 			$this->assert_local_files_exist( $posts, array( $id ) );
 
 			$this->uploaded = array();
+			// The queue skips synced attachments, so as if its files had changed.
+			delete_post_meta( $id, '_bnog_synced' );
 			$this->start_sync( array( $id ), false );
 			$this->assertTrue( $this->run_cron() );
 		}

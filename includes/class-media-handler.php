@@ -81,6 +81,31 @@ class BNOG_Media_Handler {
     const FAILED_FILE_META = '_bnog_failed_file';
 
     /**
+     * Post meta, one row per file: a size that was served from this server while it failed
+     * to upload. Pages cached in that time still link to it, so it isn't deleted with the
+     * other local files until 'until' (timestamp). 'file' is its path in the uploads folder.
+     * See expire_kept_files().
+     *
+     * @var string
+     */
+    const KEPT_FILE_META = '_bnog_kept_file';
+
+    /**
+     * How long a kept file stays, in seconds, unless the bnog_kept_file_lifetime filter says otherwise.
+     *
+     * @var int
+     */
+    const KEPT_FILE_LIFETIME = 30 * DAY_IN_SECONDS;
+
+    /**
+     * Post meta: changes whenever an attachment's files change. A sync that started before
+     * then must not mark the attachment as synced, or delete local files.
+     *
+     * @var string
+     */
+    const FILES_VERSION_META = '_bnog_files_version';
+
+    /**
      * Post meta, one row per file: a file saved under a new name, such as a PNG converted
      * to JPEG or an image the site maps to another format. Named for the PNGs it was first
      * used for. Holds the names of the 'old' and 'new' file, and the 'hash' of the old one.
@@ -123,6 +148,14 @@ class BNOG_Media_Handler {
     const NAME_IN_USE = 'bnog_name_in_use';
 
     /**
+     * Error code if an attachment's files changed during its sync. Not a failed attempt:
+     * the queue syncs it again.
+     *
+     * @var string
+     */
+    const FILES_CHANGED = 'bnog_files_changed';
+
+    /**
      * Metadata keys naming the video an animated GIF was converted to in the browser, and
      * its poster image (WP 7.1+). Their URLs are built from the folder of the GIF's URL.
      *
@@ -144,6 +177,22 @@ class BNOG_Media_Handler {
      * @var bool|string|null
      */
     private $pdf_preview = null;
+
+    /**
+     * How many syncs are running in this request. They change files themselves (resizing,
+     * PNG-to-JPEG) and upload the result, so that doesn't make an attachment unsynced.
+     *
+     * @var int
+     */
+    private $syncing = 0;
+
+    /**
+     * Files that process_thumbnails() just uploaded, per attachment ID, as returned by
+     * get_files_in_metadata(). WordPress saves the metadata naming them only afterwards.
+     *
+     * @var array[]
+     */
+    private $just_uploaded = array();
 
     /**
      * Regex: a path separator in a stored reference, also JSON-escaped (\/) or URL-encoded (%2F).
@@ -184,6 +233,15 @@ class BNOG_Media_Handler {
         // Process intermediate sizes.
         add_filter( 'wp_generate_attachment_metadata', array( $this, 'process_thumbnails' ), 10, 3 );
 
+        // An attachment whose files change no longer counts as synced, so that nothing
+        // deletes the new files before they are uploaded. Before the files are written
+        // where core has a hook for that (editing, regenerating), otherwise when they are
+        // recorded. Late, to see what other plugins made of the values.
+        add_filter( 'wp_save_image_editor_file', array( $this, 'before_image_edit_saved' ), 99, 5 );
+        add_filter( 'big_image_size_threshold', array( $this, 'before_sizes_made' ), 99, 4 );
+        add_filter( 'update_attached_file', array( $this, 'on_attached_file_update' ), 99, 2 );
+        add_filter( 'wp_update_attachment_metadata', array( $this, 'on_metadata_update' ), 99, 2 );
+
         // Handle attachment deletion.
         add_action( 'delete_attachment', array( $this, 'handle_delete' ), 10, 1 );
 
@@ -192,6 +250,7 @@ class BNOG_Media_Handler {
         add_action( 'bnog_process_delete_local_queue', array( $this, 'process_delete_local_queue' ) );
         add_action( self::DELETE_REPLACED_HOOK, array( $this, 'delete_replaced_files' ) );
         add_action( 'init', array( $this, 'ensure_cleanup_scheduled' ) );
+        add_action( 'bnog_expire_kept_files', array( $this, 'expire_kept_files' ) );
 
         // AJAX handlers for sync.
         add_action( 'wp_ajax_bnog_sync_media', array( $this, 'ajax_sync_media' ) );
@@ -817,7 +876,18 @@ class BNOG_Media_Handler {
         // upload but some sizes succeeded, so also look for _bnog_cdn_url(_{size}).
         $cdn_meta = preg_grep( '/^_bnog_(synced$|cdn_url)/', array_keys( (array) get_post_meta( $attachment_id ) ) );
 
-        $result = $this->upload_attachment_files( $attachment_id, $metadata, 'update' !== $context && ! empty( $cdn_meta ) );
+        // Changes made while uploading, such as finishing a PNG conversion, are uploaded too.
+        ++$this->syncing;
+        try {
+            $result = $this->upload_attachment_files( $attachment_id, $metadata, 'update' !== $context && ! empty( $cdn_meta ) );
+        } finally {
+            --$this->syncing;
+        }
+        // Uploaded and synced: nothing is left for the queue to do.
+        if ( true === $result ) {
+            $this->just_uploaded[ $attachment_id ] = $this->get_files_in_metadata( $metadata );
+            $this->remove_from_queue( $attachment_id );
+        }
 
         // The browser is done and kept the main file. A failed size doesn't change that.
         if ( 'skipped' !== $result && wp_basename( $main_file ) === get_post_meta( $attachment_id, self::EARLY_UPLOAD_META, true ) ) {
@@ -825,6 +895,473 @@ class BNOG_Media_Handler {
         }
 
         return $metadata;
+    }
+
+    /**
+     * Before the image editor writes a file (wp_save_image_editor_file filter).
+     *
+     * @param mixed           $override  Value to return instead of saving, passed through.
+     * @param string          $filename  File to write.
+     * @param WP_Image_Editor $image     Image editor.
+     * @param string          $mime_type MIME type.
+     * @param int             $post_id   Attachment ID.
+     * @return mixed $override.
+     */
+    public function before_image_edit_saved( $override, $filename, $image, $mime_type, $post_id ) {
+        // Making the other sizes can take long. Uploading them ends the wait.
+        $this->files_changed( (int) $post_id, self::NEW_IMAGE_WAIT );
+
+        return $override;
+    }
+
+    /**
+     * Before WordPress writes the scaled image and sizes of an image, e.g. when its
+     * thumbnails are regenerated or its file was replaced (big_image_size_threshold filter).
+     *
+     * @param int|false $threshold     Threshold, passed through.
+     * @param array     $imagesize     Image dimensions.
+     * @param string    $file          Image file.
+     * @param int       $attachment_id Attachment ID.
+     * @return int|false $threshold.
+     */
+    public function before_sizes_made( $threshold, $imagesize, $file, $attachment_id ) {
+        // Scaling a huge image alone can take over a minute. Uploading the files ends the wait.
+        if ( $attachment_id ) {
+            $this->files_changed( (int) $attachment_id, self::NEW_IMAGE_WAIT );
+        }
+
+        return $threshold;
+    }
+
+    /**
+     * When an attachment gets another main file (update_attached_file filter).
+     *
+     * @param string $file          New path of the main file.
+     * @param int    $attachment_id Attachment ID.
+     * @return string $file.
+     */
+    public function on_attached_file_update( $file, $attachment_id ) {
+        if ( _wp_relative_upload_path( $file ) !== get_post_meta( $attachment_id, '_wp_attached_file', true ) ) {
+            $this->files_changed( (int) $attachment_id );
+        }
+
+        return $file;
+    }
+
+    /**
+     * When an attachment's metadata names files it didn't before, or other file sizes
+     * (wp_update_attachment_metadata filter).
+     *
+     * Saving the metadata after a sync uploaded the files changes nothing.
+     *
+     * @param array|false $data          New metadata.
+     * @param int         $attachment_id Attachment ID.
+     * @return array|false $data.
+     */
+    public function on_metadata_update( $data, $attachment_id ) {
+        $old_files = $this->get_files_in_metadata( wp_get_attachment_metadata( $attachment_id, true ) );
+        if ( isset( $this->just_uploaded[ $attachment_id ] ) ) {
+            $old_files = $this->just_uploaded[ $attachment_id ] + $old_files;
+            unset( $this->just_uploaded[ $attachment_id ] );
+        }
+
+        foreach ( $this->get_files_in_metadata( $data ) as $name => $filesize ) {
+            if ( ! array_key_exists( $name, $old_files ) || ( null !== $filesize && null !== $old_files[ $name ] && $filesize !== $old_files[ $name ] ) ) {
+                $this->files_changed( (int) $attachment_id );
+                break;
+            }
+        }
+
+        return $data;
+    }
+
+    /**
+     * Get the files that metadata names, except the full-size original, which isn't uploaded.
+     *
+     * @param array|false $metadata Attachment metadata.
+     * @return array File names as keys, their sizes in bytes (or null if unknown) as values.
+     */
+    private function get_files_in_metadata( $metadata ) {
+        $metadata = $this->add_companions_to_sizes( $metadata );
+        $files    = array();
+
+        if ( ! empty( $metadata['file'] ) && is_string( $metadata['file'] ) ) {
+            $files[ wp_basename( $metadata['file'] ) ] = isset( $metadata['filesize'] ) ? (int) $metadata['filesize'] : null;
+        }
+
+        foreach ( $metadata['sizes'] as $size_data ) {
+            if ( ! empty( $size_data['file'] ) && is_string( $size_data['file'] ) ) {
+                $files[ $size_data['file'] ] = isset( $size_data['filesize'] ) ? (int) $size_data['filesize'] : null;
+            }
+        }
+
+        return $files;
+    }
+
+    /**
+     * Note that an attachment's files changed, or are about to.
+     *
+     * If it is on the CDN, it no longer counts as synced, and is synced again once
+     * WordPress is done with it.
+     *
+     * @param int $attachment_id Attachment ID.
+     * @param int $wait          Seconds the sync leaves it alone, for WordPress to finish.
+     */
+    private function files_changed( $attachment_id, $wait = MINUTE_IN_SECONDS ) {
+        if ( $this->syncing || ! $attachment_id || ! bunny_net_offload_gelform()->is_configured() ) {
+            return;
+        }
+
+        // Also for attachments that aren't synced yet: one may be in the middle of its sync.
+        update_post_meta( $attachment_id, self::FILES_VERSION_META, wp_generate_uuid4() );
+
+        if ( ! get_post_meta( $attachment_id, '_bnog_synced', true ) && ! get_post_meta( $attachment_id, '_bnog_cdn_url', true ) ) {
+            return;
+        }
+
+        delete_post_meta( $attachment_id, '_bnog_synced' );
+
+        // More files may follow, such as the other sizes. Never shorten a longer wait.
+        if ( (int) get_post_meta( $attachment_id, self::WAIT_META, true ) < time() + $wait ) {
+            $this->set_wait( $attachment_id, $wait );
+        }
+
+        $this->queue_for_sync( $attachment_id );
+    }
+
+    /**
+     * Have the queue sync an attachment, as part of the running sync or a new one.
+     *
+     * Without that, nothing uploads files written by the image editor or by other plugins.
+     * The queue job takes care of the wait, retries and overlapping runs.
+     *
+     * @param int $attachment_id Attachment ID.
+     */
+    private function queue_for_sync( $attachment_id ) {
+        $status = $this->get_fresh_option( self::STATUS_OPTION );
+
+        if ( ! empty( $status['running'] ) ) {
+            if ( ! in_array( $attachment_id, $this->get_fresh_option( self::QUEUE_OPTION ), true ) ) {
+                $this->add_to_queue( $attachment_id );
+                $status['total'] = ( isset( $status['total'] ) ? (int) $status['total'] : 0 ) + 1;
+                update_option( self::STATUS_OPTION, $status, false );
+            }
+            return;
+        }
+
+        // Earlier versions left every new upload in the queue, synced long since. A new sync
+        // must not upload those again, or keep IDs of deleted attachments.
+        $queue = array_values( array_unique( array_merge( $this->get_unsynced_in_queue(), array( $attachment_id ) ) ) );
+        update_option( self::QUEUE_OPTION, $queue, false );
+
+        // Too many errors: Bunny is probably down. The attachment waits for the next Start Sync.
+        if ( ! empty( $status['paused_reason'] ) ) {
+            return;
+        }
+
+        // Check Files must not run alongside a sync, see BNOG_Repair. It may also be what changed
+        // the files. The next sync finds the attachment, as it isn't synced anymore.
+        if ( ! empty( bunny_net_offload_gelform()->repair ) && bunny_net_offload_gelform()->repair->is_running() ) {
+            return;
+        }
+
+        $new_status = array(
+            'total'     => count( $queue ),
+            'processed' => 0,
+            'errors'    => 0,
+            'running'   => true,
+            'started'   => time(),
+            'sync_id'   => wp_generate_uuid4(),
+        );
+
+        // The Status tab still lists what the last sync gave up on, until the next Start Sync.
+        if ( ! empty( $status['gave_up'] ) ) {
+            $new_status['gave_up'] = $status['gave_up'];
+        }
+
+        update_option( self::STATUS_OPTION, $new_status, false );
+    }
+
+    /**
+     * Get the queued attachments that still exist and aren't synced.
+     *
+     * @return int[] Attachment IDs, in queue order.
+     */
+    private function get_unsynced_in_queue() {
+        return array_values(
+            array_filter(
+                array_map( 'intval', $this->get_fresh_option( self::QUEUE_OPTION ) ),
+                function ( $id ) {
+                    return 'attachment' === get_post_type( $id ) && ! get_post_meta( $id, '_bnog_synced', true );
+                }
+            )
+        );
+    }
+
+    /**
+     * Get the current version of an attachment's files, also if another request changed it.
+     *
+     * @param int $attachment_id Attachment ID.
+     * @return string
+     */
+    private function get_files_version( $attachment_id ) {
+        wp_cache_delete( $attachment_id, 'post_meta' );
+
+        return (string) get_post_meta( $attachment_id, self::FILES_VERSION_META, true );
+    }
+
+    /**
+     * Get an error if an attachment's files changed since a sync started.
+     *
+     * @param int    $attachment_id Attachment ID.
+     * @param string $version       Version of the files when the sync started.
+     * @return WP_Error|null
+     */
+    private function check_files_unchanged( $attachment_id, $version ) {
+        if ( $this->get_files_version( $attachment_id ) === $version ) {
+            return null;
+        }
+
+        return new WP_Error( self::FILES_CHANGED, 'The files changed while they were uploaded.' );
+    }
+
+    /**
+     * Leave out the files that must stay on this server, see KEPT_FILE_META.
+     *
+     * @param int      $attachment_id Attachment ID.
+     * @param string[] $files         Paths of local files.
+     * @return string[] Paths of the files that may be deleted.
+     */
+    private function without_kept_files( $attachment_id, $files ) {
+        // Attachments sharing the files, such as translations, delete them too.
+        $kept = array();
+        foreach ( array_merge( array( $attachment_id ), $this->get_attachments_sharing_file( $attachment_id ) ) as $id ) {
+            $kept = array_merge( $kept, array_column( get_post_meta( $id, self::KEPT_FILE_META ), 'file' ) );
+        }
+
+        return array_filter(
+            array_unique( $files ),
+            function ( $file ) use ( $kept ) {
+                return ! in_array( _wp_relative_upload_path( $file ), $kept, true );
+            }
+        );
+    }
+
+    /**
+     * Make sure kept files are looked at once a day, while there are any.
+     */
+    public function schedule_kept_files_expiry() {
+        if ( ! wp_next_scheduled( 'bnog_expire_kept_files' ) ) {
+            wp_schedule_event( time() + DAY_IN_SECONDS, 'daily', 'bnog_expire_kept_files' );
+        }
+    }
+
+    /**
+     * Count the files kept on this server for cached pages.
+     *
+     * @return int
+     */
+    public function get_kept_file_count() {
+        global $wpdb;
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_key = %s", self::KEPT_FILE_META ) );
+    }
+
+    /**
+     * Stop keeping files whose time is up, or that are no longer sizes of their attachment (cron job).
+     *
+     * Whatever doesn't fit in the time available is done a few minutes later, from where it
+     * stopped (bnog_kept_files_cursor: the last attachment ID looked at).
+     */
+    public function expire_kept_files() {
+        global $wpdb;
+
+        // Check Files may be recording failed files. Tomorrow will do.
+        if ( $this->is_repair_running() ) {
+            return;
+        }
+
+        // Often in the same cron request as process_queue() or delete_replaced_files(), so their
+        // time counts too.
+        $start  = isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : microtime( true );
+        $budget = $this->get_time_budget();
+        $cursor = (int) get_option( 'bnog_kept_files_cursor', 0 );
+
+        do {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            $ids = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND post_id > %d ORDER BY post_id LIMIT 100", self::KEPT_FILE_META, $cursor ) );
+
+            foreach ( array_map( 'intval', $ids ) as $attachment_id ) {
+                // Go on in a few minutes, so a busy cron request (a sync) can't put this off for days.
+                if ( microtime( true ) - $start >= $budget ) {
+                    update_option( 'bnog_kept_files_cursor', $cursor, false );
+                    wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, 'bnog_expire_kept_files' );
+                    return;
+                }
+
+                $this->expire_attachment_kept_files( $attachment_id );
+                $cursor = $attachment_id;
+            }
+        } while ( 100 === count( $ids ) );
+
+        // All done: start from the beginning next time.
+        delete_option( 'bnog_kept_files_cursor' );
+
+        if ( ! $this->get_kept_file_count() ) {
+            wp_clear_scheduled_hook( 'bnog_expire_kept_files' );
+        }
+    }
+
+    /**
+     * Stop keeping an attachment's files whose time is up, or that are no longer its sizes.
+     *
+     * With keep_local_files off they are deleted, once it is certain that nothing needs them.
+     * Otherwise they stay, and a later run tries again.
+     *
+     * @param int $attachment_id Attachment ID.
+     */
+    private function expire_attachment_kept_files( $attachment_id ) {
+        $listed     = array_keys( $this->get_files_in_metadata( wp_get_attachment_metadata( $attachment_id, true ) ) );
+        $upload_dir = wp_get_upload_dir();
+
+        foreach ( get_post_meta( $attachment_id, self::KEPT_FILE_META ) as $row ) {
+            $name = wp_basename( $row['file'] );
+
+            // Still a size, and pages cached in time may still link to it.
+            if ( in_array( $name, $listed, true ) && time() < $row['until'] ) {
+                continue;
+            }
+
+            $file   = $upload_dir['basedir'] . '/' . $row['file'];
+            $delete = file_exists( $file ) && ! bunny_net_offload_gelform()->get_config( 'keep_local_files' );
+
+            if ( $delete ) {
+                // The checks take a while (a request to the CDN). Anything that changed in the
+                // meantime, such as a new failed upload of this size, must keep the file.
+                $owners   = array_merge( array( $attachment_id ), $this->get_attachments_sharing_file( $attachment_id ) );
+                $versions = array_map( array( $this, 'get_files_version' ), $owners );
+                $safe     = $this->may_delete_kept_file( $attachment_id, $file );
+
+                // Not now: the attachment may be syncing, or Bunny may be unreachable.
+                if ( null === $safe || ( $safe && ! $this->is_kept_file_unchanged( $owners, $versions, $row['file'] ) ) ) {
+                    continue;
+                }
+                if ( $safe ) {
+                    wp_delete_file( $file );
+                }
+            }
+
+            delete_post_meta( $attachment_id, self::KEPT_FILE_META, wp_slash( $row ) );
+        }
+    }
+
+    /**
+     * Whether visitors may get a file from this server: it is kept for cached pages, or it
+     * failed to upload and is served locally now, for an attachment or one sharing its files.
+     *
+     * Such a file stays when it is replaced by one with a new name, such as a converted PNG.
+     * After a failed upload, set_failed_files() then keeps it once the new file is uploaded.
+     *
+     * @param int    $attachment_id Attachment ID.
+     * @param string $file          Local path.
+     * @return bool
+     */
+    private function is_served_locally( $attachment_id, $file ) {
+        $relative = _wp_relative_upload_path( $file );
+
+        foreach ( array_merge( array( $attachment_id ), $this->get_attachments_sharing_file( $attachment_id ) ) as $id ) {
+            if ( in_array( $relative, get_post_meta( $id, self::FAILED_FILE_META ), true ) ) {
+                return true;
+            }
+            foreach ( get_post_meta( $id, self::KEPT_FILE_META ) as $row ) {
+                if ( $row['file'] === $relative && time() < $row['until'] ) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether the attachments with a kept file are still synced, without changes since
+     * their versions were read, and without a failed upload of the file.
+     *
+     * @param int[]    $owners   Attachment IDs.
+     * @param string[] $versions Their files versions, in the same order.
+     * @param string   $file     Path of the file in the uploads folder.
+     * @return bool
+     */
+    private function is_kept_file_unchanged( $owners, $versions, $file ) {
+        foreach ( $owners as $key => $id ) {
+            if ( ! $this->is_still_synced( $id )
+                || $this->get_files_version( $id ) !== $versions[ $key ]
+                || in_array( $file, get_post_meta( $id, self::FAILED_FILE_META ), true )
+            ) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether a kept file can be deleted now that it is no longer kept.
+     *
+     * @param int    $attachment_id Attachment the file is kept for.
+     * @param string $file          Local path.
+     * @return bool|null True if it may be deleted, false if it must stay, null to ask again later.
+     */
+    private function may_delete_kept_file( $attachment_id, $file ) {
+        $name = wp_basename( $file );
+
+        // Waiting for a sync, which deletes it after the upload anyway, or uploads it again.
+        if ( ! $this->is_still_synced( $attachment_id ) || in_array( _wp_relative_upload_path( $file ), get_post_meta( $attachment_id, self::FAILED_FILE_META ), true ) ) {
+            return null;
+        }
+
+        // "Restore image" after editing needs it.
+        if ( in_array( $name, $this->get_filenames_in_metadata( get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true ) ), true ) ) {
+            return false;
+        }
+
+        // A file saved under a new name: its record decides, see delete_replaced_files().
+        foreach ( array_merge( array( $attachment_id ), $this->get_attachments_sharing_file( $attachment_id ) ) as $id ) {
+            if ( wp_list_filter( get_post_meta( $id, self::CONVERTED_PNG_META ), array( 'old' => $name ) ) ) {
+                return false;
+            }
+        }
+
+        // Other attachments may need it. Attachments sharing the files (translations) are
+        // fine once they are synced too, unless they keep it themselves.
+        $users = $this->get_attachments_using_files( $attachment_id, array( $name ) );
+        if ( null === $users ) {
+            return null;
+        }
+        $sharing = $this->get_attachments_sharing_file( $attachment_id );
+        foreach ( array_keys( $users ) as $user_id ) {
+            if ( ! in_array( (int) $user_id, $sharing, true ) ) {
+                return false;
+            }
+            if ( ! $this->is_still_synced( $user_id ) ) {
+                return null;
+            }
+            foreach ( get_post_meta( $user_id, self::KEPT_FILE_META ) as $row ) {
+                if ( $row['file'] === _wp_relative_upload_path( $file ) && time() < $row['until'] ) {
+                    return null;
+                }
+            }
+        }
+
+        // Without a copy on the CDN this is the only one. exists() can't tell that from an
+        // outage, so ask again later.
+        $storage = bunny_net_offload_gelform()->storage;
+        if ( ! $storage->exists( $storage->path_to_remote_path( $file ) ) ) {
+            return null;
+        }
+
+        return true;
     }
 
     /**
@@ -882,6 +1419,7 @@ class BNOG_Media_Handler {
         $uploaded_files   = array();
         $failed_files     = array();
         $upload_error     = null;
+        $files_version    = $this->get_files_version( $attachment_id );
 
         if ( ! $has_main_file && ! $cdn_url ) {
             return 'skipped';
@@ -952,6 +1490,8 @@ class BNOG_Media_Handler {
             $this->purge_attachment_cache( $main_file, $metadata );
         }
 
+        $upload_error = $upload_error ? $upload_error : $this->check_files_unchanged( $attachment_id, $files_version );
+
         // Not all files are on the CDN: keep the local ones and leave the attachment
         // unsynced, so the next sync uploads it again.
         if ( $upload_error ) {
@@ -962,11 +1502,18 @@ class BNOG_Media_Handler {
             return $upload_error;
         }
 
-        $this->mark_synced( $attachment_id );
+        // A change right before marking it synced is caught here, before anything is deleted.
+        if ( ! $this->mark_synced( $attachment_id, $files_version ) ) {
+            $error = new WP_Error( self::FILES_CHANGED, 'The files changed while they were uploaded.' );
+            if ( $uploaded_files ) {
+                $error->add( self::PARTLY_UPLOADED, 'Other files were uploaded.' );
+            }
+            return $error;
+        }
 
         // Optionally delete local files.
         if ( ! $keep_local_files ) {
-            foreach ( array_unique( $uploaded_files ) as $uploaded_file ) {
+            foreach ( $this->without_kept_files( $attachment_id, $uploaded_files ) as $uploaded_file ) {
                 wp_delete_file( $uploaded_file );
             }
 
@@ -1235,27 +1782,62 @@ class BNOG_Media_Handler {
     }
 
     /**
-     * Record that an attachment is on the CDN.
+     * Record that an attachment is on the CDN, unless its files changed during the sync.
      *
-     * @param int $attachment_id Attachment ID.
+     * @param int    $attachment_id Attachment ID.
+     * @param string $files_version Version of the files when the sync started.
+     * @return bool Whether it counts as synced.
      */
-    private function mark_synced( $attachment_id ) {
+    private function mark_synced( $attachment_id, $files_version ) {
         update_post_meta( $attachment_id, '_bnog_synced', true );
+
+        // Checked after setting it: a change in between would otherwise be overwritten.
+        if ( $this->get_files_version( $attachment_id ) !== $files_version ) {
+            delete_post_meta( $attachment_id, '_bnog_synced' );
+            return false;
+        }
+
         delete_post_meta( $attachment_id, '_bnog_sync_skipped' );
         delete_post_meta( $attachment_id, self::WAIT_META );
+
+        return true;
     }
 
     /**
      * Record which sizes of an attachment failed to upload, replacing the previous record.
      *
+     * Sizes that failed before and were uploaded now keep their local copy for a while, see
+     * KEPT_FILE_META.
+     *
      * @param int      $attachment_id Attachment ID.
      * @param string[] $files         Paths of the local files.
      */
     private function set_failed_files( $attachment_id, $files ) {
+        $previous = get_post_meta( $attachment_id, self::FAILED_FILE_META );
+        $files    = array_unique( array_map( '_wp_relative_upload_path', $files ) );
+
         delete_post_meta( $attachment_id, self::FAILED_FILE_META );
 
-        foreach ( array_unique( $files ) as $file ) {
-            add_post_meta( $attachment_id, self::FAILED_FILE_META, wp_slash( _wp_relative_upload_path( $file ) ) );
+        foreach ( $files as $file ) {
+            add_post_meta( $attachment_id, self::FAILED_FILE_META, wp_slash( $file ) );
+        }
+
+        // Every existing file is uploaded, so the others that failed before are on the CDN
+        // now. Pages cached while visitors got the local copy still link to that.
+        $upload_dir = wp_get_upload_dir();
+        $kept       = array_column( get_post_meta( $attachment_id, self::KEPT_FILE_META ), 'file' );
+        foreach ( array_diff( $previous, $files, $kept ) as $file ) {
+            if ( file_exists( $upload_dir['basedir'] . '/' . $file ) ) {
+                $row = array(
+                    'file'  => $file,
+                    'until' => time() + (int) apply_filters( 'bnog_kept_file_lifetime', self::KEPT_FILE_LIFETIME ),
+                );
+                add_post_meta( $attachment_id, self::KEPT_FILE_META, wp_slash( $row ) );
+            }
+        }
+
+        if ( get_post_meta( $attachment_id, self::KEPT_FILE_META ) ) {
+            $this->schedule_kept_files_expiry();
         }
 
         bunny_net_offload_gelform()->url_rewriter->clear_failed_files_cache();
@@ -1767,6 +2349,14 @@ class BNOG_Media_Handler {
                     continue;
                 }
 
+                // Synced since it was queued, or left over by an earlier version, which kept
+                // every new upload queued. A change would have removed the flag. Only Resize
+                // and Compress Files syncs synced attachments again, on purpose.
+                if ( empty( $status['resize_before_sync'] ) && $this->is_still_synced( $attachment_id ) ) {
+                    $this->remove_from_queue( $attachment_id );
+                    continue;
+                }
+
                 $status = $this->get_fresh_option( self::STATUS_OPTION );
                 if ( empty( $status['running'] ) ) {
                     return;
@@ -1811,7 +2401,19 @@ class BNOG_Media_Handler {
                         $status['errors'] = 0;
                     }
 
-                    if ( $current !== $in_flight || ! $this->record_failure( $status, $attachment_id ) ) {
+                    if ( $current !== $in_flight ) {
+                        return;
+                    }
+
+                    // Not a failure: it stays queued for the new files, once their wait is over.
+                    if ( in_array( self::FILES_CHANGED, $result->get_error_codes(), true ) ) {
+                        unset( $status['in_flight'] );
+                        update_option( self::STATUS_OPTION, $status, false );
+                        $this->move_in_queue( $attachment_id );
+                        continue;
+                    }
+
+                    if ( ! $this->record_failure( $status, $attachment_id ) ) {
                         return;
                     }
                     continue;
@@ -2124,7 +2726,7 @@ class BNOG_Media_Handler {
         // at its CDN URL proves nothing: it may be another attachment with that name.
 
         // Delete thumbnail files.
-        foreach ( $thumb_files as $thumb_file ) {
+        foreach ( $this->without_kept_files( $attachment_id, $thumb_files ) as $thumb_file ) {
             if ( file_exists( $thumb_file ) ) {
                 wp_delete_file( $thumb_file );
             }
@@ -2149,7 +2751,26 @@ class BNOG_Media_Handler {
      * @return bool|string|WP_Error True on success, 'skipped' if there is no local file, WP_Error on failure.
      */
     public function sync_attachment( $attachment_id, $resize_before_sync = false, $repeated = false ) {
-        $main_file = get_attached_file( $attachment_id );
+        // The files it changes itself, by resizing or converting them, it also uploads.
+        ++$this->syncing;
+        try {
+            return $this->sync_attachment_files( $attachment_id, $resize_before_sync, $repeated );
+        } finally {
+            --$this->syncing;
+        }
+    }
+
+    /**
+     * Sync a single attachment to CDN, see sync_attachment().
+     *
+     * @param int  $attachment_id      Attachment ID.
+     * @param bool $resize_before_sync Whether to resize/compress before syncing.
+     * @param bool $repeated           Whether this is the second pass after an interrupted conversion.
+     * @return bool|string|WP_Error True on success, 'skipped' if there is no local file, WP_Error on failure.
+     */
+    private function sync_attachment_files( $attachment_id, $resize_before_sync, $repeated ) {
+        $main_file     = get_attached_file( $attachment_id );
+        $files_version = $this->get_files_version( $attachment_id );
 
         $main_file_state = $main_file ? $this->use_stored_name( $attachment_id, $main_file, '_bnog_cdn_url' ) : false;
 
@@ -2443,6 +3064,8 @@ class BNOG_Media_Handler {
             $this->purge_attachment_cache( $main_file, $metadata );
         }
 
+        $upload_error = $upload_error ? $upload_error : $this->check_files_unchanged( $attachment_id, $files_version );
+
         // Delete nothing unless the main file and every thumbnail were uploaded.
         // Keeping the whole set makes a retry possible: without the main file, the
         // next sync would stop at "file_not_found" and strand whatever failed here.
@@ -2454,7 +3077,12 @@ class BNOG_Media_Handler {
             return $upload_error;
         }
 
-        $this->mark_synced( $attachment_id );
+        // A change right before marking it synced is caught here, before anything is deleted.
+        if ( ! $this->mark_synced( $attachment_id, $files_version ) ) {
+            $error = new WP_Error( self::FILES_CHANGED, 'The files changed while they were uploaded.' );
+            $error->add( self::PARTLY_UPLOADED, 'The main file was uploaded.' );
+            return $error;
+        }
 
         // Delete local files if keep_local_files is disabled.
         if ( ! $keep_local_files ) {
@@ -2467,7 +3095,7 @@ class BNOG_Media_Handler {
             // uploaded here, so it stays on disk. That also keeps its filename reserved.
 
             // Delete thumbnail files.
-            foreach ( $thumb_files as $thumb_file ) {
+            foreach ( $this->without_kept_files( $attachment_id, $thumb_files ) as $thumb_file ) {
                 if ( file_exists( $thumb_file ) ) {
                     wp_delete_file( $thumb_file );
                 }
@@ -2571,7 +3199,10 @@ class BNOG_Media_Handler {
                 return $error;
             }
 
-            wp_delete_file( $old_file );
+            // Pages cached while visitors got the local copy still link to it. Deleted with the CDN copy.
+            if ( ! $this->is_served_locally( $attachment_id, $old_file ) ) {
+                wp_delete_file( $old_file );
+            }
         }
 
         return null;
@@ -2627,7 +3258,7 @@ class BNOG_Media_Handler {
                 // CDN copy is overwritten with the new file.
                 if ( in_array( $record['old'], array_merge( array( wp_basename( $main_file ) ), $this->get_filenames_in_metadata( $metadata ) ), true ) ) {
                     delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
-                } elseif ( ! $record['kept'] && $this->is_recorded_png( $old_file, $record ) && ! $this->get_filenames_used_elsewhere( $attachment_id, array( $record['old'] ) ) ) {
+                } elseif ( ! $record['kept'] && $this->is_recorded_png( $old_file, $record ) && ! $this->is_served_locally( $attachment_id, $old_file ) && ! $this->get_filenames_used_elsewhere( $attachment_id, array( $record['old'] ) ) ) {
                     wp_delete_file( $old_file ); // PHP was killed before it was deleted.
                 }
                 continue;
@@ -2878,6 +3509,12 @@ class BNOG_Media_Handler {
         }
         if ( $users ) {
             delete_post_meta( $attachment_id, self::CONVERTED_PNG_META, wp_slash( $record ) );
+            return false;
+        }
+
+        // Cached pages may link to the local copy, see is_served_locally(). Both copies wait.
+        if ( $this->is_served_locally( $attachment_id, $old_file ) ) {
+            $this->postpone_replaced_file( $attachment_id, $record );
             return false;
         }
 
@@ -3669,6 +4306,11 @@ class BNOG_Media_Handler {
 
         // Convert to integers.
         $attachments = array_map( 'intval', $attachments );
+
+        // Keep those queued and still unsynced, e.g. because their files changed. The query
+        // misses some, such as files of a type that is no longer synced.
+        $queued = $this->get_unsynced_in_queue();
+        $attachments = array_values( array_unique( array_merge( $queued, $attachments ) ) );
 
         if ( empty( $attachments ) ) {
             $already_synced_message = $sync_all
