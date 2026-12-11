@@ -39,6 +39,7 @@ class BNOG_Test_CDN_Links extends BNOG_Unit_Test_Case {
 		wp_mkdir_p( $this->dir );
 
 		$this->rewriter = bunny_net_offload_gelform()->url_rewriter;
+		$this->rewriter->setup_filters(); // The plugin wasn't configured at init.
 	}
 
 	public function tear_down() {
@@ -258,12 +259,13 @@ class BNOG_Test_CDN_Links extends BNOG_Unit_Test_Case {
 
 		$this->assertSame( $content, $this->rewriter->filter_content( $content ) );
 
-		update_post_meta( $id, '_bnog_cdn_url_medium', self::CDN . 'photo.jpg' );
+		update_post_meta( $id, '_bnog_synced', true );
+		update_post_meta( $id, '_bnog_cdn_url', self::CDN . 'photo.jpg' );
 		$this->assertSame( $on_cdn, $this->rewriter->filter_content( $content ) );
 
 		// handle_delete() removes size records with a query that fires no meta hooks.
 		global $wpdb;
-		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key LIKE '\\_bnog\\_cdn\\_url\\_%%'", $id ) );
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key LIKE '\\_bnog\\_cdn\\_url%%'", $id ) );
 		clean_post_cache( $id );
 		$this->set_private_cdn_files( array() );
 		$this->assertSame( $content, $this->rewriter->filter_content( $content ) );
@@ -293,6 +295,214 @@ class BNOG_Test_CDN_Links extends BNOG_Unit_Test_Case {
 		update_post_meta( self::factory()->post->create(), '_bnog_cdn_url', self::CDN . 'cache/photo.jpg' );
 
 		$this->assertSame( $url, $this->rewriter->local_url_to_cdn( $url ) );
+	}
+
+	/**
+	 * Create a synced image attachment with sizes, as WordPress and a sync would.
+	 *
+	 * @param string   $stem     File name without extension.
+	 * @param string[] $uploaded Sizes that were uploaded.
+	 * @return int Attachment ID.
+	 */
+	private function make_image( $stem, $uploaded = array( 'medium', 'large' ) ) {
+		$sizes = array(
+			'medium' => array( 'file' => $stem . '-300x200.jpg', 'width' => 300, 'height' => 200, 'mime-type' => 'image/jpeg' ),
+			'large'  => array( 'file' => $stem . '-1024x683.jpg', 'width' => 1024, 'height' => 683, 'mime-type' => 'image/jpeg' ),
+		);
+		$this->make_files( $stem . '.jpg', $sizes['medium']['file'], $sizes['large']['file'] );
+
+		$id = $this->make_synced_attachment( $stem . '.jpg' );
+		wp_update_attachment_metadata(
+			$id,
+			array(
+				'width'  => 1536,
+				'height' => 1024,
+				'file'   => 'bnoglinks/' . $stem . '.jpg',
+				'sizes'  => $sizes,
+			)
+		);
+		foreach ( $uploaded as $size ) {
+			update_post_meta( $id, '_bnog_cdn_url_' . $size, self::CDN . $sizes[ $size ]['file'] );
+		}
+
+		return $id;
+	}
+
+	/**
+	 * Forget every lookup, in memory and in the object cache.
+	 */
+	private function forget_lookups() {
+		$this->rewriter->clear_cdn_files_cache();
+	}
+
+	/**
+	 * A fully synced image needs no query of the plugin's.
+	 */
+	public function test_image_of_synced_attachment_needs_no_query() {
+		global $wpdb;
+
+		$id = $this->make_image( 'synced' );
+		wp_get_attachment_image( $id, 'medium' ); // Loads caches of core and of the plugin's settings.
+		$this->forget_lookups();
+
+		$queries = $wpdb->num_queries;
+		$html    = wp_get_attachment_image( $id, 'medium' );
+
+		$this->assertSame( 0, $wpdb->num_queries - $queries );
+		$this->assertStringContainsString( 'src="' . self::CDN . 'synced-300x200.jpg"', $html );
+		$this->assertStringContainsString( self::CDN . 'synced-1024x683.jpg 1024w', $html );
+		$this->assertStringNotContainsString( $this->url, $html );
+	}
+
+	/**
+	 * A size without a record isn't sent to the CDN by the src filter, and neither by srcset.
+	 */
+	public function test_image_of_size_never_uploaded_stays_local() {
+		$id   = $this->make_image( 'nosize', array() );
+		$html = wp_get_attachment_image( $id, 'medium' );
+
+		$this->assertStringContainsString( 'src="' . $this->url . 'nosize-300x200.jpg"', $html );
+		$this->assertStringNotContainsString( self::CDN . 'nosize-', $html );
+		$this->assertStringContainsString( self::CDN . 'nosize.jpg 1536w', $html );
+	}
+
+	/**
+	 * The full size is the main file, which has its own record.
+	 */
+	public function test_full_size_uses_main_record() {
+		$id = $this->make_image( 'full', array() );
+
+		$this->assertSame( self::CDN . 'full.jpg', wp_get_attachment_image_src( $id, 'full' )[0] );
+	}
+
+	/**
+	 * A content block with several images and a link is filtered with one query when core
+	 * loaded the images' meta (the_content), and two when not (one for that meta).
+	 *
+	 * @dataProvider data_meta_primed
+	 *
+	 * @param bool $primed      Whether core loaded the attachments' meta.
+	 * @param int  $max_queries Most queries expected.
+	 */
+	public function test_content_with_several_images_needs_one_query( $primed, $max_queries ) {
+		global $wpdb;
+
+		$content = '';
+		$ids     = array();
+		foreach ( array( 'one', 'two', 'three' ) as $stem ) {
+			$id      = $this->make_image( $stem, array( 'medium' ) );
+			$ids[]   = $id;
+			$content .= '<img class="wp-image-' . $id . '" src="' . $this->url . $stem . '-300x200.jpg" srcset="' . $this->url . $stem . '-300x200.jpg 300w, ' . $this->url . $stem . '-1024x683.jpg 1024w">';
+		}
+		$this->make_files( 'loose.jpg' );
+		$content .= $this->link( 'loose.jpg' ) . $this->link( 'one.jpg' );
+
+		$this->rewriter->filter_content( $content ); // Loads the plugin's settings.
+		$this->forget_lookups();
+		if ( $primed ) {
+			update_meta_cache( 'post', $ids );
+		} else {
+			wp_cache_delete_multiple( $ids, 'post_meta' );
+		}
+
+		$queries  = $wpdb->num_queries;
+		$filtered = $this->rewriter->filter_content( $content );
+
+		$this->assertLessThanOrEqual( $max_queries, $wpdb->num_queries - $queries );
+		foreach ( array( 'one', 'two', 'three' ) as $stem ) {
+			$this->assertStringContainsString( 'src="' . self::CDN . $stem . '-300x200.jpg" srcset="' . self::CDN . $stem . '-300x200.jpg 300w, ' . $this->url . $stem . '-1024x683.jpg 1024w"', $filtered );
+		}
+		$this->assertStringContainsString( $this->link( 'loose.jpg' ) . '<a href="' . self::CDN . 'one.jpg">', $filtered );
+	}
+
+	public function data_meta_primed() {
+		return array(
+			'meta loaded by core' => array( true, 1 ),
+			'meta not loaded'     => array( false, 2 ),
+		);
+	}
+
+	/**
+	 * A link without attachment context finds the attachment of a size by its main file.
+	 */
+	public function test_size_link_without_context_finds_its_attachment() {
+		$this->make_image( 'ctx', array( 'medium' ) );
+		$id = $this->make_image( 'scaledimg', array( 'medium' ) );
+		update_post_meta( $id, '_wp_attached_file', 'bnoglinks/scaledimg-scaled.jpg' );
+		update_post_meta( $id, '_bnog_cdn_url', self::CDN . 'scaledimg-scaled.jpg' );
+
+		$this->assertSame(
+			'<a href="' . self::CDN . 'ctx-300x200.jpg">x</a>' . $this->link( 'ctx-1024x683.jpg' ) . '<a href="' . self::CDN . 'scaledimg-300x200.jpg">x</a>',
+			$this->rewriter->filter_content( $this->link( 'ctx-300x200.jpg' ) . $this->link( 'ctx-1024x683.jpg' ) . $this->link( 'scaledimg-300x200.jpg' ) )
+		);
+	}
+
+	/**
+	 * While an attachment is being synced again, a file that is only on the CDN still
+	 * goes there, also with a relative src (#46, keep_local_files off), and a new size
+	 * that is here stays local.
+	 */
+	public function test_unsynced_attachment_in_content() {
+		$this->make_files( 'resync-1024x683.jpg' );
+		$id = $this->make_synced_attachment( 'resync.jpg', array( 'medium' => 'resync-300x200.jpg' ) );
+		delete_post_meta( $id, '_bnog_synced' );
+
+		$content = '<img class="wp-image-' . $id . '" src="/wp-content/uploads/bnoglinks/resync-300x200.jpg"><img class="wp-image-' . $id . '" src="' . $this->url . 'resync-1024x683.jpg">';
+
+		$this->assertSame(
+			'<img class="wp-image-' . $id . '" src="' . self::CDN . 'resync-300x200.jpg"><img class="wp-image-' . $id . '" src="' . $this->url . 'resync-1024x683.jpg">',
+			$this->rewriter->filter_content( $content )
+		);
+	}
+
+	/**
+	 * Files outside uploads: those that are here stay local, others go to the CDN as before.
+	 */
+	public function test_site_url_outside_uploads() {
+		$this->assertFileExists( ABSPATH . 'wp-includes/images/w-logo-blue.png' );
+
+		$here = site_url( '/wp-includes/images/w-logo-blue.png' );
+		$this->assertSame( $here, $this->rewriter->local_url_to_cdn( $here ) );
+		$this->assertSame( 'https://test-zone.b-cdn.net/wp-includes/images/missing.png', $this->rewriter->local_url_to_cdn( site_url( '/wp-includes/images/missing.png' ) ) );
+	}
+
+	/**
+	 * A single URL is decoded once: a name with a literal %20 is found, and found once.
+	 */
+	public function test_single_url_is_decoded_once() {
+		global $wpdb;
+
+		$this->make_files( 'literal%20name.jpg' );
+		$this->make_synced_attachment( 'literal%20name.jpg' );
+		$url = $this->url . 'literal%2520name.jpg';
+
+		$this->assertSame( self::CDN . 'literal%2520name.jpg', $this->rewriter->local_url_to_cdn( $url ) );
+
+		$queries = $wpdb->num_queries;
+		$this->rewriter->local_url_to_cdn( $url );
+		$this->assertSame( 0, $wpdb->num_queries - $queries );
+	}
+
+	/**
+	 * Paths with a null byte or ../ are left alone, without looking at the disk.
+	 *
+	 * @dataProvider data_unsafe_paths
+	 *
+	 * @param string $name Name in the URL.
+	 */
+	public function test_unsafe_paths_are_left_alone( $name ) {
+		$url = $this->url . $name;
+
+		$this->assertSame( $url, $this->rewriter->local_url_to_cdn( $url ) );
+		$this->assertSame( $this->link( $name ), $this->rewriter->filter_content( $this->link( $name ) ) );
+	}
+
+	public function data_unsafe_paths() {
+		return array(
+			'null byte'      => array( 'photo%00.jpg' ),
+			'parent folder'  => array( '../../../wp-config.jpg' ),
+			'encoded parent' => array( '%2E%2E/%2E%2E/photo.jpg' ),
+		);
 	}
 
 	/**

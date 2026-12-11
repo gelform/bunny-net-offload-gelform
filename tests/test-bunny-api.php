@@ -79,12 +79,13 @@ class BNOG_Test_Bunny_API extends BNOG_Unit_Test_Case {
 	public function test_purge_url_returns_first_error_and_still_purges_custom_domain() {
 		$this->configure_plugin( array( 'custom_cdn_domain' => 'cdn.example.com' ) );
 		$this->http_response_code = function ( $url ) {
-			return false !== strpos( $url, 'b-cdn.net' ) ? 400 : 200;
+			return false !== strpos( $url, 'b-cdn.net' ) ? 400 : 404;
 		};
 
 		$result = $this->api->purge_url( 'https://test-zone.b-cdn.net/a.jpg' );
 
 		$this->assertWPError( $result );
+		$this->assertSame( 400, $result->get_error_data()['status'] );
 		$this->assertCount( 2, $this->http_requests );
 	}
 
