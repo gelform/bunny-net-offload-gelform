@@ -1206,6 +1206,17 @@ class BNOG_Media_Handler {
      * @return array Option value.
      */
     private function get_fresh_option( $option ) {
+        $this->forget_cached_option( $option );
+
+        return get_option( $option, array() );
+    }
+
+    /**
+     * Drop an option from the object cache, so the next get_option() reads the database.
+     *
+     * @param string $option Option name.
+     */
+    private function forget_cached_option( $option ) {
         $alloptions = wp_load_alloptions();
         if ( isset( $alloptions[ $option ] ) ) {
             wp_cache_delete( 'alloptions', 'options' );
@@ -1217,8 +1228,6 @@ class BNOG_Media_Handler {
         }
 
         wp_cache_delete( $option, 'options' );
-
-        return get_option( $option, array() );
     }
 
     /**
@@ -2356,13 +2365,13 @@ class BNOG_Media_Handler {
 
         $complete = $this->update_meta_references( 'term', $meta_ids, $old_relative, $new_relative, $replacements ) && $complete;
 
-        // Options, such as widgets and theme mods. Transients are caches that expire, and the
-        // plugin's own options hold names of files it works on.
+        // Options. Only plain strings are updated; arrays such as widgets and theme mods keep
+        // the PNG. The plugin's own options hold names of files it works on.
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
         $option_names = $wpdb->get_col(
             $wpdb->prepare(
-                "SELECT option_name FROM {$wpdb->options} WHERE (" . implode( ' OR ', array_fill( 0, count( $likes ), 'option_value LIKE %s' ) ) . ') AND option_name NOT LIKE %s AND option_name NOT LIKE %s AND option_name NOT LIKE %s',
-                array_merge( $likes, array( $wpdb->esc_like( '_transient_' ) . '%', $wpdb->esc_like( '_site_transient_' ) . '%', $wpdb->esc_like( 'bnog_' ) . '%' ) )
+                "SELECT option_name FROM {$wpdb->options} WHERE (" . implode( ' OR ', array_fill( 0, count( $likes ), 'option_value LIKE %s' ) ) . ') AND option_name NOT LIKE %s',
+                array_merge( $likes, array( $wpdb->esc_like( 'bnog_' ) . '%' ) )
             )
         );
 
@@ -2370,12 +2379,21 @@ class BNOG_Media_Handler {
             return null;
         }
 
-        foreach ( $option_names as $option_name ) {
-            $transform = function ( $value ) use ( $old_relative, $new_relative, $replacements ) {
-                return $this->get_updated_reference_value( $value, $old_relative, $new_relative, $replacements );
-            };
+        $transform = function ( $value ) use ( $old_relative, $new_relative, $replacements ) {
+            return $this->get_updated_reference_value( $value, $old_relative, $new_relative, $replacements );
+        };
 
-            if ( null === $this->update_column_references( $wpdb->options, 'option_value', 'option_name', $option_name, $transform ) ) {
+        foreach ( $option_names as $option_name ) {
+            // Transients are caches, such as rendered HTML, and may never expire. Deleting
+            // them makes them regenerate with the new name.
+            if ( preg_match( '/^_(site_)?transient_(?!timeout_)/', $option_name, $matches ) ) {
+                if ( ! $this->delete_cached_transient( $option_name, ! empty( $matches[1] ) ) ) {
+                    $complete = false;
+                }
+                continue;
+            }
+
+            if ( null === $this->update_column_references( $wpdb->options, 'option_value', 'option_name', $option_name, $transform, 'option' ) ) {
                 $complete = false;
             }
         }
@@ -2486,7 +2504,7 @@ class BNOG_Media_Handler {
             return $this->replace_references( $content, $replacements );
         };
 
-        return $this->update_column_references( $wpdb->posts, 'post_content', 'ID', (int) $post_id, $transform );
+        return $this->update_column_references( $wpdb->posts, 'post_content', 'ID', (int) $post_id, $transform, 'post' );
     }
 
     /**
@@ -2500,9 +2518,10 @@ class BNOG_Media_Handler {
      * @param string     $id_column Column that identifies the row.
      * @param int|string $id        Value of that column.
      * @param callable   $transform Returns the new value, or null if it can't be updated.
+     * @param string     $label     What the row is, for the log: 'post' or 'option'.
      * @return bool|null Whether the value was changed, or null if that failed.
      */
-    private function update_column_references( $table, $column, $id_column, $id, $transform ) {
+    private function update_column_references( $table, $column, $id_column, $id, $transform, $label ) {
         global $wpdb;
 
         $placeholder = is_int( $id ) ? '%d' : '%s';
@@ -2543,8 +2562,7 @@ class BNOG_Media_Handler {
                 if ( $wpdb->posts === $table ) {
                     clean_post_cache( $id );
                 } else {
-                    wp_cache_delete( $id, 'options' );
-                    wp_cache_delete( 'alloptions', 'options' );
+                    $this->forget_cached_option( $id );
                 }
                 return true;
             }
@@ -2555,9 +2573,42 @@ class BNOG_Media_Handler {
             }
         }
 
-        bunny_net_offload_gelform()->log( sprintf( 'Could not update image references in %s %s after converting a file.', $table, $id ), 'error' );
+        bunny_net_offload_gelform()->log( sprintf( 'Could not update image references in %s %s after converting a file.', $label, $id ), 'error' );
 
         return null;
+    }
+
+    /**
+     * Delete a transient found in the options table.
+     *
+     * @param string $option_name Option name, starting with _transient_ or _site_transient_.
+     * @param bool   $site        Whether it is a site transient.
+     * @return bool Whether it is gone.
+     */
+    private function delete_cached_transient( $option_name, $site ) {
+        global $wpdb;
+
+        $prefix = $site ? '_site_transient_' : '_transient_';
+        $key    = substr( $option_name, strlen( $prefix ) );
+
+        if ( $site ) {
+            delete_site_transient( $key );
+        } else {
+            delete_transient( $key );
+        }
+
+        // With a persistent object cache, or on multisite for site transients, the API doesn't
+        // use this row, but it can still be there from before.
+        $deleted = true;
+        foreach ( array( $option_name, $prefix . 'timeout_' . $key ) as $name ) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+            if ( false === $wpdb->delete( $wpdb->options, array( 'option_name' => $name ) ) ) {
+                $deleted = false;
+            }
+            $this->forget_cached_option( $name );
+        }
+
+        return $deleted;
     }
 
     /**

@@ -673,8 +673,8 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	 */
 	public function test_updated_option_is_not_served_from_the_cache() {
 		global $wpdb;
-		update_option( 'test_widget', 'old', true );
-		$this->assertSame( 'old', get_option( 'test_widget' ) );
+		update_option( 'test_html_option', 'old', true );
+		$this->assertSame( 'old', get_option( 'test_html_option' ) );
 
 		$result = $this->invoke_private(
 			bunny_net_offload_gelform()->media_handler,
@@ -682,14 +682,15 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 			$wpdb->options,
 			'option_value',
 			'option_name',
-			'test_widget',
+			'test_html_option',
 			function () {
 				return 'new';
-			}
+			},
+			'option'
 		);
 
 		$this->assertTrue( $result );
-		$this->assertSame( 'new', get_option( 'test_widget' ) );
+		$this->assertSame( 'new', get_option( 'test_html_option' ) );
 	}
 
 	/**
@@ -762,7 +763,8 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * References in options and term meta, such as widgets, theme mods and category images.
+	 * References in options and term meta. Arrays, such as widgets and theme mods, keep the PNG.
+	 * Transients are deleted, so they regenerate.
 	 *
 	 * @return array[]
 	 */
@@ -770,13 +772,13 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 		$url = self::URL . 'pnglast.png';
 		$new = self::URL . 'pnglast.jpg';
 		return array(
-			'option'                => array( 'option', "<img src=\"$url\">", "<img src=\"$new\">", 0 ),
+			'plain string option'   => array( 'option', "<img src=\"$url\">", "<img src=\"$new\">", 0 ),
 			'option with an array'  => array( 'option', array( 'url' => $url ), array( 'url' => $url ), 1 ),
 			'theme mod'             => array( 'theme_mod', $url, $url, 1 ),
 			'term meta'             => array( 'term_meta', $url, $new, 0 ),
 			'term meta with array'  => array( 'term_meta', array( $url ), array( $url ), 1 ),
 			'relative path in term' => array( 'term_meta', '2026/12/pnglast.png', '2026/12/pnglast.jpg', 0 ),
-			'transient'             => array( 'transient', $url, $url, 0 ),
+			'transient'             => array( 'transient', $url, false, 0 ),
 			'plugin option'         => array( 'plugin_option', $url, $url, 0 ),
 		);
 	}
@@ -796,7 +798,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 		$term = self::factory()->term->create();
 		$get  = array(
 			'option'        => function () {
-				return get_option( 'test_widget' );
+				return get_option( 'test_html_option' );
 			},
 			'theme_mod'     => function () {
 				return get_theme_mod( 'header_image' );
@@ -813,7 +815,7 @@ class BNOG_Test_Delete_PNG_Last extends BNOG_Unit_Test_Case {
 		);
 
 		if ( 'option' === $where ) {
-			update_option( 'test_widget', $value );
+			update_option( 'test_html_option', $value );
 		} elseif ( 'theme_mod' === $where ) {
 			set_theme_mod( 'header_image', $value );
 		} elseif ( 'term_meta' === $where ) {
