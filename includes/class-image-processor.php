@@ -843,7 +843,8 @@ class BNOG_Image_Processor {
             return true;
         }
 
-        unset( $metadata["\xE2MPF"] );
+        // Gain map metadata (MPF, ISO 21496-1) describes images that the editor drops.
+        unset( $metadata["\xE2MPF"], $metadata["\xE2urn:iso:std:iso:ts:21496:-1"] );
 
         if ( isset( $metadata["\xE2ICC_PROFILE"] ) && ! $this->profile_fits( $metadata["\xE2ICC_PROFILE"], $this->get_channels( $file_path ) ) ) {
             unset( $metadata["\xE2ICC_PROFILE"] );
@@ -881,7 +882,7 @@ class BNOG_Image_Processor {
         if ( isset( $metadata[ $extended ] ) ) {
             $data = implode( '', $metadata[ $extended ] );
 
-            if ( empty( $metadata[ $xmp ] ) || $this->is_xmp_of_other_images( $data ) || ( $strip_location && preg_match( '/:GPS[A-Z]/', $data ) ) ) {
+            if ( empty( $metadata[ $xmp ] ) || $this->is_xmp_of_other_images( $data ) || ( $strip_location && $this->may_hold_location( $data ) ) ) {
                 unset( $metadata[ $extended ] );
             }
         }
@@ -946,6 +947,18 @@ class BNOG_Image_Processor {
     }
 
     /**
+     * Check if XMP may hold a location, in any namespace or case.
+     *
+     * Also matches harmless text, such as a caption mentioning a longitude: the XMP is then left out.
+     *
+     * @param string $data XMP, or a segment of it.
+     * @return bool
+     */
+    private function may_hold_location( $data ) {
+        return (bool) preg_match( '/gps[a-z]|latitude|longitude/i', $data );
+    }
+
+    /**
      * Update an XMP segment for a resized image: reset its orientation, and remove the location.
      *
      * @param string $segment        Raw XMP segment.
@@ -987,8 +1000,8 @@ class BNOG_Image_Processor {
                 );
             }
 
-            // Anything left, or a failed replacement: leave the XMP out.
-            if ( '' === $data || preg_match( '/:GPS[A-Z]/', $data ) ) {
+            // Anything left, also in other namespaces (e.g. drone-dji:GpsLatitude), or a failed replacement: leave the XMP out.
+            if ( '' === $data || $this->may_hold_location( $data ) ) {
                 return false;
             }
         }
@@ -1105,6 +1118,16 @@ class BNOG_Image_Processor {
 
         $pointer = $strip_location ? $find( $ifd0, 0x8825 ) : null;
 
+        if ( $strip_location ) {
+            // A GPS pointer only belongs in IFD0. Anything else is too odd to clean: leave the EXIF out.
+            $end  = $ifd0 + 2 + $read( $ifd0, 2 ) * 12;
+            $next = $read( $end, 4 );
+
+            if ( null === $next || ( $next && null !== $find( $next, 0x8825 ) ) ) {
+                return false;
+            }
+        }
+
         if ( $pointer ) {
             $gps   = $read( $pointer + 8, 4 );
             $count = null === $gps ? null : $read( $gps, 2 );
@@ -1144,6 +1167,11 @@ class BNOG_Image_Processor {
             $rest = substr( $tiff, $pointer + 12, $end + 4 - $pointer - 12 );
             $tiff = substr_replace( $tiff, $rest . str_repeat( "\0", 12 ), $pointer, strlen( $rest ) + 12 );
             $tiff = substr_replace( $tiff, pack( $formats[2], $read( $ifd0, 2 ) - 1 ), $ifd0, 2 );
+
+            // A second pointer.
+            if ( null !== $find( $ifd0, 0x8825 ) ) {
+                return false;
+            }
         }
 
         return substr( $segment, 0, 10 ) . $tiff;

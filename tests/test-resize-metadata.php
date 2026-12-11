@@ -302,7 +302,8 @@ class BNOG_Test_Resize_Metadata extends BNOG_Unit_Test_Case {
 		$comment  = $this->segment( "\xFE", 'Photo by the school' );
 		$xmp      = $this->segment( "\xE1", "http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><rdf:Description xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\"/></x:xmpmeta>" );
 		$mpf      = $this->segment( "\xE2", "MPF\0MM\0*\0\0\0\x08" );
-		$file     = $this->fixture( 'canola.jpg', $exif . $xmp . $icc . $mpf . $comment );
+		$iso      = $this->segment( "\xE2", "urn:iso:std:iso:ts:21496:-1\0\0\0\0\0" );
+		$file     = $this->fixture( 'canola.jpg', $exif . $xmp . $icc . $mpf . $iso . $comment );
 		$gain_map = file_get_contents( DIR_TESTDATA . '/images/test-image-grayscale.jpg' );
 		file_put_contents( $file, $gain_map, FILE_APPEND );
 
@@ -314,6 +315,7 @@ class BNOG_Test_Resize_Metadata extends BNOG_Unit_Test_Case {
 		$this->assertCount( 1, array_filter( $segments, array( $this, 'is_exif' ) ) );
 		$this->assertStringNotContainsString( 'hdrgm', implode( '', $segments ) );
 		$this->assertStringNotContainsString( "MPF\0", implode( '', $segments ) );
+		$this->assertStringNotContainsString( '21496', implode( '', $segments ) );
 		$this->assertSame( 1, exif_read_data( $file )['Orientation'], 'The photo was turned upright.' );
 		$this->assertStringNotContainsString( $gain_map, file_get_contents( $file ) );
 	}
@@ -596,5 +598,59 @@ class BNOG_Test_Resize_Metadata extends BNOG_Unit_Test_Case {
 
 		$this->assertFalse( $this->invoke_private( new BNOG_Image_Processor(), 'copy_jpeg_metadata', DIR_TESTDATA . '/images/waffles.jpg', $output, array( 'width' => 1, 'height' => 1 ), false ) );
 		$this->assertSame( "\xFF\xD8garbage", file_get_contents( $output ) );
+	}
+
+	/**
+	 * Locations in other namespaces, or in the default one, leave the whole XMP out.
+	 *
+	 * @dataProvider data_editors
+	 */
+	public function test_location_in_other_namespaces_leaves_xmp_out( $editor ) {
+		$this->use_editor( $editor );
+		$xmps = array(
+			// As DJI drones write it.
+			"<rdf:Description xmlns:drone-dji=\"http://www.dji.com/drone-dji/1.0/\" drone-dji:GpsLatitude=\"48.123\" drone-dji:GpsLongitude=\"16.54\" drone-dji:AbsoluteAltitude=\"+480\"/>",
+			"<rdf:Description><GPSLatitude xmlns=\"http://ns.adobe.com/exif/1.0/\">48,12.345N</GPSLatitude></rdf:Description>",
+		);
+
+		foreach ( $xmps as $xmp ) {
+			$file = $this->fixture( 'canola.jpg', $this->segment( "\xE1", "http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>$xmp</x:xmpmeta>" ) . $this->segment( "\xFE", 'Kept' ) );
+
+			$this->resize( $file, 320 );
+
+			$this->assertSame( array( $this->segment( "\xFE", 'Kept' ) ), $this->metadata_segments( $file ), $xmp );
+		}
+	}
+
+	/**
+	 * A GPS pointer anywhere but once in the first IFD leaves the EXIF out.
+	 */
+	public function test_odd_gps_pointers_leave_exif_out() {
+		$processor = new BNOG_Image_Processor();
+		$size      = array(
+			'width'  => 1,
+			'height' => 1,
+		);
+
+		foreach ( array( true, false ) as $big_endian ) {
+			$l = $big_endian ? 'N' : 'V';
+			$s = $big_endian ? 'n' : 'v';
+
+			// The orientation entry made into a second GPS pointer to the same IFD.
+			$segment = $this->exif( $big_endian, array( 'gps' => true ) );
+			$gps     = substr( $segment, 10 + 8 + 2 + 24, 12 );
+			$twice   = substr_replace( $segment, $gps, 10 + 8 + 2, 12 );
+			$this->assertFalse( $this->invoke_private( $processor, 'update_exif', $twice, $size, false, true ) );
+
+			// A second IFD with a GPS pointer: point IFD0's next-IFD offset at the GPS-less EXIF IFD, rewritten as one.
+			$segment = $this->exif( $big_endian );
+			$exif_at = 8 + 2 + 24 + 4;
+			$tiff    = substr( $segment, 10 );
+			$tiff    = substr_replace( $tiff, pack( $l, $exif_at ), 8 + 2 + 24, 4 );
+			$tiff    = substr_replace( $tiff, pack( $s, 0x8825 ), $exif_at + 2, 2 );
+			$segment = substr( $segment, 0, 10 ) . $tiff;
+			$this->assertFalse( $this->invoke_private( $processor, 'update_exif', $segment, $size, false, true ) );
+			$this->assertIsString( $this->invoke_private( $processor, 'update_exif', $segment, $size, false, false ) );
+		}
 	}
 }
