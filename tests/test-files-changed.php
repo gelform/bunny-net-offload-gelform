@@ -69,7 +69,7 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 		$this->assertFileExists( $this->dir . '/' . self::THUMB );
 
 		update_option( BNOG_Media_Handler::QUEUE_OPTION, array() );
-		wp_clear_scheduled_hook( 'bnog_finish_browser_upload', array( $attachment_id ) );
+		delete_option( BNOG_Media_Handler::STATUS_OPTION );
 		$this->http_requests = array();
 
 		return $attachment_id;
@@ -109,7 +109,8 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 	private function assert_waits_for_sync( $attachment_id ) {
 		$this->assertFalse( $this->is_synced( $attachment_id ) );
 		$this->assertContains( $attachment_id, get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
-		$this->assertNotFalse( wp_next_scheduled( 'bnog_finish_browser_upload', array( $attachment_id ) ) );
+		$this->assertTrue( get_option( BNOG_Media_Handler::STATUS_OPTION )['running'] );
+		$this->assertFalse( wp_next_scheduled( 'bnog_finish_browser_upload', array( $attachment_id ) ) );
 		$this->assertGreaterThan( time(), (int) get_post_meta( $attachment_id, BNOG_Media_Handler::WAIT_META, true ) );
 
 		$this->assertSame( 'skipped', $this->invoke_private( $this->handler(), 'delete_local_attachment_files', $attachment_id ) );
@@ -117,13 +118,14 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 	}
 
 	/**
-	 * Run the event that syncs it once WordPress is done with the files.
+	 * Run the queue job once WordPress is done with the files.
 	 *
 	 * @param int $attachment_id Attachment ID.
 	 */
-	private function run_scheduled_sync( $attachment_id ) {
+	private function run_queue( $attachment_id ) {
 		update_post_meta( $attachment_id, BNOG_Media_Handler::WAIT_META, time() - 1 );
-		do_action( 'bnog_finish_browser_upload', $attachment_id );
+		$_SERVER['REQUEST_TIME_FLOAT'] = microtime( true );
+		$this->handler()->process_queue();
 	}
 
 	public function test_size_added_by_another_plugin_is_synced_before_local_files_are_deleted() {
@@ -134,11 +136,93 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 		$this->assert_waits_for_sync( $attachment_id );
 		$this->assertFileExists( $this->dir . '/' . self::EXTRA );
 
-		$this->run_scheduled_sync( $attachment_id );
+		$this->run_queue( $attachment_id );
 
 		$this->assertTrue( $this->is_synced( $attachment_id ) );
 		$this->assertContains( self::STORAGE . self::EXTRA, $this->requested_urls( 'PUT' ) );
 		$this->assertSame( self::CDN . self::EXTRA, get_post_meta( $attachment_id, '_bnog_cdn_url_extra', true ) );
+		$this->assertSame( array(), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertFalse( get_option( BNOG_Media_Handler::STATUS_OPTION )['running'] );
+	}
+
+	/**
+	 * Changes during a sync join it instead of starting another one.
+	 */
+	public function test_change_during_a_running_sync_joins_it() {
+		$attachment_id = $this->create_synced_attachment();
+		$status        = array(
+			'running' => true,
+			'total'   => 5,
+			'errors'  => 2,
+			'sync_id' => 'running sync',
+		);
+		update_option( BNOG_Media_Handler::STATUS_OPTION, $status );
+		update_option( BNOG_Media_Handler::QUEUE_OPTION, array( 999 ) );
+
+		$this->add_extra_size( $attachment_id );
+		update_attached_file( $attachment_id, $this->dir . '/' . self::EXTRA ); // A second change.
+
+		$this->assertSame( array( 999, $attachment_id ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertEquals( array_merge( $status, array( 'total' => 6 ) ), get_option( BNOG_Media_Handler::STATUS_OPTION ) );
+	}
+
+	/**
+	 * Bunny is probably down: the attachment waits for the next Start Sync.
+	 */
+	public function test_change_does_not_resume_a_paused_sync() {
+		$attachment_id = $this->create_synced_attachment();
+		$status        = array(
+			'running'       => false,
+			'errors'        => BNOG_Media_Handler::MAX_ERRORS,
+			'paused_reason' => 'Too many errors.',
+		);
+		update_option( BNOG_Media_Handler::STATUS_OPTION, $status );
+
+		$this->add_extra_size( $attachment_id );
+
+		$this->assertSame( array( $attachment_id ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertSame( $status, get_option( BNOG_Media_Handler::STATUS_OPTION ) );
+	}
+
+	/**
+	 * Start Sync finds unsynced attachments of synced types. A changed file of a type no
+	 * longer synced (sync_all_files was on) must not be dropped from the queue.
+	 */
+	public function test_start_sync_keeps_changed_attachments_in_the_queue() {
+		$attachment_id = $this->create_synced_attachment();
+		update_option( BNOG_Media_Handler::STATUS_OPTION, array( 'running' => false, 'paused_reason' => 'Too many errors.' ) );
+		copy( $this->dir . '/' . self::MAIN, $this->dir . '/changed-doc.pdf' );
+		$pdf_id = self::factory()->attachment->create_object( '2026/12/changed-doc.pdf', 0, array( 'post_mime_type' => 'application/pdf' ) );
+		update_post_meta( $pdf_id, '_bnog_synced', true );
+		update_post_meta( $pdf_id, '_bnog_cdn_url', self::CDN . 'changed-doc.pdf' );
+
+		copy( $this->dir . '/' . self::MAIN, $this->dir . '/changed-doc-2.pdf' );
+		update_attached_file( $pdf_id, $this->dir . '/changed-doc-2.pdf' );
+		delete_post_meta( $attachment_id, '_bnog_synced' ); // Found by the query.
+
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+		$_POST['nonce'] = wp_create_nonce( 'bnog_admin_nonce' );
+		$die            = function () {
+			return function () {
+				throw new WPDieException( 'done' );
+			};
+		};
+		add_filter( 'wp_doing_ajax', '__return_true' );
+		add_filter( 'wp_die_ajax_handler', $die );
+		ob_start();
+		try {
+			$this->handler()->ajax_sync_media();
+		} catch ( WPDieException $e ) {
+			unset( $e );
+		} finally {
+			ob_end_clean();
+			remove_filter( 'wp_doing_ajax', '__return_true' );
+			remove_filter( 'wp_die_ajax_handler', $die );
+			unset( $_POST['nonce'] );
+		}
+
+		$this->assertEqualsCanonicalizing( array( $pdf_id, $attachment_id ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertSame( 2, get_option( BNOG_Media_Handler::STATUS_OPTION )['total'] );
 	}
 
 	/**
@@ -148,10 +232,10 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 		$attachment_id = $this->create_synced_attachment();
 		$synced_while_writing = array();
 		add_filter(
-			'image_make_intermediate_size',
-			function ( $file ) use ( $attachment_id, &$synced_while_writing ) {
+			'intermediate_image_sizes_advanced',
+			function ( $sizes ) use ( $attachment_id, &$synced_while_writing ) {
 				$synced_while_writing[] = $this->is_synced( $attachment_id );
-				return $file;
+				return $sizes;
 			}
 		);
 
@@ -174,6 +258,32 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 
 		$this->assertContains( self::STORAGE . self::THUMB, $this->requested_urls( 'PUT' ) );
 		$this->assertTrue( $this->is_synced( $attachment_id ) );
+
+		// Nothing is left for the queue: no second upload.
+		$this->assertSame( array(), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->http_requests = array();
+		$this->run_queue( $attachment_id );
+		$this->assertSame( array(), $this->requested_urls( 'PUT' ) );
+	}
+
+	/**
+	 * A failed upload of new sizes leaves them to the queue, also where the metadata is
+	 * first saved after the upload (PDF previews).
+	 */
+	public function test_new_sizes_that_failed_to_upload_are_queued() {
+		$attachment_id = $this->create_synced_attachment();
+		$editor        = wp_get_image_editor( $this->dir . '/' . self::MAIN );
+		$editor->resize( 100, 75, true );
+		$editor->save( $this->dir . '/' . self::EXTRA );
+		$metadata                   = wp_get_attachment_metadata( $attachment_id, true );
+		$metadata['sizes']['extra'] = array( 'file' => self::EXTRA );
+		$this->http_response_code   = function ( $url ) {
+			return self::STORAGE . self::EXTRA === $url ? 403 : 200;
+		};
+
+		wp_update_attachment_metadata( $attachment_id, apply_filters( 'wp_generate_attachment_metadata', $metadata, $attachment_id, 'create' ) );
+
+		$this->assert_waits_for_sync( $attachment_id );
 	}
 
 	public function test_edited_image_is_unsynced_before_it_is_saved() {
@@ -201,7 +311,7 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 		$this->assertNotSame( self::MAIN, wp_basename( get_attached_file( $attachment_id ) ) );
 		$this->assert_waits_for_sync( $attachment_id );
 
-		$this->run_scheduled_sync( $attachment_id );
+		$this->run_queue( $attachment_id );
 
 		$this->assertTrue( $this->is_synced( $attachment_id ) );
 		$this->assertContains( self::STORAGE . wp_basename( get_attached_file( $attachment_id ) ), $this->requested_urls( 'PUT' ) );
@@ -286,6 +396,81 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 		$this->assertFileExists( $this->dir . '/' . self::THUMB );
 	}
 
+	public function data_upload_paths() {
+		return array(
+			'sync'             => array( 'sync' ),
+			'new sizes'        => array( 'generate' ),
+		);
+	}
+
+	/**
+	 * A change between the last check and marking the attachment synced.
+	 *
+	 * @dataProvider data_upload_paths
+	 *
+	 * @param string $how What uploads the files.
+	 */
+	public function test_change_while_marking_synced_is_not_lost( $how ) {
+		$this->configure_plugin( array( 'keep_local_files' => false ) );
+		$attachment_id = self::factory()->attachment->create_object( '2026/12/' . self::MAIN, 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		remove_filter( 'wp_generate_attachment_metadata', array( $this->handler(), 'process_thumbnails' ), 10 );
+		wp_update_attachment_metadata( $attachment_id, wp_generate_attachment_metadata( $attachment_id, get_attached_file( $attachment_id ) ) );
+		add_filter( 'wp_generate_attachment_metadata', array( $this->handler(), 'process_thumbnails' ), 10, 3 );
+
+		// Another request changes the files just as the flag is written.
+		$change = function ( $meta_id, $object_id, $meta_key ) use ( $attachment_id ) {
+			if ( $object_id === $attachment_id && '_bnog_synced' === $meta_key ) {
+				update_post_meta( $attachment_id, BNOG_Media_Handler::FILES_VERSION_META, wp_generate_uuid4() );
+			}
+		};
+		add_action( 'added_post_meta', $change, 10, 3 );
+		add_action( 'updated_post_meta', $change, 10, 3 );
+
+		if ( 'sync' === $how ) {
+			$result = $this->handler()->sync_attachment( $attachment_id );
+			$this->assertWPError( $result );
+			$this->assertContains( BNOG_Media_Handler::FILES_CHANGED, $result->get_error_codes() );
+		} else {
+			$this->handler()->process_thumbnails( wp_get_attachment_metadata( $attachment_id ), $attachment_id );
+		}
+
+		remove_action( 'added_post_meta', $change, 10 );
+		remove_action( 'updated_post_meta', $change, 10 );
+
+		$this->assertFalse( $this->is_synced( $attachment_id ) );
+		$this->assertFileExists( $this->dir . '/' . self::MAIN );
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+	}
+
+	/**
+	 * The queue syncs it again later, without counting a failed attempt.
+	 */
+	public function test_queue_does_not_count_changed_files_as_a_failure() {
+		$attachment_id = $this->create_synced_attachment();
+		$this->add_extra_size( $attachment_id );
+		$this->http_response_code = function ( $url, $args ) use ( $attachment_id ) {
+			if ( 'PUT' === $args['method'] && self::STORAGE . self::EXTRA === $url ) {
+				update_post_meta( $attachment_id, BNOG_Media_Handler::FILES_VERSION_META, 'other request' );
+			}
+			return 200;
+		};
+
+		$this->run_queue( $attachment_id );
+
+		$status = get_option( BNOG_Media_Handler::STATUS_OPTION );
+		$this->assertTrue( $status['running'] );
+		$this->assertArrayNotHasKey( 'attempts', $status );
+		$this->assertArrayNotHasKey( 'in_flight', $status );
+		$this->assertSame( 0, $status['errors'] );
+		$this->assertSame( array( $attachment_id ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+
+		$this->http_response_code = 200;
+		$this->run_queue( $attachment_id );
+
+		$this->assertTrue( $this->is_synced( $attachment_id ) );
+		$this->assertSame( array(), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+	}
+
 	/**
 	 * Converting a PNG during Resize & re-sync changes the files too, but uploads them.
 	 */
@@ -311,6 +496,33 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 	}
 
 	/**
+	 * Create an attachment whose thumbnail fails to upload with its other files.
+	 *
+	 * @return int Attachment ID.
+	 */
+	private function create_attachment_with_failed_thumbnail() {
+		$attachment_id            = self::factory()->attachment->create_object( '2026/12/' . self::MAIN, 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		$this->http_response_code = function ( $url ) {
+			return self::STORAGE . self::THUMB === $url ? 403 : 200;
+		};
+
+		wp_update_attachment_metadata( $attachment_id, wp_generate_attachment_metadata( $attachment_id, get_attached_file( $attachment_id ) ) );
+		$this->http_response_code = 200;
+
+		return $attachment_id;
+	}
+
+	/**
+	 * Names of the files kept for an attachment.
+	 *
+	 * @param int $attachment_id Attachment ID.
+	 * @return string[]
+	 */
+	private function kept_files( $attachment_id ) {
+		return array_column( get_post_meta( $attachment_id, BNOG_Media_Handler::KEPT_FILE_META ), 'file' );
+	}
+
+	/**
 	 * Pages cached while a size failed link to its local copy, which must keep working.
 	 *
 	 * @dataProvider data_keep_local_files
@@ -321,34 +533,61 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 		$this->configure_plugin( array( 'keep_local_files' => $keep_local_files ) );
 		set_transient( 'bnog_cdn_available', 1 );
 		bunny_net_offload_gelform()->url_rewriter->setup_filters();
-		$attachment_id = self::factory()->attachment->create_object( '2026/12/' . self::MAIN, 0, array( 'post_mime_type' => 'image/jpeg' ) );
-		$this->http_response_code = function ( $url ) {
-			return self::STORAGE . self::THUMB === $url ? 403 : 200;
-		};
-
-		wp_update_attachment_metadata( $attachment_id, wp_generate_attachment_metadata( $attachment_id, get_attached_file( $attachment_id ) ) );
+		$attachment_id = $this->create_attachment_with_failed_thumbnail();
 
 		// A page cached now has the local URL.
 		$this->assertSame( self::LOCAL . self::THUMB, wp_get_attachment_image_url( $attachment_id, 'thumbnail' ) );
 
-		$this->http_response_code = 200;
 		$this->assertTrue( $this->handler()->sync_attachment( $attachment_id ) );
 		bunny_net_offload_gelform()->url_rewriter->clear_failed_files_cache();
 
 		$this->assertSame( self::CDN . self::THUMB, wp_get_attachment_image_url( $attachment_id, 'thumbnail' ) );
 		$this->assertFileExists( $this->dir . '/' . self::THUMB );
-		$this->assertSame( array( '2026/12/' . self::THUMB ), get_post_meta( $attachment_id, BNOG_Media_Handler::KEPT_FILE_META ) );
-		if ( ! $keep_local_files ) {
-			$this->assertFileDoesNotExist( $this->dir . '/' . self::MAIN );
-		}
+		$this->assertSame( array( '2026/12/' . self::THUMB ), $this->kept_files( $attachment_id ) );
+		$row = get_post_meta( $attachment_id, BNOG_Media_Handler::KEPT_FILE_META, true );
+		$this->assertEqualsWithDelta( time() + 30 * DAY_IN_SECONDS, $row['until'], 5 );
+		$this->assertNotFalse( wp_next_scheduled( 'bnog_expire_kept_files' ) );
+		$this->assertSame( 1, $this->handler()->get_kept_file_count() );
 
-		// Neither a later upload of the same files nor Delete Local Files removes it.
-		$this->handler()->process_thumbnails( wp_get_attachment_metadata( $attachment_id ), $attachment_id );
-		$this->invoke_private( $this->handler(), 'delete_local_attachment_files', $attachment_id );
+		if ( $keep_local_files ) {
+			// Delete Local Files deletes the others.
+			$this->assertTrue( $this->invoke_private( $this->handler(), 'delete_local_attachment_files', $attachment_id ) );
+		} else {
+			// A later upload of the same files.
+			$this->handler()->process_thumbnails( wp_get_attachment_metadata( $attachment_id ), $attachment_id );
+			$this->assertContains( self::STORAGE . self::THUMB, $this->requested_urls( 'PUT' ) );
+		}
 
 		$this->assertFileExists( $this->dir . '/' . self::THUMB );
 		$this->assertFileDoesNotExist( $this->dir . '/' . self::MAIN );
-		$this->assertSame( array( '2026/12/' . self::THUMB ), get_post_meta( $attachment_id, BNOG_Media_Handler::KEPT_FILE_META ) );
+		$this->assertSame( array( '2026/12/' . self::THUMB ), $this->kept_files( $attachment_id ) );
+	}
+
+	/**
+	 * A translation sharing the files deletes them too, on its own sync and with Delete Local Files.
+	 *
+	 * @dataProvider data_keep_local_files
+	 *
+	 * @param bool $keep_local_files Value of keep_local_files.
+	 */
+	public function test_attachment_sharing_the_files_keeps_them_too( $keep_local_files ) {
+		$this->configure_plugin( array( 'keep_local_files' => $keep_local_files ) );
+		$attachment_id = $this->create_attachment_with_failed_thumbnail();
+		$translation   = self::factory()->attachment->create_object( '2026/12/' . self::MAIN, 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		wp_update_attachment_metadata( $translation, wp_get_attachment_metadata( $attachment_id, true ) );
+		update_option( BNOG_Media_Handler::QUEUE_OPTION, array() );
+
+		// Without local files, this also syncs the translation, see sync_attachments_sharing_deleted_file().
+		$this->assertTrue( $this->handler()->sync_attachment( $attachment_id ) );
+		if ( $keep_local_files ) {
+			$this->assertTrue( $this->handler()->sync_attachment( $translation ) );
+			$this->invoke_private( $this->handler(), 'delete_local_attachment_files', $translation );
+		} else {
+			$this->assertTrue( $this->is_synced( $translation ) );
+		}
+
+		$this->assertFileDoesNotExist( $this->dir . '/' . self::MAIN );
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
 	}
 
 	/**
@@ -362,5 +601,132 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 
 		$this->assertSame( array(), glob( $this->dir . '/changed-*' ) );
 		$this->assertSame( array(), get_post_meta( $attachment_id, BNOG_Media_Handler::KEPT_FILE_META ) );
+	}
+
+	/**
+	 * Create an attachment synced with keep_local_files off whose thumbnail is kept.
+	 *
+	 * @param bool $keep_local_files Value of keep_local_files.
+	 * @return int Attachment ID.
+	 */
+	private function create_attachment_with_kept_thumbnail( $keep_local_files = false ) {
+		$this->configure_plugin( array( 'keep_local_files' => $keep_local_files ) );
+		$attachment_id = $this->create_attachment_with_failed_thumbnail();
+		$this->assertTrue( $this->handler()->sync_attachment( $attachment_id ) );
+		$this->assertSame( array( '2026/12/' . self::THUMB ), $this->kept_files( $attachment_id ) );
+		$this->http_requests = array();
+
+		return $attachment_id;
+	}
+
+	/**
+	 * Let the time of an attachment's kept files run out.
+	 *
+	 * @param int $attachment_id Attachment ID.
+	 */
+	private function expire( $attachment_id ) {
+		$row = get_post_meta( $attachment_id, BNOG_Media_Handler::KEPT_FILE_META, true );
+		$this->assertTrue( (bool) update_post_meta( $attachment_id, BNOG_Media_Handler::KEPT_FILE_META, array_merge( $row, array( 'until' => time() - 1 ) ), $row ) );
+	}
+
+	public function test_kept_file_stays_until_its_time_is_up() {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+		$this->assertCount( 1, $this->kept_files( $attachment_id ) );
+		$this->assertNotFalse( wp_next_scheduled( 'bnog_expire_kept_files' ) );
+
+		$this->expire( $attachment_id );
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertFileDoesNotExist( $this->dir . '/' . self::THUMB );
+		$this->assertSame( array(), $this->kept_files( $attachment_id ) );
+		$this->assertContains( self::CDN . self::THUMB, $this->requested_urls( 'HEAD' ) );
+		$this->assertFalse( wp_next_scheduled( 'bnog_expire_kept_files' ) );
+	}
+
+	public function test_lifetime_can_be_filtered() {
+		add_filter(
+			'bnog_kept_file_lifetime',
+			function () {
+				return DAY_IN_SECONDS;
+			}
+		);
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+
+		$this->assertEqualsWithDelta( time() + DAY_IN_SECONDS, get_post_meta( $attachment_id, BNOG_Media_Handler::KEPT_FILE_META, true )['until'], 5 );
+	}
+
+	/**
+	 * With keep_local_files on, the file stays like all others.
+	 */
+	public function test_expired_file_stays_with_keep_local_files() {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail( true );
+		$this->expire( $attachment_id );
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+		$this->assertSame( array(), $this->kept_files( $attachment_id ) );
+	}
+
+	/**
+	 * A size dropped from the metadata, e.g. by regenerating thumbnails at other dimensions.
+	 */
+	public function test_file_no_longer_a_size_is_not_kept() {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+		$metadata      = wp_get_attachment_metadata( $attachment_id, true );
+		unset( $metadata['sizes']['thumbnail'] );
+		update_post_meta( $attachment_id, '_wp_attachment_metadata', $metadata );
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertFileDoesNotExist( $this->dir . '/' . self::THUMB );
+		$this->assertSame( array(), $this->kept_files( $attachment_id ) );
+	}
+
+	public function data_reasons_to_wait() {
+		return array(
+			'attachment waits for a sync' => array( 'unsynced' ),
+			'not on the CDN'              => array( 'missing' ),
+		);
+	}
+
+	/**
+	 * @dataProvider data_reasons_to_wait
+	 *
+	 * @param string $reason What prevents the deletion.
+	 */
+	public function test_expired_file_waits_while_it_may_be_needed( $reason ) {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+		$this->expire( $attachment_id );
+		if ( 'unsynced' === $reason ) {
+			delete_post_meta( $attachment_id, '_bnog_synced' );
+		} else {
+			$this->http_response_code = 404;
+		}
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+		$this->assertCount( 1, $this->kept_files( $attachment_id ) );
+	}
+
+	/**
+	 * Another attachment, not a translation, lists the file.
+	 */
+	public function test_expired_file_used_by_another_attachment_stays() {
+		$attachment_id = $this->create_attachment_with_kept_thumbnail();
+		copy( $this->dir . '/' . self::THUMB, $this->dir . '/changed-other.jpg' );
+		$other = self::factory()->attachment->create_object( '2026/12/changed-other.jpg', 0, array( 'post_mime_type' => 'image/jpeg' ) );
+		update_post_meta( $other, '_wp_attachment_metadata', array( 'file' => '2026/12/changed-other.jpg', 'sizes' => array( 'thumbnail' => array( 'file' => self::THUMB ) ) ) );
+		$this->expire( $attachment_id );
+
+		do_action( 'bnog_expire_kept_files' );
+
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+		$this->assertSame( array(), $this->kept_files( $attachment_id ) );
 	}
 }

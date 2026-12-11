@@ -347,6 +347,7 @@ class BNOG_Admin {
     private function render_configured_screen( $config ) {
         $synced_count   = bunny_net_offload_gelform()->media_handler->get_synced_count();
         $unsynced_count = bunny_net_offload_gelform()->media_handler->get_unsynced_count();
+        $kept_count     = bunny_net_offload_gelform()->media_handler->get_kept_file_count();
         $regions        = bunny_net_offload_gelform()->api->get_available_regions();
         $region_name    = isset( $regions[ $config['storage_region'] ] ) ? $regions[ $config['storage_region'] ]['name'] : $config['storage_region'];
         $sync_all_files = ! empty( $config['sync_all_files'] );
@@ -499,6 +500,12 @@ class BNOG_Admin {
                                     <span class="bnog-stat bnog-stat-pending">
                                         <strong><?php echo esc_html( number_format( $unsynced_count ) ); ?></strong>
                                         <?php esc_html_e( 'waiting to sync', 'bunny-net-offload-gelform' ); ?>
+                                    </span>
+                                <?php endif; ?>
+                                <?php if ( $kept_count > 0 ) : ?>
+                                    <span class="bnog-stat" title="<?php esc_attr_e( 'Sizes that failed to upload for a while. Cached pages may still link to their copy on this server, so it is kept for 30 days.', 'bunny-net-offload-gelform' ); ?>">
+                                        <strong><?php echo esc_html( number_format( $kept_count ) ); ?></strong>
+                                        <?php esc_html_e( 'kept on this server for cached pages', 'bunny-net-offload-gelform' ); ?>
                                     </span>
                                 <?php endif; ?>
                             </div>
