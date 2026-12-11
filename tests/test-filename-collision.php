@@ -37,6 +37,16 @@ class BNOG_Fake_PDF_Editor extends WP_Image_Editor_GD {
 	}
 }
 
+/**
+ * Image editor that can't open the PDF, as when Ghostscript is missing.
+ */
+class BNOG_Unloadable_PDF_Editor extends BNOG_Fake_PDF_Editor {
+
+	public function load() {
+		return new WP_Error( 'invalid_image', 'Could not read the PDF.' );
+	}
+}
+
 class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 
 	/**
@@ -62,12 +72,13 @@ class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 	/**
 	 * Create an attachment record with no file on disk, as after offloading.
 	 *
-	 * @param string $file     Path relative to uploads.
-	 * @param array  $metadata Extra attachment metadata.
+	 * @param string $file      Path relative to uploads.
+	 * @param array  $metadata  Extra attachment metadata.
+	 * @param string $mime_type MIME type.
 	 * @return int Attachment ID.
 	 */
-	private function create_offloaded( $file, $metadata = array() ) {
-		$attachment_id = self::factory()->attachment->create_object( $file, 0, array( 'post_mime_type' => 'image/jpeg' ) );
+	private function create_offloaded( $file, $metadata = array(), $mime_type = 'image/jpeg' ) {
+		$attachment_id = self::factory()->attachment->create_object( $file, 0, array( 'post_mime_type' => $mime_type ) );
 		wp_update_attachment_metadata( $attachment_id, array_merge( array( 'file' => $file ), $metadata ) );
 
 		return $attachment_id;
@@ -210,6 +221,232 @@ class BNOG_Test_Filename_Collision extends BNOG_Unit_Test_Case {
 			'size converted from PNG'              => array( 'photo.jpg', $sizes( 'photo-300x200-1.jpg' ), 'photo-300x200.jpg', 'photo-300x200-2.jpg' ),
 			'original of a converted -scaled file' => array( 'big-scaled-1.jpg', array( 'original_image' => 'big.png' ), 'big.png', 'big-1.png' ),
 		);
+	}
+
+	/**
+	 * Files named after their attachment's main file plus a suffix.
+	 *
+	 * @dataProvider data_suffixed_names
+	 *
+	 * @param string $main      Main file of the offloaded attachment.
+	 * @param string $mime_type Its MIME type.
+	 * @param array  $metadata  Its metadata.
+	 * @param string $name      Requested name.
+	 * @param string $expected  Name that should be given.
+	 */
+	public function test_suffixed_names_in_metadata_are_taken( $main, $mime_type, $metadata, $name, $expected ) {
+
+		$this->create_offloaded( '2026/12/' . $main, $metadata, $mime_type );
+
+		$this->assertSame( $expected, wp_unique_filename( $this->dir, $name ) );
+	}
+
+	public function data_suffixed_names() {
+		$preview = function ( $stem ) {
+			return array(
+				'sizes' => array(
+					'full'      => array( 'file' => "{$stem}-pdf.jpg" ),
+					'thumbnail' => array( 'file' => "{$stem}-pdf-116x150.jpg" ),
+				),
+			);
+		};
+		$gif     = array(
+			'animated_video'        => 'anim-video.mp4',
+			'animated_video_poster' => 'anim-poster.jpg',
+		);
+
+		return array(
+			'PDF preview'                   => array( 'report.pdf', 'application/pdf', $preview( 'report' ), 'report-pdf.jpg', 'report-pdf-1.jpg' ),
+			'preview of a numbered PDF'     => array( 'report-1.pdf', 'application/pdf', $preview( 'report-1' ), 'report-1-pdf.jpg', 'report-1-pdf-1.jpg' ),
+			'preview of a hyphenated PDF'   => array( 'annual-report.pdf', 'application/pdf', $preview( 'annual-report' ), 'annual-report-pdf.jpg', 'annual-report-pdf-1.jpg' ),
+			'GIF poster'                    => array( 'anim.gif', 'image/gif', $gif, 'anim-poster.jpg', 'anim-poster-1.jpg' ),
+			'GIF video'                     => array( 'anim.gif', 'image/gif', $gif, 'anim-video.mp4', 'anim-video-1.mp4' ),
+			'suffix the attachment lacks'   => array( 'report.pdf', 'application/pdf', $preview( 'report' ), 'report-summary.jpg', 'report-summary.jpg' ),
+			'main file in a subfolder'      => array( 'report-pdf-files/report.pdf', 'application/pdf', $preview( 'report' ), 'report-pdf.jpg', 'report-pdf.jpg' ),
+		);
+	}
+
+	/**
+	 * An image uploaded under the name of an offloaded PDF's preview gets another name.
+	 */
+	public function test_upload_does_not_overwrite_offloaded_pdf_preview() {
+		$this->configure_plugin(
+			array(
+				'sync_all_files'   => true,
+				'keep_local_files' => false,
+			)
+		);
+		add_filter(
+			'wp_image_editors',
+			function () {
+				return array( 'BNOG_Fake_PDF_Editor' );
+			}
+		);
+		file_put_contents( $this->dir . '/report.pdf', '%PDF-1.4' );
+		$pdf = self::factory()->attachment->create_object( '2026/12/report.pdf', 0, array( 'post_mime_type' => 'application/pdf' ) );
+		wp_update_attachment_metadata( $pdf, wp_generate_attachment_metadata( $pdf, $this->dir . '/report.pdf' ) );
+		$this->assertSame( 'report-pdf.jpg', $this->size_files( $pdf )['full'] );
+		$this->assertFileDoesNotExist( $this->dir . '/report-pdf.jpg' );
+
+		$image = $this->upload( 'report-pdf.jpg' );
+
+		$this->assertSame( 'report-pdf-1.jpg', basename( get_attached_file( $image ) ) );
+		$puts = $this->requested_urls( 'PUT' );
+		$this->assertSame( array_unique( $puts ), $puts, 'No CDN object may be written twice.' );
+	}
+
+	/**
+	 * A plugin can keep a shared main file from being deleted, but not its sizes, so a
+	 * PDF on disk doesn't mean its preview is. Only WordPress making the preview of
+	 * that very PDF may reuse the name.
+	 */
+	public function test_preview_of_a_pdf_kept_on_disk_is_still_taken() {
+		$this->configure_plugin(
+			array(
+				'sync_all_files'   => true,
+				'keep_local_files' => false,
+			)
+		);
+		add_filter(
+			'wp_image_editors',
+			function () {
+				return array( 'BNOG_Fake_PDF_Editor' );
+			}
+		);
+		add_filter(
+			'wp_delete_file',
+			function ( $file ) {
+				return '.pdf' === substr( $file, -4 ) ? '' : $file;
+			}
+		);
+		file_put_contents( $this->dir . '/report.pdf', '%PDF-1.4' );
+		$pdf = self::factory()->attachment->create_object( '2026/12/report.pdf', 0, array( 'post_mime_type' => 'application/pdf' ) );
+		wp_update_attachment_metadata( $pdf, wp_generate_attachment_metadata( $pdf, $this->dir . '/report.pdf' ) );
+		$files = $this->size_files( $pdf );
+		$this->assertFileExists( $this->dir . '/report.pdf' );
+		$this->assertFileDoesNotExist( $this->dir . '/report-pdf.jpg' );
+
+		$image = $this->upload( 'report-pdf.jpg' );
+
+		$this->assertSame( 'report-pdf-1.jpg', basename( get_attached_file( $image ) ) );
+		$puts = $this->requested_urls( 'PUT' );
+		$this->assertSame( array_unique( $puts ), $puts, 'No CDN object may be written twice.' );
+
+		// Regenerating the PDF's own preview keeps its name.
+		$this->assertSame( $files, $this->regenerate( $pdf ) );
+	}
+
+	/**
+	 * Only the name WordPress asks for right after opening the PDF to make its preview.
+	 */
+	public function test_pdf_preview_exception_is_one_shot() {
+		$id    = $this->create_offloaded( '2026/12/report.pdf', array( 'sizes' => array( 'full' => array( 'file' => 'report-pdf.jpg' ) ) ), 'application/pdf' );
+		$pdf   = $this->dir . '/report.pdf';
+		$asked = array();
+		$use   = function ( $editor ) {
+			add_filter(
+				'wp_image_editors',
+				function () use ( $editor ) {
+					return array( $editor );
+				}
+			);
+		};
+
+		// Something else asks for a name between opening the PDF and naming its preview.
+		$ask_first = function ( $formats, $filename, $mime_type ) use ( &$asked ) {
+			if ( 'application/pdf' === $mime_type && ! $asked ) {
+				$asked[] = wp_unique_filename( $this->dir, 'report-pdf.jpg' );
+			}
+			return $formats;
+		};
+		add_filter( 'image_editor_output_format', $ask_first, 20, 3 );
+		$use( 'BNOG_Fake_PDF_Editor' );
+		$metadata = wp_generate_attachment_metadata( $id, $pdf );
+		remove_filter( 'image_editor_output_format', $ask_first, 20 );
+
+		$this->assertSame( array( 'report-pdf.jpg' ), $asked );
+		$this->assertSame( 'report-pdf-1.jpg', $metadata['sizes']['full']['file'] );
+		update_post_meta( $id, '_wp_attachment_metadata', array( 'sizes' => array( 'full' => array( 'file' => 'report-pdf.jpg' ) ) ) );
+		array_map( 'unlink', glob( $this->dir . '/report-pdf-1*' ) );
+
+		// WordPress couldn't open the PDF, so never asked.
+		$use( 'BNOG_Unloadable_PDF_Editor' );
+		wp_generate_attachment_metadata( $id, $pdf );
+		$this->assertSame( 'report-pdf-1.jpg', wp_unique_filename( $this->dir, 'report-pdf.jpg' ) );
+
+		// A PDF opened outside of making its preview.
+		wp_get_image_editor_output_format( $pdf, 'application/pdf' );
+		$this->assertSame( 'report-pdf-1.jpg', wp_unique_filename( $this->dir, 'report-pdf.jpg' ) );
+	}
+
+	/**
+	 * The REST API applies the same filter to list a PDF's missing sizes.
+	 */
+	public function test_rest_response_does_not_start_a_pdf_preview() {
+		$id = $this->create_offloaded( '2026/12/report.pdf', array( 'sizes' => array( 'full' => array( 'file' => 'report-pdf.jpg' ) ) ), 'application/pdf' );
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+		$request = new WP_REST_Request( 'GET', "/wp/v2/media/{$id}" );
+		$request->set_param( 'context', 'edit' );
+		$request->set_param( '_fields', 'id,missing_image_sizes' );
+		$filters = did_filter( 'fallback_intermediate_image_sizes' );
+
+		$response = rest_do_request( $request );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertGreaterThan( $filters, did_filter( 'fallback_intermediate_image_sizes' ), 'The REST API should apply the filter.' );
+		wp_get_image_editor_output_format( $this->dir . '/report.pdf', 'application/pdf' );
+		$this->assertSame( 'report-pdf-1.jpg', wp_unique_filename( $this->dir, 'report-pdf.jpg' ) );
+	}
+
+	/**
+	 * A resized image keeps a name only if no other attachment's files derive from it,
+	 * or regenerating its sizes would overwrite them. Its own files are no clash.
+	 */
+	public function test_mapped_resize_name_counts_derived_names_of_other_attachments() {
+		$this->create_offloaded( '2026/12/photo.png', array( 'sizes' => array( 'thumbnail' => array( 'file' => 'photo-150x150.webp' ) ) ) );
+		$own     = $this->create_offloaded( '2026/12/banner.jpg', array( 'sizes' => array( 'thumbnail' => array( 'file' => 'banner-150x150.webp' ) ) ) );
+		$handler = bunny_net_offload_gelform()->media_handler;
+
+		$this->assertTrue( $handler->is_attachment_filename( $this->dir . '/photo.webp' ) );
+		$this->assertTrue( $handler->is_attachment_filename( $this->dir . '/banner.webp' ) );
+		$this->assertFalse( $handler->is_attachment_filename( $this->dir . '/banner.webp', $own ) );
+	}
+
+	/**
+	 * With JPEG mapped to WebP, a resized image is renamed after it is written.
+	 */
+	public function test_mapped_resize_does_not_take_an_offloaded_preview() {
+		if ( ! WP_Image_Editor_GD::test() || ! WP_Image_Editor_GD::supports_mime_type( 'image/webp' ) ) {
+			$this->markTestSkipped( 'GD does not support WebP here.' );
+		}
+		add_filter(
+			'wp_image_editors',
+			function () {
+				return array( 'WP_Image_Editor_GD' );
+			}
+		);
+		add_filter(
+			'image_editor_output_format',
+			function () {
+				return array( 'image/jpeg' => 'image/webp' );
+			}
+		);
+		$this->create_offloaded( '2026/12/report.pdf', array( 'sizes' => array( 'full' => array( 'file' => 'report-pdf.webp' ) ) ), 'application/pdf' );
+		copy( DIR_TESTDATA . '/images/canola.jpg', $this->dir . '/report-pdf.jpg' );
+
+		$result = bunny_net_offload_gelform()->image_processor->process( $this->dir . '/report-pdf.jpg', array( 'max_width' => 300 ) );
+
+		$this->assertSame( $this->dir . '/report-pdf-1.webp', $result );
+	}
+
+	public function test_attachment_filename_check() {
+		$this->create_offloaded( '2026/12/photo.jpg', array( 'sizes' => array( 'thumbnail' => array( 'file' => 'photo-150x150.png' ) ) ) );
+		$handler = bunny_net_offload_gelform()->media_handler;
+
+		$this->assertTrue( $handler->is_attachment_filename( $this->dir . '/photo-150x150.png' ) );
+		$this->assertTrue( $handler->is_attachment_filename( $this->dir . '/Photo.JPG' ) );
+		$this->assertFalse( $handler->is_attachment_filename( $this->dir . '/photo.webp' ) );
+		$this->assertFalse( $handler->is_attachment_filename( get_temp_dir() . 'photo.jpg' ) );
 	}
 
 	/**

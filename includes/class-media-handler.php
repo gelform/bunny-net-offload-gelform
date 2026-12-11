@@ -128,6 +128,14 @@ class BNOG_Media_Handler {
     private $browser_uploads = array();
 
     /**
+     * Where WordPress is in making a PDF's preview: true once it decided to make one,
+     * then the path of the PDF once it opens it, until it asks for the preview's name.
+     *
+     * @var bool|string|null
+     */
+    private $pdf_preview = null;
+
+    /**
      * Regex: a path separator in a stored reference, also JSON-escaped (\/) or URL-encoded (%2F).
      *
      * @var string
@@ -151,6 +159,9 @@ class BNOG_Media_Handler {
         // Keep new uploads off filenames that exist only on the CDN. Runs late so
         // it checks the name other plugins settled on.
         add_filter( 'wp_unique_filename', array( $this, 'avoid_offloaded_filename' ), 99, 6 );
+        add_filter( 'fallback_intermediate_image_sizes', array( $this, 'start_pdf_preview' ), PHP_INT_MAX );
+        add_filter( 'image_editor_output_format', array( $this, 'note_pdf_preview_source' ), 10, 3 );
+        add_filter( 'wp_generate_attachment_metadata', array( $this, 'end_pdf_preview' ), 1 );
 
         // Hook into attachment creation.
         add_action( 'add_attachment', array( $this, 'process_attachment' ), 10, 1 );
@@ -243,6 +254,10 @@ class BNOG_Media_Handler {
      * @return string Filename that is also unused by any attachment.
      */
     public function avoid_offloaded_filename( $filename, $ext, $dir, $callback = null, $alt_filenames = array(), $number = '' ) {
+        // Only the first name asked for after opening the PDF can be its preview.
+        $pdf               = is_string( $this->pdf_preview ) ? $this->pdf_preview : '';
+        $this->pdf_preview = null;
+
         // Like core, leave the name to the caller when it supplies a callback.
         if ( ! bunny_net_offload_gelform()->is_configured() || ( $callback && is_callable( $callback ) ) ) {
             return $filename;
@@ -270,7 +285,7 @@ class BNOG_Media_Handler {
         // Continue core's numbering (photo-1 -> photo-2, not photo-1-1).
         $stem       = '' === $number ? $name : preg_replace( '/-' . (int) $number . '$/', '', $name );
         $extensions = array_unique( array_merge( array( $ext ), array_keys( (array) $alt_filenames ) ) );
-        $taken      = $this->get_attachment_filenames( substr( $full_dir, strlen( $base_dir ) ), $stem );
+        $taken      = $this->get_attachment_filenames( substr( $full_dir, strlen( $base_dir ) ), $stem, $pdf );
 
         if ( ! $this->is_filename_taken( $name, $extensions, $taken ) ) {
             return $filename;
@@ -289,47 +304,142 @@ class BNOG_Media_Handler {
     }
 
     /**
+     * Note that WordPress is about to make a PDF's preview.
+     *
+     * wp_generate_attachment_metadata() applies this filter for PDFs only, then opens
+     * the PDF and asks wp_unique_filename() for report-pdf.jpg, without saying for
+     * which attachment. The PDF's own preview must not count as taken there, or every
+     * regeneration would rename it.
+     *
+     * The REST API applies this filter too, to list missing sizes, so only count it
+     * from wp_generate_attachment_metadata(). Core offers no hook at its start.
+     *
+     * @param string[] $sizes Image size names.
+     * @return string[] Unchanged.
+     */
+    public function start_pdf_preview( $sizes ) {
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace
+        $callers = array_column( debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS ), 'function' );
+
+        $this->pdf_preview = in_array( 'wp_generate_attachment_metadata', $callers, true ) ? true : null;
+
+        return $sizes;
+    }
+
+    /**
+     * Remember which PDF WordPress opens to make its preview.
+     *
+     * @param array  $formats   Output format mapping.
+     * @param string $filename  Path of the file being opened.
+     * @param string $mime_type Its MIME type.
+     * @return array Unchanged.
+     */
+    public function note_pdf_preview_source( $formats, $filename, $mime_type ) {
+        if ( true === $this->pdf_preview && 'application/pdf' === $mime_type && is_string( $filename ) ) {
+            $this->pdf_preview = wp_normalize_path( $filename );
+        }
+
+        return $formats;
+    }
+
+    /**
+     * Forget the PDF if WordPress couldn't open it and so never asked for a preview name.
+     *
+     * @param array $metadata Attachment metadata.
+     * @return array Unchanged.
+     */
+    public function end_pdf_preview( $metadata ) {
+        $this->pdf_preview = null;
+
+        return $metadata;
+    }
+
+    /**
+     * Check whether another attachment uses this file name, or one derived from it, on disk or only on the CDN.
+     *
+     * For files that are renamed after they were written. Unlike wp_unique_filename(),
+     * the files of the attachment being changed don't count.
+     *
+     * @param string $file_path     Absolute path.
+     * @param int    $attachment_id Attachment whose own files don't count, or 0.
+     * @return bool
+     */
+    public function is_attachment_filename( $file_path, $attachment_id = 0 ) {
+        $base_dir = trailingslashit( wp_normalize_path( wp_get_upload_dir()['basedir'] ) );
+        $dir      = trailingslashit( wp_normalize_path( dirname( $file_path ) ) );
+        $name     = wp_basename( $file_path );
+        $dot      = strrpos( $name, '.' );
+
+        if ( 0 !== strpos( $dir, $base_dir ) || ! $dot ) {
+            return false;
+        }
+
+        $taken = $this->get_attachment_filenames( substr( $dir, strlen( $base_dir ) ), substr( $name, 0, $dot ), '', $attachment_id );
+
+        return isset( $taken[ strtolower( $name ) ] );
+    }
+
+    /**
      * Get the filenames used by attachments in a folder that could clash with a name.
      *
-     * Covers every numbered variant of the name at once. PDF previews
-     * (report-pdf.jpg for report.pdf) are deliberately not looked up: core asks for
-     * that name again whenever it regenerates the preview, without saying for which
-     * attachment, so the PDF would clash with itself and be renamed each time.
+     * Covers every numbered variant of the name at once.
      *
-     * @param string $subdir Folder relative to uploads, with trailing slash (empty for uploads itself).
-     * @param string $stem   Filename without number and extension.
+     * @param string $subdir  Folder relative to uploads, with trailing slash (empty for uploads itself).
+     * @param string $stem    Filename without number and extension.
+     * @param string $pdf     Normalized path of a PDF whose preview WordPress is making, or empty.
+     * @param int    $exclude Attachment whose files don't count, or 0.
      * @return array Lowercase filenames as keys.
      */
-    private function get_attachment_filenames( $subdir, $stem ) {
+    private function get_attachment_filenames( $subdir, $stem, $pdf = '', $exclude = 0 ) {
         global $wpdb;
 
         // photo-300x200 can be a generated size of photo.jpg.
-        $root = preg_replace( '/-\d+x\d+(?:-\d+)?$/', '', $stem );
-        $path = $wpdb->esc_like( $subdir . $root );
+        $root   = preg_replace( '/-\d+x\d+(?:-\d+)?$/', '', $stem );
+        $path   = $wpdb->esc_like( $subdir . $root );
+        $where  = array( 'pm.meta_value = %s', 'pm.meta_value LIKE %s', 'pm.meta_value LIKE %s' );
+        $values = array( $subdir . $root, $path . '.%', $path . '-%' );
+
+        // Some files are named after their attachment's main file plus a suffix: report.pdf
+        // has the preview report-pdf.jpg, an animated GIF can have a poster like
+        // anim-poster.jpg. So also find main files named like the start of the name.
+        $prefix = $root;
+        $hyphen = strrpos( $prefix, '-' );
+        while ( $hyphen ) {
+            $prefix   = substr( $prefix, 0, $hyphen );
+            $where[]  = 'pm.meta_value LIKE %s';
+            $values[] = $wpdb->esc_like( $subdir . $prefix ) . '.%';
+            $hyphen   = strrpos( $prefix, '-' );
+        }
 
         // Joining posts ignores meta left behind by deleted attachments. Any status
         // counts: a trashed attachment still owns its files.
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
         $rows = $wpdb->get_results(
             $wpdb->prepare(
                 "SELECT pm.post_id, pm.meta_value FROM {$wpdb->postmeta} pm
                 INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id AND p.post_type = 'attachment'
-                WHERE pm.meta_key = '_wp_attached_file' AND ( pm.meta_value = %s OR pm.meta_value LIKE %s OR pm.meta_value LIKE %s )",
-                $subdir . $root,
-                $path . '.%',
-                $path . '-%'
+                WHERE pm.meta_key = '_wp_attached_file' AND ( " . implode( ' OR ', $where ) . ' )',
+                $values
             )
         );
 
-        $files = array();
+        $files   = array();
+        $uploads = trailingslashit( wp_normalize_path( wp_get_upload_dir()['basedir'] ) );
 
         foreach ( (array) $rows as $row ) {
             $file = substr( $row->meta_value, strlen( $subdir ) );
 
             // Skip files in subfolders.
-            if ( false === strpos( $file, '/' ) ) {
-                $files[ (int) $row->post_id ] = $file;
+            if ( false !== strpos( $file, '/' ) || (int) $row->post_id === (int) $exclude ) {
+                continue;
             }
+
+            // The names of the PDF whose preview this is (and of attachments sharing its file).
+            if ( $pdf && $pdf === $uploads . $row->meta_value && pathinfo( $file, PATHINFO_FILENAME ) . '-pdf' === $stem ) {
+                continue;
+            }
+
+            $files[ (int) $row->post_id ] = $file;
         }
 
         $taken = $this->reserve_filenames( $files, $stem );
@@ -2083,6 +2193,7 @@ class BNOG_Media_Handler {
         }
 
         $process_options = array(
+            'attachment_id'    => $attachment_id,
             'on_png_converted' => function ( $png, $new_file ) use ( $attachment_id ) {
                 $record = array(
                     'old'  => wp_basename( $png ),
