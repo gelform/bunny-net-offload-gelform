@@ -103,7 +103,8 @@ class BNOG_Image_Processor {
      * Process an image: resize and compress.
      *
      * @param string $file_path Path to the image file.
-     * @param array  $options   Optional. Processing options.
+     * @param array  $options   Optional. Processing options. 'on_png_converted' is called with the
+     *                          old and new path instead of deleting a PNG converted to JPEG.
      * @return string|WP_Error Path to processed file or WP_Error on failure.
      */
     public function process( $file_path, $options = array() ) {
@@ -252,9 +253,13 @@ class BNOG_Image_Processor {
                 return $output_file;
             }
 
-            // If we converted PNG to JPEG, delete the original PNG.
+            // A converted PNG is deleted, unless the caller has to update references to it first.
             if ( $convert_png && file_exists( $file_path ) && $output_file !== $file_path ) {
-                wp_delete_file( $file_path );
+                if ( isset( $options['on_png_converted'] ) ) {
+                    call_user_func( $options['on_png_converted'], $file_path, $output_file );
+                } else {
+                    wp_delete_file( $file_path );
+                }
                 bunny_net_offload_gelform()->log( sprintf( 'Converted PNG to JPEG: %s -> %s', $file_path, $output_file ), 'info' );
             } else {
                 bunny_net_offload_gelform()->log( sprintf( 'Image processed and saved: %s', $output_file ), 'info' );

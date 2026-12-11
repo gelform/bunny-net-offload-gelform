@@ -312,7 +312,7 @@ class BNOG_Test_Conversion_References extends BNOG_Unit_Test_Case {
 			unlink( $log );
 		}
 
-		$this->assertSame( $text, $result );
+		$this->assertNull( $result ); // Callers then change nothing and keep the PNG.
 		$this->assertStringContainsString( 'regex error ' . PREG_BACKTRACK_LIMIT_ERROR, $logged );
 	}
 
