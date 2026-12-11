@@ -955,4 +955,42 @@ class BNOG_Test_Files_Changed extends BNOG_Unit_Test_Case {
 
 		$this->assertSame( array(), $this->kept_files( $attachment_id ) );
 	}
+
+	/**
+	 * Check Files must not run alongside a sync. The attachment is queued for the next one.
+	 */
+	public function test_change_during_check_files_does_not_start_a_sync() {
+		$attachment_id = $this->create_synced_attachment();
+		update_option( BNOG_Repair::STATUS_OPTION, array( 'running' => true ) );
+		wp_schedule_single_event( time() + MINUTE_IN_SECONDS, BNOG_Repair::CRON_HOOK );
+		$this->assertTrue( bunny_net_offload_gelform()->repair->is_running() );
+
+		$this->add_extra_size( $attachment_id );
+
+		$this->assertFalse( $this->is_synced( $attachment_id ) );
+		$this->assertSame( array( $attachment_id ), get_option( BNOG_Media_Handler::QUEUE_OPTION ) );
+		$this->assertFalse( get_option( BNOG_Media_Handler::STATUS_OPTION ) );
+		wp_clear_scheduled_hook( BNOG_Repair::CRON_HOOK );
+	}
+
+	/**
+	 * Check Files records files it found missing on the CDN as failed. Once a sync
+	 * uploads them, their local copies are kept like those of any failed size.
+	 */
+	public function test_files_requeued_by_check_files_are_kept_after_upload() {
+		$attachment_id = $this->create_synced_attachment();
+		$this->configure_plugin( array( 'keep_local_files' => false ) );
+		$this->invoke_private( bunny_net_offload_gelform()->repair, 'requeue', $attachment_id, array( $this->dir . '/' . self::THUMB ) );
+		$this->assertFalse( $this->is_synced( $attachment_id ) );
+
+		update_option( BNOG_Media_Handler::QUEUE_OPTION, array( $attachment_id ) );
+		update_option( BNOG_Media_Handler::STATUS_OPTION, array( 'running' => true ) );
+		$this->run_queue( $attachment_id );
+
+		$this->assertTrue( $this->is_synced( $attachment_id ) );
+		$this->assertSame( array(), get_post_meta( $attachment_id, BNOG_Media_Handler::FAILED_FILE_META ) );
+		$this->assertSame( array( '2026/12/' . self::THUMB ), $this->kept_files( $attachment_id ) );
+		$this->assertFileExists( $this->dir . '/' . self::THUMB );
+		$this->assertFileDoesNotExist( $this->dir . '/' . self::MAIN );
+	}
 }

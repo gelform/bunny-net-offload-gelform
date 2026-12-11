@@ -1059,6 +1059,12 @@ class BNOG_Media_Handler {
             return;
         }
 
+        // Check Files must not run alongside a sync, see BNOG_Repair. It may also be what changed
+        // the files. The next sync finds the attachment, as it isn't synced anymore.
+        if ( ! empty( bunny_net_offload_gelform()->repair ) && bunny_net_offload_gelform()->repair->is_running() ) {
+            return;
+        }
+
         $new_status = array(
             'total'     => count( $queue ),
             'processed' => 0,
