@@ -413,6 +413,32 @@
 }
 
 /* Cache Section */
+.bnog-check-files-section .spinner {
+    float: none;
+    margin: 0 5px;
+}
+
+.bnog-check-files-section .description {
+    margin-top: 8px;
+}
+
+.bnog-check-files-results {
+    margin-top: 15px;
+}
+
+.bnog-check-files-results p {
+    margin: 0 0 6px;
+}
+
+.bnog-check-files-problems {
+    margin: 6px 0 0 18px;
+    list-style: disc;
+}
+
+.bnog-check-files-problems code {
+    margin: 0 4px;
+}
+
 .bnog-cache-section {
     display: flex;
     flex-wrap: wrap;

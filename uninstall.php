@@ -29,6 +29,8 @@ delete_option( 'bnog_sync_status' );
 delete_option( 'bnog_upload_queue' );
 delete_option( 'bnog_delete_local_status' );
 delete_option( 'bnog_delete_local_queue' );
+delete_option( 'bnog_repair_status' );
+delete_option( 'bnog_repair_queue' );
 
 // Delete transients.
 delete_transient( 'bnog_cdn_available' );
@@ -46,6 +48,7 @@ $wpdb->query(
 // Clean up scheduled events.
 wp_clear_scheduled_hook( 'bnog_process_queue' );
 wp_clear_scheduled_hook( 'bnog_process_delete_local_queue' );
+wp_clear_scheduled_hook( 'bnog_process_repair_queue' );
 wp_unschedule_hook( 'bnog_finish_browser_upload' );
 
 // Remove temp directory if exists.

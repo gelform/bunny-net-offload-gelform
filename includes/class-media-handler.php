@@ -478,7 +478,7 @@ class BNOG_Media_Handler {
      * @param mixed $value Unserialized _wp_attachment_metadata or _wp_attachment_backup_sizes.
      * @return string[]
      */
-    private function get_filenames_in_metadata( $value ) {
+    public function get_filenames_in_metadata( $value ) {
         if ( ! is_array( $value ) ) {
             return array();
         }
@@ -506,7 +506,7 @@ class BNOG_Media_Handler {
      * @param string[] $names         Filenames in the attachment's folder.
      * @return string[] The names another attachment in that folder uses.
      */
-    private function get_filenames_used_elsewhere( $attachment_id, $names ) {
+    public function get_filenames_used_elsewhere( $attachment_id, $names ) {
         $users = $this->get_attachments_using_files( $attachment_id, $names );
 
         // Callers delete what is unused, so assume the worst if the search failed.
@@ -1564,7 +1564,7 @@ class BNOG_Media_Handler {
      * @param string $option Option name.
      * @return array Option value.
      */
-    private function get_fresh_option( $option ) {
+    public function get_fresh_option( $option ) {
         $this->forget_cached_option( $option );
 
         return get_option( $option, array() );
@@ -1911,7 +1911,7 @@ class BNOG_Media_Handler {
      *
      * @return float Seconds available for the batch loop.
      */
-    private function get_time_budget() {
+    public function get_time_budget() {
         $max = (int) ini_get( 'max_execution_time' );
 
         // No limit (CLI typically). Cap at 50s so we don't hog a long-running cron.
@@ -2654,7 +2654,7 @@ class BNOG_Media_Handler {
      * @param int    $attachment_id Attachment the file belongs to. The caller updates its records.
      * @return bool|null Whether all references were updated, or null if searching for them failed.
      */
-    private function update_content_references( $old_file, $new_file, $attachment_id ) {
+    public function update_content_references( $old_file, $new_file, $attachment_id ) {
         if ( $old_file === $new_file ) {
             return true;
         }
